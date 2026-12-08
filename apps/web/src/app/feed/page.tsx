@@ -9,6 +9,7 @@ import {
   PhaseBadge,
 } from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import { fetchFeed, formatBps, formatRelativeTime, shortAddress } from "@/lib/api";
 import type { FeedCardRow, FeedResponse } from "@/lib/types";
 import { useFreshness } from "@/lib/use-freshness";
@@ -332,12 +333,20 @@ export default function FeedPage() {
                       </span>
                     ) : null}
                   </div>
-                  <Link
-                    href={`/token?mint=${encodeURIComponent(card.tokenMint)}`}
-                    className="btn btn-primary"
-                  >
-                    Simulate entry →
-                  </Link>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                    <TradeTrigger
+                      tokenMint={card.tokenMint}
+                      symbol={card.symbol}
+                      label={`Buy ${card.symbol}`}
+                      variant="primary"
+                    />
+                    <Link
+                      href={`/token?mint=${encodeURIComponent(card.tokenMint)}`}
+                      className="text-link"
+                    >
+                      Details →
+                    </Link>
+                  </div>
                 </div>
               </article>
             );

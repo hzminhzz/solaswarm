@@ -454,15 +454,48 @@ function parseCopyGuardSimulateBody(
     inputMint = trimmedInputMint;
   }
 
+  let side: CopyGuardTradeSide | undefined;
+  if (obj.side !== undefined && obj.side !== null) {
+    if (obj.side !== "buy" && obj.side !== "sell") {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "side must be buy or sell when provided.",
+        }),
+      );
+    }
+    side = obj.side;
+  }
+
+  let tokenAmountRaw: string | undefined;
+  if (obj.tokenAmountRaw !== undefined && obj.tokenAmountRaw !== null) {
+    if (typeof obj.tokenAmountRaw !== "string") {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "tokenAmountRaw must be a positive integer string when provided.",
+        }),
+      );
+    }
+    const trimmedAmt = obj.tokenAmountRaw.trim();
+    if (!/^\d+$/.test(trimmedAmt) || BigInt(trimmedAmt) <= 0n) {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "tokenAmountRaw must be a positive integer string when provided.",
+        }),
+      );
+    }
+    tokenAmountRaw = trimmedAmt;
+  }
+
+  const minAmountUsd = side === "sell" && tokenAmountRaw !== undefined ? 1 : 10;
   if (
     typeof obj.amountUsd !== "number" ||
     !Number.isFinite(obj.amountUsd) ||
-    obj.amountUsd < 10 ||
+    obj.amountUsd < minAmountUsd ||
     obj.amountUsd > 100_000
   ) {
     return Effect.fail(
       new HttpBadRequestError({
-        message: "amountUsd must be a finite number between 10 and 100000.",
+        message: `amountUsd must be a finite number between ${minAmountUsd} and 100000.`,
       }),
     );
   }
@@ -495,38 +528,6 @@ function parseCopyGuardSimulateBody(
       );
     }
     slippageBps = Math.trunc(obj.slippageBps);
-  }
-
-  let side: CopyGuardTradeSide | undefined;
-  if (obj.side !== undefined && obj.side !== null) {
-    if (obj.side !== "buy" && obj.side !== "sell") {
-      return Effect.fail(
-        new HttpBadRequestError({
-          message: "side must be buy or sell when provided.",
-        }),
-      );
-    }
-    side = obj.side;
-  }
-
-  let tokenAmountRaw: string | undefined;
-  if (obj.tokenAmountRaw !== undefined && obj.tokenAmountRaw !== null) {
-    if (typeof obj.tokenAmountRaw !== "string") {
-      return Effect.fail(
-        new HttpBadRequestError({
-          message: "tokenAmountRaw must be a positive integer string when provided.",
-        }),
-      );
-    }
-    const trimmedAmt = obj.tokenAmountRaw.trim();
-    if (!/^\d+$/.test(trimmedAmt) || BigInt(trimmedAmt) <= 0n) {
-      return Effect.fail(
-        new HttpBadRequestError({
-          message: "tokenAmountRaw must be a positive integer string when provided.",
-        }),
-      );
-    }
-    tokenAmountRaw = trimmedAmt;
   }
 
   return Effect.succeed({
@@ -756,6 +757,31 @@ const COPYGUARD_SCHEMA_DOCUMENT = {
           mode: ["hackathon_preview_0bps", "active_fee"],
         },
         simulation: "object | null (strictly null when copyGuard.verdict === BLOCKED)",
+      },
+    },
+    portfolio: {
+      method: "GET",
+      path: "/v1/portfolio/:address",
+      summary:
+        "Canonical Solana wallet portfolio merging on-chain SOL, SPL, and Token-2022 balances with CoinGecko pricing and CopyGuard quick-sell eligibility.",
+      pathParams: {
+        address: {
+          type: "string",
+          description: "Base58 Solana wallet public key.",
+        },
+      },
+      responseFields: {
+        walletAddress: "string",
+        solBalance: "number",
+        solValueUsd: "number | null",
+        totalValueUsd: "number",
+        holdingsCount: "integer",
+        token2022Count: "integer",
+        safeCount: "integer",
+        cautionCount: "integer",
+        blockedCount: "integer",
+        holdings:
+          "PortfolioHoldingRow[] (copyGuardVerdict, frozen, transferFeeBps, canQuickSell, isSettlementAsset)",
       },
     },
   },
@@ -1125,6 +1151,23 @@ const SolaSwarmRoutes = HttpRouter.addAll([
         return HttpServerResponse.jsonUnsafe(COPYGUARD_SCHEMA_DOCUMENT, {
           status: 200,
           headers: { "Cache-Control": "public, max-age=300" },
+        });
+      }),
+    ),
+  ),
+
+  // 18. GET /v1/portfolio/:address
+  HttpRouter.route("GET", "/v1/portfolio/:address", (request) =>
+    handleRoute(
+      Effect.gen(function* () {
+        yield* enforceRateLimit(request, "general");
+        const routeParams = yield* HttpRouter.params;
+        const address = yield* validateAddressParam(routeParams.address, "address");
+        const engine = yield* SwarmEngine;
+        const body = yield* engine.getPortfolio(address);
+        return HttpServerResponse.jsonUnsafe(body, {
+          status: 200,
+          headers: { "Cache-Control": "public, max-age=15" },
         });
       }),
     ),

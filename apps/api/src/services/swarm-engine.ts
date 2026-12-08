@@ -69,6 +69,8 @@ import {
   type LeaderboardWalletRow,
   type MarketRegime,
   type OverviewResponse,
+  type PortfolioHoldingRow,
+  type PortfolioResponse,
   type ProofWallResponse,
   type ProofWallRow,
   type ProvenanceMeta,
@@ -119,11 +121,13 @@ import {
   type MegafilterPool,
   type OnchainTradeRow,
   type OnchainTradesPage,
+  type WalletBalanceRow,
 } from "./coingecko.ts";
 import {
   JupiterClient,
   USDC_MINT,
   type JupiterError,
+  type JupiterQuoteResponse,
   type JupiterRoundTripImpactResult,
 } from "./jupiter.ts";
 import {
@@ -182,6 +186,9 @@ export interface SwarmEngineShape {
   readonly getWalletProfile: (
     address: string,
   ) => Effect.Effect<WalletProfileResponse, SwarmEngineError>;
+  readonly getPortfolio: (
+    walletAddress: string,
+  ) => Effect.Effect<PortfolioResponse, SwarmEngineError>;
   readonly diagnoseWallet: (
     address: string,
   ) => Effect.Effect<DiagnosticResponse, SwarmEngineError>;
@@ -252,6 +259,7 @@ interface EngineState {
 const DIAGNOSE_CACHE_TTL_MS = 10 * 60 * 1000;
 const TOKEN_DETAIL_CACHE_TTL_MS = 2 * 60 * 1000;
 const WALLET_PROFILE_CACHE_TTL_MS = 5 * 60 * 1000;
+const PORTFOLIO_CACHE_TTL_MS = 30_000;
 const AUTO_RESOLVE_AGE_SEC = 7 * 24 * 60 * 60;
 const MAX_TAPE_ROWS = 120;
 const MAX_SUBREQUESTS_PER_TICK = 18;
@@ -3133,6 +3141,424 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             );
           });
 
+        const getPortfolio: SwarmEngineShape["getPortfolio"] = (rawAddress) =>
+          Effect.gen(function* () {
+            const walletAddress = rawAddress.trim();
+            if (!isAddress(walletAddress)) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "address",
+                  message: "Invalid Solana wallet address",
+                }),
+              );
+            }
+
+            const cacheKey = `portfolio:${walletAddress}`;
+            const cached = yield* persistence.getKv<PortfolioResponse>(cacheKey);
+            if (cached !== null) {
+              return cached.value;
+            }
+
+            return yield* singleFlight.coalesce(
+              cacheKey,
+              Effect.gen(function* () {
+                const rechecked = yield* persistence.getKv<PortfolioResponse>(cacheKey);
+                if (rechecked !== null) {
+                  return rechecked.value;
+                }
+
+                const state = yield* Ref.get(stateRef);
+                const [solBalanceRes, tokenAccountsRes, cgBalancesRes] = yield* Effect.all(
+                  [
+                    Effect.result(solanaRpc.getSolBalance(walletAddress)),
+                    Effect.result(
+                      solanaRpc.getWalletTokenAccounts(walletAddress, { maxAttempts: 2 }),
+                    ),
+                    Effect.result(
+                      coingecko.getWalletBalances(walletAddress, {
+                        perPage: 40,
+                        bucket: "global",
+                      }),
+                    ),
+                  ],
+                  { concurrency: "unbounded" },
+                );
+
+                if (
+                  solBalanceRes._tag === "Failure" &&
+                  tokenAccountsRes._tag === "Failure" &&
+                  cgBalancesRes._tag === "Failure"
+                ) {
+                  return yield* Effect.fail(mapSolanaError(solBalanceRes.failure));
+                }
+
+                const cgBalances =
+                  cgBalancesRes._tag === "Success" ? cgBalancesRes.success : null;
+                const cgByMint = new Map<string, WalletBalanceRow>();
+                for (const row of cgBalances?.balances ?? []) {
+                  const existing = cgByMint.get(row.mint);
+                  if (!existing || (row.valueUsd ?? 0) > (existing.valueUsd ?? 0)) {
+                    cgByMint.set(row.mint, row);
+                  }
+                }
+
+                const cgSol = cgByMint.get(SOL_NATIVE_MINT);
+                const solLamports =
+                  solBalanceRes._tag === "Success"
+                    ? solBalanceRes.success.lamports
+                    : cgSol !== undefined
+                      ? BigInt(Math.max(0, Math.round(cgSol.balanceUi * 1_000_000_000)))
+                      : 0n;
+                const solBalance =
+                  solBalanceRes._tag === "Success"
+                    ? solBalanceRes.success.sol
+                    : (cgSol?.balanceUi ?? 0);
+                const solPriceUsd =
+                  cgSol?.priceUsd ??
+                  (state.pulse.solPriceUsd !== null && state.pulse.solPriceUsd > 0
+                    ? state.pulse.solPriceUsd
+                    : null);
+                const solValueUsd =
+                  solPriceUsd !== null
+                    ? roundUsd2(solBalance * solPriceUsd)
+                    : cgSol?.valueUsd !== undefined && cgSol.valueUsd !== null
+                      ? roundUsd2(cgSol.valueUsd)
+                      : null;
+
+                interface RawPortfolioToken {
+                  readonly mint: string;
+                  readonly tokenProgramLabel: "SPL" | "Token-2022";
+                  readonly decimals: number;
+                  readonly balanceRaw: string;
+                  readonly balanceUi: number;
+                  readonly frozen: boolean;
+                }
+
+                const rawTokens: RawPortfolioToken[] = [];
+                if (tokenAccountsRes._tag === "Success") {
+                  for (const acct of tokenAccountsRes.success) {
+                    if (BigInt(acct.amountRaw) <= 0n) continue;
+                    rawTokens.push({
+                      mint: acct.mint,
+                      tokenProgramLabel: acct.tokenProgramLabel,
+                      decimals: acct.decimals,
+                      balanceRaw: acct.amountRaw,
+                      balanceUi: acct.uiAmount,
+                      frozen: acct.frozen,
+                    });
+                  }
+                } else if (cgBalances !== null) {
+                  for (const b of cgBalances.balances) {
+                    if (b.isNative || b.mint === SOL_NATIVE_MINT || b.balanceUi <= 0) continue;
+                    const decimals =
+                      b.decimals !== null &&
+                      Number.isInteger(b.decimals) &&
+                      b.decimals >= 0 &&
+                      b.decimals <= 18
+                        ? b.decimals
+                        : 6;
+                    const trimmedRaw = b.balanceRaw?.trim();
+                    const balanceRaw =
+                      trimmedRaw !== undefined &&
+                      /^\d+$/.test(trimmedRaw) &&
+                      BigInt(trimmedRaw) > 0n
+                        ? trimmedRaw
+                        : BigInt(Math.max(1, Math.round(b.balanceUi * 10 ** decimals))).toString();
+                    rawTokens.push({
+                      mint: b.mint,
+                      tokenProgramLabel: "SPL",
+                      decimals,
+                      balanceRaw,
+                      balanceUi: b.balanceUi,
+                      frozen: false,
+                    });
+                  }
+                }
+
+                const enrichedDrafts = rawTokens.map((t) => {
+                  const cg = cgByMint.get(t.mint);
+                  const rwaDef = CURATED_RWA_BY_MINT.get(t.mint);
+                  const rwaMeta = state.rwasByMint.get(t.mint);
+                  const tokenMeta = state.tokenMetaByMint.get(t.mint);
+
+                  const symbol =
+                    t.mint === USDC_MINT
+                      ? "USDC"
+                      : t.mint === SOL_NATIVE_MINT
+                        ? "SOL"
+                        : (cg?.symbol ??
+                          rwaDef?.symbol ??
+                          rwaMeta?.symbol ??
+                          tokenMeta?.symbol ??
+                          t.mint.slice(0, 6));
+                  const name =
+                    t.mint === USDC_MINT
+                      ? (cg?.name ?? "USD Coin")
+                      : t.mint === SOL_NATIVE_MINT
+                        ? (cg?.name ?? "Wrapped SOL")
+                        : (cg?.name ??
+                          rwaDef?.name ??
+                          rwaMeta?.name ??
+                          tokenMeta?.name ??
+                          null);
+                  const priceUsd =
+                    cg?.priceUsd ??
+                    rwaMeta?.priceUsd ??
+                    tokenMeta?.priceUsd ??
+                    (t.mint === USDC_MINT
+                      ? 1
+                      : t.mint === SOL_NATIVE_MINT
+                        ? solPriceUsd
+                        : null);
+                  const valueUsd =
+                    priceUsd !== null
+                      ? roundUsd2(t.balanceUi * priceUsd)
+                      : cg?.valueUsd !== undefined && cg.valueUsd !== null
+                        ? roundUsd2(cg.valueUsd)
+                        : null;
+                  const h24PriceChangePercentage =
+                    cg?.h24PriceChangePercentage ?? rwaMeta?.priceChangePct24h ?? null;
+
+                  return {
+                    token: t,
+                    rwaMeta,
+                    tokenMeta,
+                    symbol,
+                    name,
+                    priceUsd,
+                    valueUsd,
+                    h24PriceChangePercentage,
+                  };
+                });
+
+                const topMints = [...enrichedDrafts]
+                  .filter(
+                    (d) =>
+                      d.token.mint !== SOL_NATIVE_MINT &&
+                      d.token.mint !== USDC_MINT &&
+                      isAddress(d.token.mint),
+                  )
+                  .sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0))
+                  .map((d) => d.token.mint)
+                  .filter((mint, idx, arr) => arr.indexOf(mint) === idx)
+                  .slice(0, 15);
+
+                let auditMap = new Map<string, MintAudit>();
+                if (topMints.length > 0) {
+                  const auditRes = yield* Effect.result(
+                    solanaRpc.auditMints(topMints, {
+                      curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
+                      maxAttempts: 2,
+                    }),
+                  );
+                  if (auditRes._tag === "Success") {
+                    auditMap = auditRes.success;
+                  }
+                }
+
+                const holdings: PortfolioHoldingRow[] = [];
+
+                if (solLamports > 0n) {
+                  holdings.push({
+                    mint: SOL_NATIVE_MINT,
+                    symbol: "SOL",
+                    name: "Solana",
+                    tokenProgramLabel: "Native",
+                    decimals: 9,
+                    balanceRaw: solLamports.toString(),
+                    balanceUi: solBalance,
+                    priceUsd: solPriceUsd,
+                    valueUsd: solValueUsd,
+                    h24PriceChangePercentage:
+                      cgSol?.h24PriceChangePercentage ?? state.pulse.sol24hChangePct,
+                    frozen: false,
+                    copyGuardVerdict: "SAFE",
+                    transferFeeBps: 0,
+                    scaledUiMultiplier: null,
+                    defaultAccountStateFrozen: false,
+                    blockingToken2022Flags: 0,
+                    canQuickSell: false,
+                    isSettlementAsset: true,
+                  });
+                }
+
+                for (const draft of enrichedDrafts) {
+                  const { token, rwaMeta, tokenMeta } = draft;
+                  const isSettlementAsset =
+                    token.mint === SOL_NATIVE_MINT || token.mint === USDC_MINT;
+                  const mintAudit = auditMap.get(token.mint);
+
+                  const tokenProgramLabel: "SPL" | "Token-2022" =
+                    mintAudit?.tokenProgramLabel ?? token.tokenProgramLabel;
+                  const transferFeeBps =
+                    mintAudit?.transferFeeBps ?? rwaMeta?.copyGuard.transferFeeBps ?? 0;
+                  const scaledUiMultiplier =
+                    mintAudit?.scaledUiMultiplier ?? rwaMeta?.copyGuard.scaledUiMultiplier ?? null;
+                  const defaultAccountStateFrozen =
+                    mintAudit?.defaultAccountStateFrozen ??
+                    rwaMeta?.copyGuard.defaultAccountStateFrozen ??
+                    false;
+                  const blockingToken2022Flags =
+                    mintAudit?.blockingToken2022Flags ??
+                    rwaMeta?.copyGuard.blockingToken2022Flags ??
+                    0;
+
+                  let copyGuardVerdict: CopyGuardVerdict;
+                  if (isSettlementAsset) {
+                    copyGuardVerdict = "SAFE";
+                  } else if (mintAudit !== undefined) {
+                    const hasKnownPoolMeta =
+                      rwaMeta !== undefined ||
+                      (tokenMeta !== undefined && tokenMeta.reserveInUsd > 0);
+                    if (hasKnownPoolMeta) {
+                      const assessment = evaluateCopyGuard({
+                        mintAudit,
+                        symbol: draft.symbol,
+                        poolReserveUsd:
+                          rwaMeta?.reserveInUsd ??
+                          (tokenMeta && tokenMeta.reserveInUsd > 0
+                            ? tokenMeta.reserveInUsd
+                            : null),
+                        roundTripImpactBps: rwaMeta?.roundTripImpactBps ?? null,
+                        routeDexes: rwaMeta?.copyGuard.routeDexes ?? [],
+                        gtScore: rwaMeta?.copyGuard.gtScore ?? tokenMeta?.gtScore ?? null,
+                        top10HolderPct: rwaMeta?.copyGuard.top10HolderPct ?? null,
+                        tradeSizeUsd: Math.max(10, draft.valueUsd ?? 1000),
+                      });
+                      if (token.frozen) {
+                        copyGuardVerdict = "BLOCKED";
+                      } else if (
+                        assessment.verdict === "SAFE" &&
+                        mintAudit.transferFeeBps > 0
+                      ) {
+                        copyGuardVerdict = "CAUTION";
+                      } else {
+                        copyGuardVerdict = assessment.verdict;
+                      }
+                    } else if (mintAudit.blockingToken2022Flags > 0 || token.frozen) {
+                      copyGuardVerdict = "BLOCKED";
+                    } else if (
+                      mintAudit.transferFeeBps > 0 ||
+                      mintAudit.permanentDelegate !== null ||
+                      mintAudit.pausable ||
+                      mintAudit.curatedRwaAllowlisted
+                    ) {
+                      copyGuardVerdict = "CAUTION";
+                    } else {
+                      copyGuardVerdict = "SAFE";
+                    }
+                  } else if (token.frozen || blockingToken2022Flags > 0) {
+                    copyGuardVerdict = "BLOCKED";
+                  } else if (rwaMeta !== undefined) {
+                    copyGuardVerdict = rwaMeta.copyGuard.verdict;
+                  } else if (tokenProgramLabel === "Token-2022") {
+                    copyGuardVerdict = "CAUTION";
+                  } else {
+                    copyGuardVerdict = "SAFE";
+                  }
+
+                  const canQuickSell =
+                    !isSettlementAsset &&
+                    copyGuardVerdict !== "BLOCKED" &&
+                    BigInt(token.balanceRaw) > 0n &&
+                    !token.frozen;
+
+                  holdings.push({
+                    mint: token.mint,
+                    symbol: draft.symbol,
+                    name: draft.name,
+                    tokenProgramLabel,
+                    decimals: token.decimals,
+                    balanceRaw: token.balanceRaw,
+                    balanceUi: token.balanceUi,
+                    priceUsd: draft.priceUsd,
+                    valueUsd: draft.valueUsd,
+                    h24PriceChangePercentage: draft.h24PriceChangePercentage,
+                    frozen: token.frozen,
+                    copyGuardVerdict,
+                    transferFeeBps,
+                    scaledUiMultiplier,
+                    defaultAccountStateFrozen,
+                    blockingToken2022Flags,
+                    canQuickSell,
+                    isSettlementAsset,
+                  });
+                }
+
+                const allUnvalued = holdings.every(
+                  (h) => h.valueUsd === null || h.valueUsd <= 0,
+                );
+                holdings.sort((a, b) => {
+                  if (allUnvalued) {
+                    if (a.tokenProgramLabel === "Native" && b.tokenProgramLabel !== "Native") {
+                      return -1;
+                    }
+                    if (b.tokenProgramLabel === "Native" && a.tokenProgramLabel !== "Native") {
+                      return 1;
+                    }
+                  }
+                  const va = a.valueUsd ?? -1;
+                  const vb = b.valueUsd ?? -1;
+                  if (vb !== va) return vb - va;
+                  if (a.tokenProgramLabel === "Native" && b.tokenProgramLabel !== "Native") {
+                    return -1;
+                  }
+                  if (b.tokenProgramLabel === "Native" && a.tokenProgramLabel !== "Native") {
+                    return 1;
+                  }
+                  return b.balanceUi - a.balanceUi;
+                });
+
+                let totalValueUsd = 0;
+                let token2022Count = 0;
+                let safeCount = 0;
+                let cautionCount = 0;
+                let blockedCount = 0;
+                for (const h of holdings) {
+                  if (h.valueUsd !== null && Number.isFinite(h.valueUsd)) {
+                    totalValueUsd += h.valueUsd;
+                  }
+                  if (h.tokenProgramLabel === "Token-2022") token2022Count += 1;
+                  if (h.copyGuardVerdict === "SAFE") safeCount += 1;
+                  else if (h.copyGuardVerdict === "CAUTION") cautionCount += 1;
+                  else blockedCount += 1;
+                }
+
+                const nowMs = Date.now();
+                const nowIso = new Date(nowMs).toISOString();
+                const response: PortfolioResponse = {
+                  walletAddress,
+                  solBalance,
+                  solValueUsd,
+                  totalValueUsd: roundUsd2(totalValueUsd),
+                  holdingsCount: holdings.length,
+                  token2022Count,
+                  safeCount,
+                  cautionCount,
+                  blockedCount,
+                  holdings,
+                  provenance: makeProvenance(
+                    "Solana Mainnet RPC (SPL + Token-2022) + CoinGecko API",
+                    nowIso,
+                    "30s live portfolio cache",
+                    holdings.length,
+                    holdings.length,
+                    {
+                      dataOrigin: "live",
+                      liveCount: Math.max(1, holdings.length),
+                      seedCount: 0,
+                      nextRefreshAt: new Date(nowMs + PORTFOLIO_CACHE_TTL_MS).toISOString(),
+                    },
+                  ),
+                  disclaimer: SOLASWARM_DISCLAIMER,
+                };
+
+                yield* persistence.setKv(cacheKey, response, PORTFOLIO_CACHE_TTL_MS);
+                return response;
+              }),
+            );
+          });
+
         const diagnoseWallet: SwarmEngineShape["diagnoseWallet"] = (rawAddress) =>
           Effect.gen(function* () {
             const walletAddress = rawAddress.trim();
@@ -3436,15 +3862,16 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               tokenAmountRaw = trimmedAmt;
             }
 
+            const minAmountUsd = side === "sell" && tokenAmountRaw !== undefined ? 1 : 10;
             if (
               !Number.isFinite(req.amountUsd) ||
-              req.amountUsd < 10 ||
+              req.amountUsd < minAmountUsd ||
               req.amountUsd > 100_000
             ) {
               return yield* Effect.fail(
                 new SwarmEngineBadRequestError({
                   field: "amountUsd",
-                  message: "amountUsd must be a finite number between 10 and 100000",
+                  message: `amountUsd must be a finite number between ${minAmountUsd} and 100000`,
                 }),
               );
             }
@@ -3504,15 +3931,16 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               state.pulse.solPriceUsd !== null && state.pulse.solPriceUsd > 0
                 ? state.pulse.solPriceUsd
                 : 65;
+            const rtProbeUsd = Math.max(10, req.amountUsd);
             const inputAmountRaw =
               inputMint === SOL_NATIVE_MINT
-                ? String(Math.max(1, Math.round((req.amountUsd / solPriceUsd) * 1_000_000_000)))
-                : String(Math.round(req.amountUsd * 1_000_000));
+                ? String(Math.max(1, Math.round((rtProbeUsd / solPriceUsd) * 1_000_000_000)))
+                : String(Math.round(rtProbeUsd * 1_000_000));
 
             const quoteRes = yield* Effect.result(
               jupiter.quoteRoundTripImpact({
                 tokenMint,
-                usdcAmountUsd: req.amountUsd,
+                usdcAmountUsd: rtProbeUsd,
                 inputMint,
                 inputAmountRaw,
                 slippageBps,
@@ -3554,7 +3982,39 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             const execSide = toTradeSide(side);
             const execSettlement = toSettlementAsset(inputMint);
 
+            let exactSellQuote: JupiterQuoteResponse | null = null;
+            if (
+              side === "sell" &&
+              tokenAmountRaw !== undefined &&
+              copyGuard.verdict !== "BLOCKED"
+            ) {
+              const exactSellRes = yield* Effect.result(
+                jupiter.quote({
+                  inputMint: tokenMint,
+                  outputMint: inputMint,
+                  amountRaw: tokenAmountRaw,
+                  slippageBps,
+                  bypassCache: true,
+                  ...(effectiveFeeBps > 0 ? { platformFeeBps: effectiveFeeBps } : {}),
+                }),
+              );
+              if (exactSellRes._tag === "Success") {
+                exactSellQuote = exactSellRes.success;
+              } else if (
+                exactSellRes.failure._tag === "JupiterRateLimitError" ||
+                exactSellRes.failure._tag === "JupiterRequestError"
+              ) {
+                return yield* Effect.fail(mapJupiterError(exactSellRes.failure));
+              }
+              // JupiterNoRoutesError -> exactSellQuote stays null cleanly without 500
+            }
+
             let simulation: CopyGuardSimulateResponse["simulation"] = null;
+            const canSimulate =
+              userPublicKey !== undefined &&
+              (side === "sell" && tokenAmountRaw !== undefined
+                ? exactSellQuote !== null
+                : rtQuote !== null);
             if (copyGuard.verdict === "BLOCKED") {
               yield* Effect.result(
                 applyCopyGuardExecEvent({
@@ -3564,7 +4024,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   verdict: execVerdict,
                 }),
               );
-            } else if (userPublicKey !== undefined && rtQuote !== null) {
+            } else if (canSimulate) {
               const execGate = yield* Effect.result(
                 applyCopyGuardExecEvent({
                   type: "prepareGatedSwap",
@@ -3581,24 +4041,26 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 const execOutMint = side === "buy" ? tokenMint : inputMint;
                 const execAmtRaw =
                   side === "buy"
-                    ? rtQuote.inputAmountRaw || inputAmountRaw
-                    : tokenAmountRaw ?? rtQuote.entryOutAmountRaw;
+                    ? rtQuote!.inputAmountRaw || inputAmountRaw
+                    : tokenAmountRaw ?? rtQuote!.entryOutAmountRaw;
 
                 const execQuote =
-                  effectiveFeeBps > 0 || (side === "sell" && tokenAmountRaw !== undefined)
-                    ? yield* jupiter
-                        .quote({
-                          inputMint: execInMint,
-                          outputMint: execOutMint,
-                          amountRaw: execAmtRaw,
-                          slippageBps,
-                          bypassCache: true,
-                          ...(effectiveFeeBps > 0 ? { platformFeeBps: effectiveFeeBps } : {}),
-                        })
-                        .pipe(Effect.mapError(mapJupiterError))
-                    : side === "buy"
-                      ? rtQuote.buyQuote
-                      : rtQuote.sellQuote;
+                  side === "sell" && tokenAmountRaw !== undefined && exactSellQuote !== null
+                    ? exactSellQuote
+                    : effectiveFeeBps > 0
+                      ? yield* jupiter
+                          .quote({
+                            inputMint: execInMint,
+                            outputMint: execOutMint,
+                            amountRaw: execAmtRaw,
+                            slippageBps,
+                            bypassCache: true,
+                            platformFeeBps: effectiveFeeBps,
+                          })
+                          .pipe(Effect.mapError(mapJupiterError))
+                      : side === "buy"
+                        ? rtQuote!.buyQuote
+                        : rtQuote!.sellQuote;
 
                 const builtSwap = yield* jupiter
                   .buildSwap({
@@ -3645,6 +4107,15 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               mode: effectiveFeeBps > 0 ? "active_fee" : "hackathon_preview_0bps",
             };
 
+            const exactSellRouteDexes =
+              exactSellQuote !== null
+                ? [...new Set(
+                    (exactSellQuote.routePlan ?? [])
+                      .map((leg) => leg.swapInfo?.label)
+                      .filter((label): label is string => typeof label === "string" && label.length > 0),
+                  )]
+                : [];
+
             return {
               tokenMint,
               inputMint,
@@ -3654,16 +4125,40 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               copyGuard,
               executionFee,
               quote:
-                rtQuote !== null
+                side === "sell" && tokenAmountRaw !== undefined && exactSellQuote !== null
                   ? {
-                      inputAmountRaw: rtQuote.inputAmountRaw || inputAmountRaw,
-                      estimatedOutAmountRaw: rtQuote.entryOutAmountRaw,
-                      exitUsdcAmountRaw: rtQuote.exitUsdcAmountRaw,
-                      roundTripImpactBps: rtQuote.roundTripImpactBps,
-                      buyPriceImpactPct: rtQuote.buyPriceImpactPct,
-                      routeDexes: rtQuote.routeDexes,
+                      inputAmountRaw: tokenAmountRaw,
+                      estimatedOutAmountRaw: exactSellQuote.outAmount,
+                      exitUsdcAmountRaw:
+                        inputMint === USDC_MINT
+                          ? exactSellQuote.outAmount
+                          : (rtQuote?.exitUsdcAmountRaw ?? null),
+                      roundTripImpactBps: rtQuote?.roundTripImpactBps ?? null,
+                      buyPriceImpactPct: rtQuote?.buyPriceImpactPct ?? null,
+                      routeDexes:
+                        rtQuote !== null && rtQuote.routeDexes.length > 0
+                          ? rtQuote.routeDexes
+                          : exactSellRouteDexes,
                     }
-                  : null,
+                  : rtQuote !== null
+                    ? side === "sell"
+                      ? {
+                          inputAmountRaw: rtQuote.entryOutAmountRaw,
+                          estimatedOutAmountRaw: rtQuote.exitUsdcAmountRaw,
+                          exitUsdcAmountRaw: rtQuote.exitUsdcAmountRaw,
+                          roundTripImpactBps: rtQuote.roundTripImpactBps,
+                          buyPriceImpactPct: rtQuote.buyPriceImpactPct,
+                          routeDexes: rtQuote.routeDexes,
+                        }
+                      : {
+                          inputAmountRaw: rtQuote.inputAmountRaw || inputAmountRaw,
+                          estimatedOutAmountRaw: rtQuote.entryOutAmountRaw,
+                          exitUsdcAmountRaw: rtQuote.exitUsdcAmountRaw,
+                          roundTripImpactBps: rtQuote.roundTripImpactBps,
+                          buyPriceImpactPct: rtQuote.buyPriceImpactPct,
+                          routeDexes: rtQuote.routeDexes,
+                        }
+                    : null,
               simulation,
               disclaimer: SOLASWARM_DISCLAIMER,
               attribution: COINGECKO_ATTRIBUTION,
@@ -5513,6 +6008,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           getFeed,
           getTokenDetail,
           getWalletProfile,
+          getPortfolio,
           diagnoseWallet,
           simulateCopyGuard,
           auditCopyGuard,

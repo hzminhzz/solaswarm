@@ -10,6 +10,7 @@ import {
 } from "@/components/Badges";
 import { CohortMatrix } from "@/components/CohortMatrix";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import {
   fetchCohortMatrix,
   fetchHeatmap,
@@ -567,6 +568,27 @@ export default function HeatmapPage() {
                       {formatCompactUsd(token.reserveInUsd)}
                     </div>
                   </div>
+                </div>
+
+                {/* Card Footer Action */}
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    borderTop: "1px solid var(--border-subtle)",
+                    paddingTop: 10,
+                  }}
+                >
+                  <span className="text-link">Inspect token →</span>
+                  <TradeTrigger
+                    tokenMint={token.mint}
+                    symbol={token.symbol}
+                    priceUsd={token.priceUsd}
+                    label={token.copyGuardVerdict === "BLOCKED" ? "Inspect" : "Buy"}
+                    variant="inline"
+                  />
                 </div>
               </Link>
             );

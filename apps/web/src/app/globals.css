@@ -152,7 +152,7 @@ select {
 .navbar-left {
   display: flex;
   align-items: center;
-  gap: 28px;
+  gap: 18px;
   min-width: 0;
   align-self: stretch;
 }
@@ -211,7 +211,7 @@ select {
   position: relative;
   display: inline-flex;
   align-items: center;
-  padding: 0 10px;
+  padding: 0 8px;
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--ink-dim);
@@ -222,8 +222,8 @@ select {
 .nav-link::after {
   content: "";
   position: absolute;
-  left: 10px;
-  right: 10px;
+  left: 8px;
+  right: 8px;
   bottom: 0;
   height: 2px;
   border-radius: 2px 2px 0 0;
@@ -602,6 +602,72 @@ select {
   background-color: #1DD991;
   border-color: #1DD991;
   color: #05130D;
+}
+
+.btn-short {
+  background-color: var(--short);
+  border-color: var(--short);
+  color: #FFFFFF;
+}
+
+.btn-short:hover:not(:disabled) {
+  background-color: #F2525B;
+  border-color: #F2525B;
+  color: #FFFFFF;
+}
+
+.btn-buy-inline,
+.btn-sell-inline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--ease-ui), border-color var(--ease-ui), color var(--ease-ui), opacity var(--ease-ui);
+}
+
+.btn-buy-inline {
+  background-color: var(--long-soft);
+  border: 1px solid var(--long-border);
+  color: var(--long);
+}
+
+.btn-buy-inline:hover:not(:disabled) {
+  background-color: rgba(22, 199, 132, 0.18);
+  border-color: var(--long);
+  color: #46E5A6;
+}
+
+.btn-sell-inline {
+  background-color: var(--short-soft);
+  border: 1px solid var(--short-border);
+  color: var(--short);
+}
+
+.btn-sell-inline:hover:not(:disabled) {
+  background-color: rgba(234, 57, 67, 0.18);
+  border-color: var(--short);
+  color: #FF7178;
+}
+
+.btn-buy-inline:disabled,
+.btn-sell-inline:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-buy-inline:focus-visible,
+.btn-sell-inline:focus-visible {
+  outline: 1px solid var(--cyan);
+  outline-offset: 1px;
 }
 
 .btn-ghost {
@@ -2005,11 +2071,299 @@ select {
 }
 
 /* =========================================================================
+   Trade Ticket, Token Terminal Grid, Agents & Portfolio Primitives
+   ========================================================================= */
+
+.token-terminal-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(350px, 430px);
+  gap: 18px;
+  align-items: start;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.token-terminal-grid > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.token-terminal-rail {
+  position: sticky;
+  top: 72px;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.trade-ticket {
+  gap: 12px;
+}
+
+.trade-ticket-compact {
+  --card-pad-x: 14px;
+  padding: 14px var(--card-pad-x);
+  background-color: var(--bg-elevated);
+}
+
+.trade-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.trade-side-strip {
+  flex: 1 1 160px;
+}
+
+.trade-side-strip .tab-btn {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.trade-side-buy-active {
+  color: var(--long);
+  background-color: var(--long-soft);
+  border-color: var(--long-border);
+  font-weight: 600;
+}
+
+.trade-side-buy-active:hover {
+  color: var(--long);
+}
+
+.trade-side-sell-active {
+  color: var(--short);
+  background-color: var(--short-soft);
+  border-color: var(--short-border);
+  font-weight: 600;
+}
+
+.trade-side-sell-active:hover {
+  color: var(--short);
+}
+
+.trade-preset-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  min-width: 0;
+}
+
+.trade-preset-row .tab-btn {
+  justify-content: center;
+  padding: 0 6px;
+  border-color: var(--border);
+  background-color: var(--bg-canvas);
+}
+
+.trade-preset-row .tab-btn.tab-btn-active {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.trade-preset-row .tab-btn.trade-side-sell-active {
+  background-color: var(--short-soft);
+  border-color: var(--short-border);
+  color: var(--short);
+}
+
+.trade-quote-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background-color: var(--bg-canvas);
+  min-width: 0;
+  transition: opacity var(--ease-ui);
+}
+
+.trade-quote-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.trade-connect-slot {
+  width: 100%;
+  min-width: 0;
+}
+
+.trade-connect-slot [data-wu="base-dropdown"],
+.trade-connect-slot [data-wu="base-dropdown-wrapper"] {
+  width: 100%;
+}
+
+.trade-connect-slot [data-wu="base-button"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--long-border);
+  background-color: var(--long-soft);
+  color: var(--long);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--ease-ui), border-color var(--ease-ui), color var(--ease-ui);
+}
+
+.trade-connect-slot-buy [data-wu="base-button"]:hover {
+  background-color: rgba(22, 199, 132, 0.18);
+  border-color: var(--long);
+  color: #46E5A6;
+}
+
+.trade-connect-slot-sell [data-wu="base-button"] {
+  border-color: var(--short-border);
+  background-color: var(--short-soft);
+  color: var(--short);
+}
+
+.trade-connect-slot-sell [data-wu="base-button"]:hover {
+  background-color: rgba(234, 57, 67, 0.18);
+  border-color: var(--short);
+  color: #FF7178;
+}
+
+.trade-connect-slot [data-wu="base-dropdown-wrapper"] {
+  z-index: 95;
+}
+
+.trade-connect-slot [data-wu="base-dropdown-list"] {
+  min-width: 220px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.trade-connect-slot [data-wu="base-dropdown-item"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--ink);
+  padding: 8px 10px;
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ease-ui);
+}
+
+.trade-connect-slot [data-wu="base-dropdown-item"]:hover {
+  background-color: var(--bg-tint);
+}
+
+.trade-connect-slot [data-wu="wallet-ui-icon"] img,
+.trade-connect-slot [data-wu="wallet-ui-icon"] svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+
+.trade-exec-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.trade-exec-slippage {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.trade-slippage-select {
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--text-sm);
+}
+
+.agents-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.agents-grid > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.agents-skill-card {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  transition: border-color var(--ease-ui), background-color var(--ease-ui);
+}
+
+.agents-skill-card:hover {
+  border-color: var(--border-strong);
+}
+
+.portfolio-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 1023px) {
+  .token-terminal-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .token-terminal-rail {
+    position: static;
+  }
+}
+
+/* =========================================================================
    Responsive overrides for new primitives
    ========================================================================= */
 
 @media (max-width: 900px) {
-  .hero-grid {
+  .hero-grid,
+  .agents-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 

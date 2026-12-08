@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CopyGuardBadge } from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import {
   fetchRwas,
   formatBps,
@@ -422,9 +423,23 @@ export default function RwasPage() {
               {/* Issuer controls: one collapsible disclosure row */}
               <div className="rwa-card-foot">
                 <IssuerControls asset={asset} />
-                <Link href={`/token?mint=${encodeURIComponent(asset.mint)}`} className="text-link">
-                  Run CopyGuard sim →
-                </Link>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                  <TradeTrigger
+                    tokenMint={asset.mint}
+                    symbol={asset.symbol}
+                    priceUsd={asset.priceUsd}
+                    initialAssessment={asset.copyGuard}
+                    label={
+                      asset.copyGuard.verdict === "BLOCKED"
+                        ? "Inspect block"
+                        : `Buy ${asset.symbol}`
+                    }
+                    variant={asset.copyGuard.verdict === "BLOCKED" ? "inline" : "primary"}
+                  />
+                  <Link href={`/token?mint=${encodeURIComponent(asset.mint)}`} className="text-link">
+                    Details →
+                  </Link>
+                </div>
               </div>
             </article>
           );

@@ -12,6 +12,7 @@ import type {
   IntelligenceStateResponse,
   LeaderboardResponse,
   OverviewResponse,
+  PortfolioResponse,
   ProofWallResponse,
   RwasResponse,
   SwarmsResponse,
@@ -167,6 +168,19 @@ export function fetchDiagnostic(address: string): Promise<DiagnosticResponse> {
     `/v1/diagnose/${encodeURIComponent(address.trim())}`,
     { method: "GET" },
   );
+}
+
+export function fetchPortfolio(address: string): Promise<PortfolioResponse> {
+  return requestJson<PortfolioResponse>(
+    `/v1/portfolio/${encodeURIComponent(address.trim())}`,
+    { method: "GET" },
+  );
+}
+
+export function fetchCopyGuardSchema(): Promise<Record<string, unknown>> {
+  return requestJson<Record<string, unknown>>("/v1/copyguard/schema", {
+    method: "GET",
+  });
 }
 
 export function postCopyGuardSimulate(

@@ -11,8 +11,9 @@ import {
 } from "@/components/Badges";
 import { CopyGuardPanel } from "@/components/CopyGuardPanel";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
-import { SimulateEntryPanel } from "@/components/SimulateEntryPanel";
 import { Sparkline } from "@/components/Sparkline";
+import { TradeTicket } from "@/components/TradeTicket";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import {
   fetchTokenDetail,
   formatBps,
@@ -183,7 +184,7 @@ function TokenDetailClient() {
     return (
       <section className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <div>
-          <h1 className="hero-title">Solana token CopyGuard & smart-money inspector</h1>
+          <h1 className="hero-title">Trade &amp; inspect any Solana token with CopyGuard</h1>
           <p className="card-subtitle">
             Inspect any SPL or Token-2022 mint for issuer extensions, Jupiter round-trip impact,
             Mainnet swap simulation, smart-money concentration, and CoinGecko top holders.
@@ -214,20 +215,59 @@ function TokenDetailClient() {
         ) : null}
 
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div className="kpi-label">Hot tokens & RWA controls</div>
-          <div className="stat-strip">
-            {HOT_TOKENS.map((t) => (
-              <Link
-                key={t.mint}
-                href={`/token?mint=${encodeURIComponent(t.mint)}`}
-                className="stat-cell"
-                style={{ textDecoration: "none" }}
-              >
-                <div className="title-lg">{t.symbol}</div>
-                <div className="caption">{t.note}</div>
-                <div className="mono caption">{shortAddress(t.mint, 6, 6)}</div>
-              </Link>
-            ))}
+          <div className="kpi-label">Hot tokens &amp; RWA controls</div>
+          <div
+            className="stat-strip"
+            style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(240px, 100%), 1fr))" }}
+          >
+            {HOT_TOKENS.map((t) => {
+              const isFrozenControl =
+                t.mint === "6yqHep7MGiy3tTkQv54BkjiATGdVszWZCp36j1VPCsF3";
+              return (
+                <div
+                  key={t.mint}
+                  className="stat-cell"
+                  style={{ justifyContent: "space-between", gap: 12 }}
+                >
+                  <Link
+                    href={`/token?mint=${encodeURIComponent(t.mint)}`}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                      textDecoration: "none",
+                      minWidth: 0,
+                    }}
+                  >
+                    <div className="title-lg">{t.symbol}</div>
+                    <div className="caption">{t.note}</div>
+                    <div className="mono caption">{shortAddress(t.mint, 6, 6)}</div>
+                  </Link>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <TradeTrigger
+                      tokenMint={t.mint}
+                      symbol={t.symbol}
+                      variant={isFrozenControl ? "inline" : "primary"}
+                      label={isFrozenControl ? "Inspect block" : `Buy ${t.symbol}`}
+                    />
+                    <Link
+                      href={`/token?mint=${encodeURIComponent(t.mint)}`}
+                      className="text-link"
+                    >
+                      Details →
+                    </Link>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       </section>
@@ -236,13 +276,16 @@ function TokenDetailClient() {
 
   if (loading && !data) {
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-        <div className="card skeleton" style={{ height: 150 }} />
-        <div className="grid-2">
-          <div className="card skeleton" style={{ height: 280 }} />
-          <div className="card skeleton" style={{ height: 280 }} />
+      <div className="token-terminal-grid">
+        <div style={{ display: "flex", flexDirection: "column", gap: 18, minWidth: 0 }}>
+          <div className="card skeleton" style={{ height: 180 }} />
+          <div className="card skeleton" style={{ height: 260 }} />
+          <div className="card skeleton" style={{ height: 220 }} />
         </div>
-        <div className="card skeleton" style={{ height: 220 }} />
+        <aside className="token-terminal-rail">
+          <div className="card skeleton" style={{ height: 340 }} />
+          <div className="card skeleton" style={{ height: 240 }} />
+        </aside>
       </div>
     );
   }
@@ -285,329 +328,340 @@ function TokenDetailClient() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      {/* Token Header + OHLCV Sparkline */}
-      <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "flex-start",
-            gap: 16,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <h1 className="hero-title">{data.symbol}</h1>
-              {data.name ? <span className="text-muted">{data.name}</span> : null}
-              <CopyGuardBadge verdict={copyGuard.verdict} />
-              <span
-                className={
-                  copyGuard.tokenProgramLabel === "Token-2022" ? "mono text-cyan" : "mono text-muted"
-                }
-                style={{ fontSize: "var(--text-sm)" }}
-              >
-                {copyGuard.tokenProgramLabel}
-              </span>
-            </div>
-            <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
-              <span className="mono caption" style={{ overflowWrap: "anywhere" }}>
-                {data.mint}
-              </span>
-              <a
-                href={solscanTokenUrl(data.mint)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-link"
-              >
-                Solscan ↗
-              </a>
-              {dedupeWebsites(data.websites).map((site) => (
-                <a
-                  key={site.href}
-                  href={site.href}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="caption"
-                >
-                  {site.label} ↗
-                </a>
-              ))}
-            </div>
-          </div>
-
-          {/* OHLCV Sparkline Block */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 14,
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ textAlign: "right" }}>
-              <div className="kpi-value">{formatUsd(data.priceUsd)}</div>
-              {ohlcvDeltaPct !== null ? (
-                <div
-                  className={`mono num ${ohlcvDeltaPct >= 0 ? "text-long" : "text-short"}`}
-                  style={{ fontSize: "var(--text-sm)" }}
-                >
-                  {ohlcvDeltaPct >= 0 ? "+" : ""}
-                  {ohlcvDeltaPct.toFixed(2)}% (OHLCV window)
-                </div>
-              ) : null}
-            </div>
-            <Sparkline data={closePrices} width={160} height={44} />
-          </div>
-        </div>
-
-        {/* Token KPI Strip */}
-        <div className="stat-strip">
-          <div className="stat-cell">
-            <div className="kpi-label">24h volume</div>
-            <div className="stat-value">{formatCompactUsd(data.volume24hUsd)}</div>
-            <div className="kpi-sub">Onchain DEX volume</div>
-          </div>
-          <div className="stat-cell">
-            <div className="kpi-label">Total pool reserve</div>
-            <div className="stat-value">{formatCompactUsd(data.totalReserveInUsd)}</div>
-            <div className="kpi-sub">
-              RT impact:{" "}
-              {copyGuard.roundTripImpactBps !== null
-                ? formatBps(copyGuard.roundTripImpactBps)
-                : "—"}
-            </div>
-          </div>
-          <div className="stat-cell">
-            <div className="kpi-label">FDV / market cap</div>
-            <div className="stat-value">
-              {formatCompactUsd(data.fdvUsd ?? data.marketCapUsd)}
-            </div>
-            <div className="kpi-sub">
-              MCap: {formatCompactUsd(data.marketCapUsd)}
-            </div>
-          </div>
-          <div className="stat-cell">
-            <div className="kpi-label">CoinGecko GT score</div>
-            <div className="stat-value text-cyan">
-              {data.gtScore !== null ? `${data.gtScore.toFixed(1)} / 100` : "—"}
-            </div>
-            <div className="kpi-sub">
-              Top-10 holders:{" "}
-              {copyGuard.top10HolderPct !== null ? `${copyGuard.top10HolderPct.toFixed(1)}%` : "—"}
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* CopyGuard Panel & Live Jupiter + Mainnet SimulateEntry Panel */}
-      <section className="grid-2">
-        <CopyGuardPanel assessment={copyGuard} />
-        <SimulateEntryPanel
-          key={data.mint}
-          tokenMint={data.mint}
-          symbol={data.symbol}
-          initialAssessment={copyGuard}
-        />
-      </section>
-
-      {/* Active Smart-Money Swarm & Recent Smart Trades */}
-      <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div className="card-header" style={{ marginBottom: 0 }}>
-          <div>
-            <h2 className="card-title">Active smart-money Swarm & recent smart trades</h2>
-            <p className="card-subtitle">
-              Formal Swarm formation status and tracked human wallet fills on {data.symbol}
-            </p>
-          </div>
-          <Link href="/swarms" className="btn btn-ghost">
-            All Swarms →
-          </Link>
-        </div>
-
-        {activeSwarm ? (
-          <div
-            className="alert-callout"
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 12,
-            }}
-          >
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                <PhaseBadge phase={activeSwarm.phase} />
-                <DirectionBadge direction={activeSwarm.direction} />
-                <span className="mono text-cyan">
-                  {activeSwarm.independentClusters}/{activeSwarm.requiredClusters} independent
-                  clusters
-                </span>
-                {activeSwarm.proofWallIndex > 0 ? (
-                  <span className="text-long">Proof Wall #{activeSwarm.proofWallIndex}</span>
-                ) : null}
-              </div>
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                {activeSwarm.walletAddresses.map((addr) => (
-                  <Link
-                    key={addr}
-                    href={`/wallet?address=${encodeURIComponent(addr)}`}
-                    className="text-link mono"
+      <div className="token-terminal-grid">
+        {/* Left Column: Token Header, Smart-Money Swarm & Trades, Top Holders */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 18, minWidth: 0 }}>
+          {/* Token Header + OHLCV Sparkline */}
+          <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "flex-start",
+                gap: 16,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <h1 className="hero-title">{data.symbol}</h1>
+                  {data.name ? <span className="text-muted">{data.name}</span> : null}
+                  <CopyGuardBadge verdict={copyGuard.verdict} />
+                  <span
+                    className={
+                      copyGuard.tokenProgramLabel === "Token-2022"
+                        ? "mono text-cyan"
+                        : "mono text-muted"
+                    }
+                    style={{ fontSize: "var(--text-sm)" }}
                   >
-                    {shortAddress(addr)}
-                  </Link>
-                ))}
+                    {copyGuard.tokenProgramLabel}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="mono caption" style={{ overflowWrap: "anywhere" }}>
+                    {data.mint}
+                  </span>
+                  <a
+                    href={solscanTokenUrl(data.mint)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-link"
+                  >
+                    Solscan ↗
+                  </a>
+                  {dedupeWebsites(data.websites).map((site) => (
+                    <a
+                      key={site.href}
+                      href={site.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="caption"
+                    >
+                      {site.label} ↗
+                    </a>
+                  ))}
+                </div>
+              </div>
+
+              {/* OHLCV Sparkline Block */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 14,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ textAlign: "right" }}>
+                  <div className="kpi-value">{formatUsd(data.priceUsd)}</div>
+                  {ohlcvDeltaPct !== null ? (
+                    <div
+                      className={`mono num ${ohlcvDeltaPct >= 0 ? "text-long" : "text-short"}`}
+                      style={{ fontSize: "var(--text-sm)" }}
+                    >
+                      {ohlcvDeltaPct >= 0 ? "+" : ""}
+                      {ohlcvDeltaPct.toFixed(2)}% (OHLCV window)
+                    </div>
+                  ) : null}
+                </div>
+                <Sparkline data={closePrices} width={160} height={44} />
               </div>
             </div>
-            <div className="mono num" style={{ textAlign: "right" }}>
-              <div className="caption">RT impact at confirm</div>
-              <div style={{ fontWeight: 700 }}>{formatBps(activeSwarm.roundTripImpactBps)}</div>
+
+            {/* Token KPI Strip */}
+            <div className="stat-strip">
+              <div className="stat-cell">
+                <div className="kpi-label">24h volume</div>
+                <div className="stat-value">{formatCompactUsd(data.volume24hUsd)}</div>
+                <div className="kpi-sub">Onchain DEX volume</div>
+              </div>
+              <div className="stat-cell">
+                <div className="kpi-label">Total pool reserve</div>
+                <div className="stat-value">{formatCompactUsd(data.totalReserveInUsd)}</div>
+                <div className="kpi-sub">
+                  RT impact:{" "}
+                  {copyGuard.roundTripImpactBps !== null
+                    ? formatBps(copyGuard.roundTripImpactBps)
+                    : "—"}
+                </div>
+              </div>
+              <div className="stat-cell">
+                <div className="kpi-label">FDV / market cap</div>
+                <div className="stat-value">
+                  {formatCompactUsd(data.fdvUsd ?? data.marketCapUsd)}
+                </div>
+                <div className="kpi-sub">
+                  MCap: {formatCompactUsd(data.marketCapUsd)}
+                </div>
+              </div>
+              <div className="stat-cell">
+                <div className="kpi-label">CoinGecko GT score</div>
+                <div className="stat-value text-cyan">
+                  {data.gtScore !== null ? `${data.gtScore.toFixed(1)} / 100` : "—"}
+                </div>
+                <div className="kpi-sub">
+                  Top-10 holders:{" "}
+                  {copyGuard.top10HolderPct !== null
+                    ? `${copyGuard.top10HolderPct.toFixed(1)}%`
+                    : "—"}
+                </div>
+              </div>
             </div>
-          </div>
-        ) : (
-          <div className="caption">
-            No active confirmed Swarm formation for {data.symbol} in the current window.
-          </div>
-        )}
+          </section>
 
-        {smartMoneyConcentration.recentSmartTrades.length === 0 ? (
-          <div className="empty-state">No recent tracked smart-money fills for this token.</div>
-        ) : (
-          <div className="data-table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Side</th>
-                  <th>Wallet</th>
-                  <th className="num">Volume (USD)</th>
-                  <th>DEX</th>
-                  <th>Tx</th>
-                  <th className="num">Time</th>
-                </tr>
-              </thead>
-              <tbody>
-                {smartMoneyConcentration.recentSmartTrades.map((t) => (
-                  <tr key={t.id}>
-                    <td>
-                      <DirectionBadge direction={t.kind} />
-                    </td>
-                    <td>
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <Link
-                          href={`/wallet?address=${encodeURIComponent(t.walletAddress)}`}
-                          className="mono"
-                        >
-                          {shortAddress(t.walletAddress)}
-                        </Link>
-                        {t.walletTier ? <TierBadge tier={t.walletTier} /> : null}
-                      </div>
-                    </td>
-                    <td
-                      className={`mono num ${t.kind === "buy" ? "text-long" : "text-short"}`}
-                    >
-                      {formatCompactUsd(t.volumeInUsd)}
-                    </td>
-                    <td className="mono text-muted">{t.poolDex ?? "solana-dex"}</td>
-                    <td>
-                      <a
-                        href={solscanTxUrl(t.txHash)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="mono text-cyan"
+          {/* Active Smart-Money Swarm & Recent Smart Trades */}
+          <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
+              <div>
+                <h2 className="card-title">Active smart-money Swarm &amp; recent smart trades</h2>
+                <p className="card-subtitle">
+                  Formal Swarm formation status and tracked human wallet fills on {data.symbol}
+                </p>
+              </div>
+              <Link href="/swarms" className="btn btn-ghost">
+                All Swarms →
+              </Link>
+            </div>
+
+            {activeSwarm ? (
+              <div
+                className="alert-callout"
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 12,
+                }}
+              >
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <PhaseBadge phase={activeSwarm.phase} />
+                    <DirectionBadge direction={activeSwarm.direction} />
+                    <span className="mono text-cyan">
+                      {activeSwarm.independentClusters}/{activeSwarm.requiredClusters} independent
+                      clusters
+                    </span>
+                    {activeSwarm.proofWallIndex > 0 ? (
+                      <span className="text-long">Proof Wall #{activeSwarm.proofWallIndex}</span>
+                    ) : null}
+                  </div>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                    {activeSwarm.walletAddresses.map((addr) => (
+                      <Link
+                        key={addr}
+                        href={`/wallet?address=${encodeURIComponent(addr)}`}
+                        className="text-link mono"
                       >
-                        {shortAddress(t.txHash)} ↗
-                      </a>
-                    </td>
-                    <td className="mono num text-muted">
-                      {formatRelativeTime(t.blockTimestamp)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                        {shortAddress(addr)}
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+                <div className="mono num" style={{ textAlign: "right" }}>
+                  <div className="caption">RT impact at confirm</div>
+                  <div style={{ fontWeight: 700 }}>{formatBps(activeSwarm.roundTripImpactBps)}</div>
+                </div>
+              </div>
+            ) : (
+              <div className="caption">
+                No active confirmed Swarm formation for {data.symbol} in the current window.
+              </div>
+            )}
 
-      {/* CoinGecko Top Holders Table */}
-      <section className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">CoinGecko top holders ({topHolders.length})</h2>
-            <p className="card-subtitle">Largest onchain holders and supply concentration</p>
-          </div>
+            {smartMoneyConcentration.recentSmartTrades.length === 0 ? (
+              <div className="empty-state">No recent tracked smart-money fills for this token.</div>
+            ) : (
+              <div className="data-table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Side</th>
+                      <th>Wallet</th>
+                      <th className="num">Volume (USD)</th>
+                      <th>DEX</th>
+                      <th>Tx</th>
+                      <th className="num">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {smartMoneyConcentration.recentSmartTrades.map((t) => (
+                      <tr key={t.id}>
+                        <td>
+                          <DirectionBadge direction={t.kind} />
+                        </td>
+                        <td>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <Link
+                              href={`/wallet?address=${encodeURIComponent(t.walletAddress)}`}
+                              className="mono"
+                            >
+                              {shortAddress(t.walletAddress)}
+                            </Link>
+                            {t.walletTier ? <TierBadge tier={t.walletTier} /> : null}
+                          </div>
+                        </td>
+                        <td
+                          className={`mono num ${t.kind === "buy" ? "text-long" : "text-short"}`}
+                        >
+                          {formatCompactUsd(t.volumeInUsd)}
+                        </td>
+                        <td className="mono text-muted">{t.poolDex ?? "solana-dex"}</td>
+                        <td>
+                          <a
+                            href={solscanTxUrl(t.txHash)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mono text-cyan"
+                          >
+                            {shortAddress(t.txHash)} ↗
+                          </a>
+                        </td>
+                        <td className="mono num text-muted">
+                          {formatRelativeTime(t.blockTimestamp)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          {/* CoinGecko Top Holders Table */}
+          <section className="card">
+            <div className="card-header">
+              <div>
+                <h2 className="card-title">CoinGecko top holders ({topHolders.length})</h2>
+                <p className="card-subtitle">Largest onchain holders and supply concentration</p>
+              </div>
+            </div>
+
+            {topHolders.length === 0 ? (
+              <div className="empty-state">Top holder breakdown unavailable for this mint.</div>
+            ) : (
+              <div className="data-table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th className="num">Rank</th>
+                      <th>Holder address</th>
+                      <th className="num">Supply %</th>
+                      <th className="num">Value (USD)</th>
+                      <th className="num">Realized PnL</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {topHolders.map((h) => (
+                      <tr key={`${h.rank}-${h.address}`}>
+                        <td className="mono num text-muted">#{h.rank}</td>
+                        <td>
+                          <Link
+                            href={`/wallet?address=${encodeURIComponent(h.address)}`}
+                            className="mono"
+                            style={{ fontWeight: 600 }}
+                          >
+                            {shortAddress(h.address, 6, 6)}
+                          </Link>
+                          {h.label ? <div className="caption">{h.label}</div> : null}
+                        </td>
+                        <td className="mono num">
+                          {h.percentage !== null ? `${h.percentage.toFixed(2)}%` : "—"}
+                        </td>
+                        <td className="mono num">{formatCompactUsd(h.valueUsd)}</td>
+                        <td
+                          className={`mono num ${
+                            h.realizedPnlUsd === null
+                              ? "text-muted"
+                              : h.realizedPnlUsd >= 0
+                                ? "text-long"
+                                : "text-short"
+                          }`}
+                        >
+                          {formatSignedUsd(h.realizedPnlUsd)}
+                        </td>
+                        <td>
+                          <div style={{ display: "inline-flex", gap: 12 }}>
+                            <Link
+                              href={`/diagnose?address=${encodeURIComponent(h.address)}`}
+                              className="text-link"
+                            >
+                              Diagnose
+                            </Link>
+                            <a
+                              href={solscanAccountUrl(h.address)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-link"
+                            >
+                              Solscan ↗
+                            </a>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
         </div>
 
-        {topHolders.length === 0 ? (
-          <div className="empty-state">Top holder breakdown unavailable for this mint.</div>
-        ) : (
-          <div className="data-table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th className="num">Rank</th>
-                  <th>Holder address</th>
-                  <th className="num">Supply %</th>
-                  <th className="num">Value (USD)</th>
-                  <th className="num">Realized PnL</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {topHolders.map((h) => (
-                  <tr key={`${h.rank}-${h.address}`}>
-                    <td className="mono num text-muted">#{h.rank}</td>
-                    <td>
-                      <Link
-                        href={`/wallet?address=${encodeURIComponent(h.address)}`}
-                        className="mono"
-                        style={{ fontWeight: 600 }}
-                      >
-                        {shortAddress(h.address, 6, 6)}
-                      </Link>
-                      {h.label ? <div className="caption">{h.label}</div> : null}
-                    </td>
-                    <td className="mono num">
-                      {h.percentage !== null ? `${h.percentage.toFixed(2)}%` : "—"}
-                    </td>
-                    <td className="mono num">{formatCompactUsd(h.valueUsd)}</td>
-                    <td
-                      className={`mono num ${
-                        h.realizedPnlUsd === null
-                          ? "text-muted"
-                          : h.realizedPnlUsd >= 0
-                            ? "text-long"
-                            : "text-short"
-                      }`}
-                    >
-                      {formatSignedUsd(h.realizedPnlUsd)}
-                    </td>
-                    <td>
-                      <div style={{ display: "inline-flex", gap: 12 }}>
-                        <Link
-                          href={`/diagnose?address=${encodeURIComponent(h.address)}`}
-                          className="text-link"
-                        >
-                          Diagnose
-                        </Link>
-                        <a
-                          href={solscanAccountUrl(h.address)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-link"
-                        >
-                          Solscan ↗
-                        </a>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+        {/* Right Sticky Rail: TradeTicket above the fold + CopyGuardPanel */}
+        <aside className="token-terminal-rail">
+          <TradeTicket
+            key={data.mint}
+            tokenMint={data.mint}
+            symbol={data.symbol}
+            priceUsd={data.priceUsd}
+            initialAssessment={copyGuard}
+            showAgentDisclosure
+          />
+          <CopyGuardPanel assessment={copyGuard} />
+        </aside>
+      </div>
 
       <ProvenanceFooter provenance={data.provenance} />
     </div>

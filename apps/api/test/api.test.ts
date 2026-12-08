@@ -587,6 +587,7 @@ function createHarness(opts: HarnessOptions = {}) {
   const mockSolanaRpc: SolanaRpcClientShape = {
     getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000000" }),
     getSolBalance: () => Effect.succeed({ lamports: 5_000_000_000n, sol: 5 }),
+    getWalletTokenAccounts: () => Effect.succeed([]),
     auditMints: (mints) =>
       Effect.succeed(new Map(mints.map((m) => [m, makeCleanSplAudit(m)]))),
     findFirstSolFunder: (walletAddress) =>
@@ -1556,6 +1557,7 @@ describe("SolaSwarm HTTP API (11 locked routes, security, rate-limit, credit gat
     const liveRpc: SolanaRpcClientShape = {
       getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000100" }),
       getSolBalance: () => Effect.succeed({ lamports: 5_000_000_000n, sol: 5 }),
+      getWalletTokenAccounts: () => Effect.succeed([]),
       auditMints: (mints) =>
         Effect.succeed(
           new Map(
@@ -2041,6 +2043,7 @@ function makePhase1MockSolanaRpc(): SolanaRpcClientShape {
   return {
     getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000200" }),
     getSolBalance: () => Effect.succeed({ lamports: 5_000_000_000n, sol: 5 }),
+    getWalletTokenAccounts: () => Effect.succeed([]),
     auditMints: (mints) => Effect.succeed(new Map(mints.map((m) => [m, makeCleanSplAudit(m)]))),
     findFirstSolFunder: (walletAddress) =>
       Effect.succeed({
@@ -3374,6 +3377,11 @@ describe("Phase 1.5 & Phase 2 Regression Tests (node:sqlite)", () => {
           Effect.suspend(() => {
             rpcCalls += 1;
             return baseRpc.getSolBalance(addr);
+          }),
+        getWalletTokenAccounts: (addr, opts) =>
+          Effect.suspend(() => {
+            rpcCalls += 1;
+            return baseRpc.getWalletTokenAccounts(addr, opts);
           }),
         auditMints: (mints, opts) =>
           Effect.suspend(() => {

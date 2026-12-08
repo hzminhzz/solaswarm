@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { DirectionBadge, Pill, TierBadge } from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import { WalletTrigger } from "@/components/WalletTrigger";
 import {
   fetchTape,
@@ -354,6 +355,7 @@ export default function TapePage() {
                   <th>DEX</th>
                   <th>Tx</th>
                   <th className="num">Time</th>
+                  <th className="num">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -403,6 +405,15 @@ export default function TapePage() {
                     </td>
                     <td className="mono num text-muted">
                       {formatRelativeTime(row.blockTimestamp)}
+                    </td>
+                    <td className="num">
+                      <TradeTrigger
+                        tokenMint={row.tokenMint}
+                        symbol={row.tokenSymbol}
+                        priceUsd={row.priceUsd}
+                        label="Buy"
+                        variant="inline"
+                      />
                     </td>
                   </tr>
                 ))}

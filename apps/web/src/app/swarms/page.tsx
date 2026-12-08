@@ -10,6 +10,7 @@ import {
   Pill,
 } from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import { WalletTrigger } from "@/components/WalletTrigger";
 import {
   fetchSwarms,
@@ -339,12 +340,21 @@ export default function SwarmsPage() {
                     <span className="kpi-label">
                       Participating proven wallets ({swarm.walletAddresses.length})
                     </span>
-                    <Link
-                      href={`/token?mint=${encodeURIComponent(swarm.tokenMint)}`}
-                      className="text-link"
-                    >
-                      Run CopyGuard sim →
-                    </Link>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                      <TradeTrigger
+                        tokenMint={swarm.tokenMint}
+                        symbol={swarm.symbol}
+                        priceUsd={swarm.currentPriceUsd}
+                        label={`Buy ${swarm.symbol}`}
+                        variant="primary"
+                      />
+                      <Link
+                        href={`/token?mint=${encodeURIComponent(swarm.tokenMint)}`}
+                        className="text-link"
+                      >
+                        Inspect →
+                      </Link>
+                    </div>
                   </div>
                   <div className="wallet-list">
                     {swarm.walletAddresses.length === 0 ? (

@@ -7,6 +7,7 @@ import {
   OriginBadge,
   type PillTone,
 } from "@/components/Badges";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import { WalletTrigger } from "@/components/WalletTrigger";
 import { formatCompactUsd, formatSignedUsd } from "@/lib/api";
 import type {
@@ -283,13 +284,19 @@ export function CohortMatrix({
                 <span>{WINDOW_LABELS[recencyWindow]}</span>
               </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <TradeTrigger
+                tokenMint={selectedBreakdown.row.mint}
+                symbol={selectedBreakdown.row.symbol}
+                priceUsd={selectedBreakdown.row.priceUsd}
+                label={`Buy ${selectedBreakdown.row.symbol}`}
+                variant="primary"
+              />
               <Link
                 href={`/token?mint=${encodeURIComponent(selectedBreakdown.row.mint)}`}
-                className="btn btn-primary"
-                style={{ height: 30, padding: "0 12px" }}
+                className="text-link"
               >
-                Inspect token &amp; CopyGuard →
+                Inspect token →
               </Link>
               <button
                 type="button"
@@ -478,12 +485,29 @@ export function CohortMatrix({
                         style={{
                           display: "flex",
                           alignItems: "center",
+                          justifyContent: "space-between",
                           gap: 8,
-                          flexWrap: "wrap",
                         }}
                       >
-                        <CopyGuardBadge verdict={row.copyGuardVerdict} />
-                        <OriginBadge origin={row.origin} />
+                        <div
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            flexWrap: "wrap",
+                            minWidth: 0,
+                          }}
+                        >
+                          <CopyGuardBadge verdict={row.copyGuardVerdict} />
+                          <OriginBadge origin={row.origin} />
+                        </div>
+                        <TradeTrigger
+                          tokenMint={row.mint}
+                          symbol={row.symbol}
+                          priceUsd={row.priceUsd}
+                          label="Buy"
+                          variant="inline"
+                        />
                       </div>
                     </div>
                   </td>

@@ -724,3 +724,39 @@ export interface IntelligenceStateResponse {
   readonly liveFlowCount: number;
   readonly freshness: "current" | "behind" | "overdue";
 }
+
+export interface PortfolioHoldingRow {
+  readonly mint: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly tokenProgramLabel: "Native" | "SPL" | "Token-2022";
+  readonly decimals: number;
+  readonly balanceRaw: string;
+  readonly balanceUi: number;
+  readonly priceUsd: number | null;
+  readonly valueUsd: number | null;
+  readonly h24PriceChangePercentage: number | null;
+  readonly frozen: boolean;
+  readonly copyGuardVerdict: CopyGuardVerdict;
+  readonly transferFeeBps: number;
+  readonly scaledUiMultiplier: number | null;
+  readonly defaultAccountStateFrozen: boolean;
+  readonly blockingToken2022Flags: number;
+  readonly canQuickSell: boolean;
+  readonly isSettlementAsset: boolean;
+}
+
+export interface PortfolioResponse {
+  readonly walletAddress: string;
+  readonly solBalance: number;
+  readonly solValueUsd: number | null;
+  readonly totalValueUsd: number;
+  readonly holdingsCount: number;
+  readonly token2022Count: number;
+  readonly safeCount: number;
+  readonly cautionCount: number;
+  readonly blockedCount: number;
+  readonly holdings: ReadonlyArray<PortfolioHoldingRow>;
+  readonly provenance: ProvenanceMeta;
+  readonly disclaimer: string;
+}

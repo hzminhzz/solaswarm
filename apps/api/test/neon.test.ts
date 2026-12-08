@@ -1662,6 +1662,10 @@ describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
           invocationUpstreamHttp += 1;
           return Effect.succeed({ lamports: 5_000_000_000n, sol: 5 });
         },
+        getWalletTokenAccounts: () => {
+          invocationUpstreamHttp += 2;
+          return Effect.succeed([]);
+        },
         auditMints: (mints) => {
           // Real auditMints makes 2 RPC HTTP calls (getEpochInfo + getMultipleAccounts)
           invocationUpstreamHttp += 2;

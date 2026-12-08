@@ -114,6 +114,17 @@ export interface SolBalanceResult {
   readonly sol: number;
 }
 
+export interface WalletTokenAccountRow {
+  readonly mint: string;
+  readonly tokenProgram: string;
+  readonly tokenProgramLabel: "SPL" | "Token-2022";
+  readonly amountRaw: string;
+  readonly decimals: number;
+  readonly uiAmount: number;
+  readonly frozen: boolean;
+  readonly ataCount: number;
+}
+
 export interface SimulateSwapParams {
   readonly swapTransactionBase64: string;
   readonly walletAddress: string;
@@ -160,6 +171,10 @@ export interface SolanaRpcClientShape {
   readonly getSolBalance: (
     walletAddress: string,
   ) => Effect.Effect<SolBalanceResult, SolanaError>;
+  readonly getWalletTokenAccounts: (
+    walletAddress: string,
+    opts?: { readonly maxAttempts?: number },
+  ) => Effect.Effect<ReadonlyArray<WalletTokenAccountRow>, SolanaError>;
   readonly auditMints: (
     mints: ReadonlyArray<string>,
     opts?: AuditMintsOptions,
@@ -422,6 +437,145 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
             lamports,
             sol: Number(lamports) / LAMPORTS_PER_SOL,
           };
+        });
+
+      const getWalletTokenAccounts: SolanaRpcClientShape["getWalletTokenAccounts"] = (
+        walletAddress,
+        opts,
+      ) =>
+        Effect.gen(function* () {
+          const walletAddr = yield* validateAddress(walletAddress, "wallet");
+
+          const fetchProgramAccounts = (
+            programId: string,
+            label: "SPL" | "Token-2022",
+          ): Effect.Effect<ReadonlyArray<WalletTokenAccountRow>, SolanaRpcError> =>
+            withRpcRetry(
+              "getTokenAccountsByOwner",
+              () =>
+                rpc
+                  .getTokenAccountsByOwner(
+                    walletAddr,
+                    { programId: address(programId) },
+                    { encoding: "jsonParsed" },
+                  )
+                  .send(),
+              opts?.maxAttempts,
+            ).pipe(
+              Effect.map((resp) => {
+                const aggregated = new Map<
+                  string,
+                  {
+                    mint: string;
+                    tokenProgram: string;
+                    tokenProgramLabel: "SPL" | "Token-2022";
+                    amountRaw: bigint;
+                    decimals: number;
+                    frozen: boolean;
+                    ataCount: number;
+                  }
+                >();
+
+                const entries = Array.isArray(resp.value) ? resp.value : [];
+                for (const entry of entries) {
+                  if (!entry || typeof entry !== "object") continue;
+                  const accountObj = (entry as Record<string, unknown>).account;
+                  if (!accountObj || typeof accountObj !== "object") continue;
+                  const dataObj = (accountObj as Record<string, unknown>).data;
+                  if (!dataObj || typeof dataObj !== "object") continue;
+                  const parsedObj = (dataObj as Record<string, unknown>).parsed;
+                  if (!parsedObj || typeof parsedObj !== "object") continue;
+                  const infoObj = (parsedObj as Record<string, unknown>).info;
+                  if (!infoObj || typeof infoObj !== "object") continue;
+
+                  const info = infoObj as Record<string, unknown>;
+                  const mint = typeof info.mint === "string" ? info.mint.trim() : "";
+                  if (mint.length === 0) continue;
+
+                  const tokenAmountObj = info.tokenAmount;
+                  if (!tokenAmountObj || typeof tokenAmountObj !== "object") continue;
+                  const tokenAmount = tokenAmountObj as Record<string, unknown>;
+
+                  const rawAmountField = tokenAmount.amount;
+                  const rawAmountStr =
+                    typeof rawAmountField === "string"
+                      ? rawAmountField.trim()
+                      : typeof rawAmountField === "bigint" || typeof rawAmountField === "number"
+                        ? String(rawAmountField)
+                        : "";
+                  if (!/^\d+$/.test(rawAmountStr)) continue;
+
+                  const amountBig = BigInt(rawAmountStr);
+                  if (amountBig <= 0n) continue;
+
+                  const rawDecimals = Number(tokenAmount.decimals);
+                  const decimals =
+                    Number.isInteger(rawDecimals) && rawDecimals >= 0 && rawDecimals <= 18
+                      ? rawDecimals
+                      : 0;
+                  const frozen = info.state === "frozen";
+
+                  const key = `${mint}:${programId}`;
+                  const existing = aggregated.get(key);
+                  if (existing) {
+                    existing.amountRaw += amountBig;
+                    existing.ataCount += 1;
+                    existing.frozen = existing.frozen || frozen;
+                  } else {
+                    aggregated.set(key, {
+                      mint,
+                      tokenProgram: programId,
+                      tokenProgramLabel: label,
+                      amountRaw: amountBig,
+                      decimals,
+                      frozen,
+                      ataCount: 1,
+                    });
+                  }
+                }
+
+                const rows: WalletTokenAccountRow[] = [];
+                for (const item of aggregated.values()) {
+                  const divisor = 10 ** item.decimals;
+                  const uiAmount =
+                    Number.isFinite(divisor) && divisor > 0
+                      ? Number(item.amountRaw) / divisor
+                      : Number(item.amountRaw);
+                  rows.push({
+                    mint: item.mint,
+                    tokenProgram: item.tokenProgram,
+                    tokenProgramLabel: item.tokenProgramLabel,
+                    amountRaw: item.amountRaw.toString(),
+                    decimals: item.decimals,
+                    uiAmount,
+                    frozen: item.frozen,
+                    ataCount: item.ataCount,
+                  });
+                }
+                return rows;
+              }),
+            );
+
+          const [splRes, t22Res] = yield* Effect.all(
+            [
+              Effect.result(fetchProgramAccounts(SPL_TOKEN_PROGRAM_ADDRESS, "SPL")),
+              Effect.result(fetchProgramAccounts(TOKEN_2022_PROGRAM_ADDRESS, "Token-2022")),
+            ],
+            { concurrency: "unbounded" },
+          );
+
+          if (splRes._tag === "Failure" && t22Res._tag === "Failure") {
+            return yield* Effect.fail(splRes.failure);
+          }
+
+          const out: WalletTokenAccountRow[] = [];
+          if (splRes._tag === "Success") {
+            out.push(...splRes.success);
+          }
+          if (t22Res._tag === "Success") {
+            out.push(...t22Res.success);
+          }
+          return out;
         });
 
       const auditMints: SolanaRpcClientShape["auditMints"] = (mints, opts = {}) =>
@@ -918,6 +1072,7 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
       return SolanaRpcClient.of({
         getEpochAndSlot,
         getSolBalance,
+        getWalletTokenAccounts,
         auditMints,
         findFirstSolFunder,
         simulateSwapTransaction,

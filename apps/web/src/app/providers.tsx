@@ -6,6 +6,8 @@ import {
   createSolanaMainnet,
   createWalletUiConfig,
 } from "@wallet-ui/react";
+import { TradeDrawer } from "@/components/TradeDrawer";
+import { TradeDrawerProvider } from "@/components/TradeDrawerContext";
 import { WalletDrawerProvider } from "@/components/WalletDrawerContext";
 import { WalletProfileDrawer } from "@/components/WalletProfileDrawer";
 import { FreshnessProvider } from "@/lib/use-freshness";
@@ -26,8 +28,11 @@ export function Providers({ children }: { children: ReactNode }) {
     <WalletUi config={walletUiConfig}>
       <FreshnessProvider>
         <WalletDrawerProvider>
-          {children}
-          <WalletProfileDrawer />
+          <TradeDrawerProvider>
+            {children}
+            <WalletProfileDrawer />
+            <TradeDrawer />
+          </TradeDrawerProvider>
         </WalletDrawerProvider>
       </FreshnessProvider>
     </WalletUi>

@@ -12,6 +12,7 @@ import {
   TierBadge,
 } from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
+import { TradeTrigger } from "@/components/TradeTrigger";
 import { WalletTrigger } from "@/components/WalletTrigger";
 import {
   fetchOverview,
@@ -317,6 +318,7 @@ export default function OverviewPage() {
                     <th>Quorum</th>
                     <th className="num">Impact</th>
                     <th>CopyGuard</th>
+                    <th className="num">Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -361,6 +363,15 @@ export default function OverviewPage() {
                         </td>
                         <td>
                           <CopyGuardBadge verdict={swarm.copyGuardVerdict} />
+                        </td>
+                        <td className="num">
+                          <TradeTrigger
+                            tokenMint={swarm.tokenMint}
+                            symbol={swarm.symbol}
+                            priceUsd={swarm.currentPriceUsd}
+                            label={swarm.copyGuardVerdict === "BLOCKED" ? "Inspect" : "Buy"}
+                            variant="inline"
+                          />
                         </td>
                       </tr>
                     );
@@ -518,6 +529,7 @@ export default function OverviewPage() {
                   <th>DEX</th>
                   <th>Tx</th>
                   <th className="num">Time</th>
+                  <th className="num">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -558,6 +570,15 @@ export default function OverviewPage() {
                       </a>
                     </td>
                     <td className="mono num text-muted">{formatRelativeTime(trade.blockTimestamp)}</td>
+                    <td className="num">
+                      <TradeTrigger
+                        tokenMint={trade.tokenMint}
+                        symbol={trade.tokenSymbol}
+                        priceUsd={trade.priceUsd}
+                        label="Buy"
+                        variant="inline"
+                      />
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -8,13 +8,16 @@ import { useFreshness } from "@/lib/use-freshness";
 
 const NAV_LINKS = [
   { href: "/", label: "Overview" },
+  { href: "/token", label: "Trade" },
+  { href: "/portfolio", label: "Portfolio" },
   { href: "/heatmap", label: "Heatmap" },
   { href: "/swarms", label: "Swarms" },
+  { href: "/rwas", label: "RWAs" },
+  { href: "/agents", label: "Agents" },
+  { href: "/proof-wall", label: "Proof Wall" },
+  { href: "/leaderboard", label: "Leaderboard" },
   { href: "/feed", label: "Feed" },
   { href: "/tape", label: "Tape" },
-  { href: "/leaderboard", label: "Leaderboard" },
-  { href: "/proof-wall", label: "Proof Wall" },
-  { href: "/rwas", label: "RWAs" },
   { href: "/diagnose", label: "Diagnose" },
 ] as const;
 

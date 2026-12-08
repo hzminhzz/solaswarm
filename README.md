@@ -79,8 +79,8 @@ SolaSwarm reads, audits, simulates, and builds non-custodial execution payloads 
 
 SolaSwarm monetizes execution safety and machine-readable compliance rather than paywalling or reselling CoinGecko market data:
 
-1. **CopyGuard-Gated Buy/Sell Solana Spot & RWA Execution (`POST /v1/copyguard/simulate`):** Routes both Buy (`USDC/SOL -> token`) and Sell (`token -> USDC/SOL`) swaps through **Jupiter Swap v1 `ExactIn`** using an initialized settlement-mint `feeAccount` (`USDC` / `WSOL`) and `platformFeeBps`. Empirically verified on Solana Mainnet across SPL tokens and Token-2022 RWAs, and formally proved in `packages/swarm-machine/spec/copyGuardExec/` (`22` Dafny obligations: `platformFeeBps <= 100` cap and fail-closed whenever a fee account is missing or unconfigured). Commercial target is **`35 bps`** vs. **`100 bps`** on Axiom/GMGN/Photon; kept strictly at **`0 bps` during the hackathon** per CoinGecko hackathon access terms.
-2. **B2B / AI-Agent CopyGuard API (`POST /v1/copyguard/audit`, `GET /v1/copyguard/schema`):** Machine-readable Token-2022 extension + Jupiter round-trip safety gate returning deterministic verdicts (`SAFE` / `CAUTION` / `BLOCKED`), `canExecute`, and `machineCode` for trading bots, wallets, and autonomous agents. Designed **`x402`-ready** (`$0.005/call` planned) and formally proved to consume **`0` CoinGecko credits** — pure Solana Mainnet RPC + Jupiter Swap v1, with zero CoinGecko data resale.
+1. **CopyGuard-Gated Buy/Sell Terminal, Quick-Trade Drawer & Non-Custodial Portfolio (`POST /v1/copyguard/simulate`, `GET /v1/portfolio/:address`):** Inline `Buy` buttons across `/`, `/heatmap`, `/swarms`, `/rwas`, `/feed`, and `/tape` open a global slide-over CopyGuard Trade Drawer (with an above-the-fold sticky Buy/Sell rail on `/token`), while `/portfolio` reads live Solana Mainnet SPL + Token-2022 balances with per-holding CopyGuard verdicts and `25% / 50% / 75% / 100%` exact-raw Quick Sell. Both Buy (`USDC/SOL -> token`) and Sell (`token -> USDC/SOL`) route through **Jupiter Swap v1 `ExactIn`** using settlement-mint `feeAccount`s (`USDC` / `WSOL`) and `platformFeeBps`, formally proved in `packages/swarm-machine/spec/copyGuardExec/` (`22` Dafny obligations: `platformFeeBps <= 100` cap and fail-closed whenever a fee account is missing). Commercial target is **`35 bps`** vs. **`100 bps`** on Axiom/GMGN/Photon; kept strictly at **`0 bps` during the hackathon** per CoinGecko hackathon access terms.
+2. **AI-Agent Skills Hub & B2B CopyGuard API (`/agents`, `/SKILL.md`, `POST /v1/copyguard/audit`, `GET /v1/copyguard/schema`):** Dedicated agent hub with a downloadable `SKILL.md` (`https://solaswarm.minhvh-coding.workers.dev/SKILL.md`), live CopyGuard Audit playground, and 8 live-endpoint skills returning deterministic verdicts (`SAFE` / `CAUTION` / `BLOCKED`), `canExecute`, and `machineCode` with **zero private-key custody**, **zero `$100` deposit gate**, **`x402`-ready** metering (`$0.005/call` planned), and Dafny-proved **`0` CoinGecko credits** on `/v1/copyguard/audit` (pure Solana Mainnet RPC + Jupiter Swap v1).
 
 ---
 
@@ -105,10 +105,10 @@ Traditional smart-money dashboards break on Solana spot DEXs in four structural 
 |---|---|---|
 | `@solaswarm/swarm-machine` | `vibestack check --frozen` (`Vibestack 0.4.0` Quint + Dafny) | **`130/130` Dafny obligations proved** (`86` swarm-machine + `22` `cohortIntel` + `22` `copyGuardExec`, `0` unproved) |
 | `@solaswarm/swarm-machine` | `pnpm mutate:machine` | **`100%` mutants killed (`0` survived)** |
-| `@solaswarm/api` | `pnpm test:api` (`Vitest 5.1`) | **`5/5` test suites, `59/59` tests passing** (all 17 HTTP routes, Neon Postgres 18 persistence & write-once triggers, IPv6 `/48` rate limits, atomic credit circuit-breaker, SingleFlight coalescing, CopyGuard, anti-bot scoring, `/v1/intel/matrix`) |
+| `@solaswarm/api` | `pnpm test:api` (`Vitest 5.1`) | **`5/5` test suites, `64/64` tests passing** (all 18 HTTP routes including `/v1/portfolio/:address`, `/v1/copyguard/audit`, `/v1/copyguard/schema`, Neon Postgres 18 persistence & write-once triggers, IPv6 `/48` rate limits, atomic credit circuit-breaker, SingleFlight coalescing, CopyGuard, anti-bot scoring, `/v1/intel/matrix`) |
 | `@solaswarm/api` (Worker) | `pnpm typecheck:api` & `pnpm typecheck:worker` | **0 TS errors**, pure Cloudflare Workers + Neon Serverless Postgres 18 HTTP runtime (`*/15 * * * *` Cron Trigger + `worker_locks` lease) |
 | Live Solana Mainnet Crucible | `pnpm crucible` | **5/5 live mainnet assertions passed** (`syntheticFallbackCount=0`, Wintermute bot rejected live, Securitize `NVDA` frozen blocked, xStocks `NVDAx` scaled UI allowlisted, live Jupiter round-trip impact & OHLCV outcome) |
-| `@solaswarm/web` | `pnpm typecheck:web` & `pnpm build:web` | **0 TS errors**, **`11/11` static Next.js 16.5 routes** (`/`, `/heatmap`, `/swarms`, `/feed`, `/tape`, `/leaderboard`, `/proof-wall`, `/rwas`, `/token`, `/wallet`, `/diagnose`) exported to `apps/web/out/` with `_redirects` & `_headers` |
+| `@solaswarm/web` | `pnpm typecheck:web` & `pnpm build:web` | **0 TS errors**, **`13/13` static Next.js 16.5 routes** (`/`, `/token`, `/portfolio`, `/agents`, `/heatmap`, `/swarms`, `/feed`, `/tape`, `/leaderboard`, `/proof-wall`, `/rwas`, `/wallet`, `/diagnose`) + `/SKILL.md` exported to `apps/web/out/` with `_redirects` & `_headers` |
 
 ---
 
@@ -140,13 +140,14 @@ solaswarm/
 │   ├── src/persistence.ts       # Neon Postgres 18 (prod) + memory/DO SQLite layers, write-once triggers, worker_locks
 │   ├── src/rate-limit.ts        # CF-Connecting-IP + IPv6 /48 normalization
 │   ├── src/single-flight.ts     # Effect Deferred request coalescing
-│   ├── src/app.ts               # 17 HTTP routes, strict CORS & security headers
+│   ├── src/app.ts               # 18 HTTP routes (+ /v1/portfolio/:address), strict CORS & security headers
 │   ├── src/coordinator-do.ts    # WorkerEnv config builder + fallback DO coordinator
 │   └── src/worker.ts            # Cloudflare Worker entrypoint (fetch + */15 * * * * scheduled Cron)
-├── apps/web/                    # Next.js 16.5 static export (11/11 routes) + @wallet-ui/react@4.4.1
+├── apps/web/                    # Next.js 16.5 static export (13/13 routes) + @wallet-ui/react@4.4.1
+│   ├── public/SKILL.md          # Downloadable AI-agent skill definition for CopyGuard & smart-money APIs
 │   ├── public/_headers          # Strict CSP, X-Frame-Options: DENY, nosniff, Permissions-Policy
 │   ├── public/_redirects        # /token/*, /wallet/*, /diagnostic/result/* -> canonical query routes
-│   └── src/app/                 # /, /heatmap, /swarms, /feed, /tape, /leaderboard, /proof-wall, /rwas, /token, /wallet, /diagnose
+│   └── src/app/                 # /, /token, /portfolio, /agents, /heatmap, /swarms, /feed, /tape, /leaderboard, /proof-wall, /rwas, /wallet, /diagnose
 ├── docs/screenshots/            # Verified desktop terminal captures embedded above
 └── scripts/
     ├── load-dev-env.ts          # Dev-only local CLI key loader (never bundled into Workers)
