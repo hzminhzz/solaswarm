@@ -1,0 +1,665 @@
+import type { SwarmDirection, SwarmPhase } from "@solaswarm/swarm-machine";
+import type { WalletLeakArchetype, WalletTier } from "./scoring.ts";
+
+export const COINGECKO_ATTRIBUTION = "Powered by CoinGecko API" as const;
+export const SOLASWARM_DISCLAIMER =
+  "Analytics & simulation only — not financial advice. SolaSwarm never holds private keys or executes custody transactions." as const;
+
+export type MarketRegime = "RISK-ON" | "CHOPPY" | "RISK-OFF";
+export type CopyGuardVerdict = "SAFE" | "CAUTION" | "BLOCKED";
+export type AssetClass = "crypto" | "rwa" | "stable";
+export type DataOrigin = "live" | "seed";
+export type ProvenanceOrigin = "live" | "mixed" | "seed";
+
+export interface ProvenanceMeta {
+  readonly source: string;
+  readonly updatedAt: string;
+  readonly intervalLabel: string;
+  readonly rowsShown: number;
+  readonly rowsAvailable: number;
+  readonly attribution: string;
+  readonly dataOrigin: ProvenanceOrigin;
+  readonly liveCount: number;
+  readonly seedCount: number;
+  readonly nextRefreshAt: string | null;
+}
+
+export interface HealthResponse {
+  readonly status: "ok";
+  readonly service: "solaswarm-api";
+  readonly now: string;
+  readonly solanaEpoch: string | null;
+  readonly solanaSlot: string | null;
+  readonly alarmLastTickAt: string | null;
+  readonly nextAlarmAt: string | null;
+  readonly tickCount: number;
+  readonly alarmIntervalMs: number;
+  readonly seededAt: string | null;
+  readonly creditBudget: {
+    readonly dayUtc: string;
+    readonly globalUsed: number;
+    readonly globalLimit: number;
+    readonly diagnoseUsed: number;
+    readonly diagnoseLimit: number;
+  };
+  readonly cohortCounts: {
+    readonly scanned: number;
+    readonly proven: number;
+    readonly rejected: number;
+    readonly liveScanned: number;
+    readonly liveProven: number;
+    readonly seedScanned: number;
+    readonly seedProven: number;
+  };
+  readonly swarmCounts: {
+    readonly liveTotal: number;
+    readonly liveConfirmed: number;
+    readonly liveWatching: number;
+    readonly seedTotal: number;
+  };
+  readonly proofWallCount: number;
+  readonly proofWallLiveCount: number;
+  readonly proofWallSeedCount: number;
+  readonly attribution: string;
+}
+
+export interface UniverseFunnel {
+  readonly scanned: number;
+  readonly botsRejected: number;
+  readonly negativePnlRejected: number;
+  readonly insufficientSampleRejected: number;
+  readonly sybilCollapsed: number;
+  readonly provenTierA: number;
+  readonly provenTierB: number;
+  readonly provenTotal: number;
+}
+
+export interface RegimePulse {
+  readonly regime: MarketRegime;
+  readonly conviction: 1 | 2 | 3 | 4 | 5;
+  readonly solPriceUsd: number | null;
+  readonly sol24hChangePct: number | null;
+  readonly activeAccumulationSwarms: number;
+  readonly activeDistributionSwarms: number;
+  readonly buySharePct: number;
+  readonly updatedAt: string;
+}
+
+export interface LeaderboardWalletRow {
+  readonly walletAddress: string;
+  readonly label: string | null;
+  readonly tier: WalletTier;
+  readonly skillScore: number;
+  readonly proven: boolean;
+  readonly decidedTokens: number;
+  readonly winningTokens: number;
+  readonly losingTokens: number;
+  readonly winRate: number;
+  readonly wilsonLowerBound: number;
+  readonly realizedPnlUsd: number;
+  readonly unrealizedPnlUsd: number;
+  readonly profitFactor: number;
+  readonly anomalousBps: number;
+  readonly avgHoldSec: number;
+  readonly tradesPerDay: number;
+  readonly offDexTaintPct: number;
+  readonly missingTailLossUsd: number;
+  readonly portfolioValueUsd: number | null;
+  readonly isMarketMakerOrArb: boolean;
+  readonly botSignals: ReadonlyArray<string>;
+  readonly rejectionReasons: ReadonlyArray<string>;
+  readonly leakArchetype: WalletLeakArchetype;
+  readonly funderAddress: string | null;
+  readonly rootFunderAddress: string | null;
+  readonly funderClusterId: string;
+  readonly sourceTokenSymbol: string | null;
+  readonly origin: DataOrigin;
+  readonly scoredAt?: string;
+}
+
+export interface SwarmFormationRow {
+  readonly formationKey: string;
+  readonly origin: DataOrigin;
+  readonly tokenMint: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly poolAddress: string;
+  readonly dexId: string | null;
+  readonly phase: SwarmPhase;
+  readonly direction: SwarmDirection;
+  readonly observedArrivals: number;
+  readonly independentClusters: number;
+  readonly requiredClusters: number;
+  readonly sybilFlags: number;
+  readonly firstEntryAt: number;
+  readonly windowSec: number;
+  readonly confirmedAt: number;
+  readonly entryPriceMicroUsd: number;
+  readonly currentPriceUsd: number | null;
+  readonly poolReserveUsd: number;
+  readonly roundTripImpactBps: number;
+  readonly blockingToken2022Flags: number;
+  readonly copyGuardVerdict: CopyGuardVerdict;
+  readonly signalHash: number;
+  readonly proofWallIndex: number;
+  readonly outcomeRecorded: boolean;
+  readonly outcomeReturnBps: number;
+  readonly walletAddresses: ReadonlyArray<string>;
+  readonly updatedAt: string;
+}
+
+export interface ProofWallRow {
+  readonly id: number;
+  readonly formationKey: string;
+  readonly origin: DataOrigin;
+  readonly tokenMint: string;
+  readonly symbol: string;
+  readonly direction: SwarmDirection;
+  readonly entryPriceMicroUsd: number;
+  readonly currentPriceUsd: number | null;
+  readonly confirmedAt: number;
+  readonly signalHash: number;
+  readonly independentClusters: number;
+  readonly poolReserveUsd: number;
+  readonly roundTripImpactBps: number;
+  readonly phase: SwarmPhase;
+  readonly outcomeRecorded: boolean;
+  readonly outcomeReturnBps: number;
+  readonly unrealizedReturnBps: number | null;
+  readonly resolvedAt: number | null;
+}
+
+export interface ProofWallResponse {
+  readonly summary: {
+    readonly totalEntries: number;
+    readonly activeCount: number;
+    readonly resolvedCount: number;
+    readonly hitCount: number;
+    readonly hitRate: number | null;
+    readonly medianReturnBps: number | null;
+    readonly formalGuarantee: {
+      readonly engine: "Vibestack 0.4.0 (Quint + Dafny)";
+      readonly dafnyObligationsProved: number;
+      readonly mutantsKilledPct: number;
+      readonly writeOnceSqlTriggers: boolean;
+    };
+  };
+  readonly entries: ReadonlyArray<ProofWallRow>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface TapeTradeRow {
+  readonly id: string;
+  readonly txHash: string;
+  readonly blockTimestamp: string;
+  readonly tokenMint: string;
+  readonly tokenSymbol: string;
+  readonly poolAddress: string | null;
+  readonly poolDex: string | null;
+  readonly walletAddress: string;
+  readonly walletTier: WalletTier | null;
+  readonly walletProven: boolean;
+  readonly kind: "buy" | "sell";
+  readonly volumeInUsd: number;
+  readonly priceUsd: number | null;
+  readonly isAnomalous: boolean;
+}
+
+export interface TapeResponse {
+  readonly buysCount: number;
+  readonly sellsCount: number;
+  readonly buyVolumeUsd: number;
+  readonly sellVolumeUsd: number;
+  readonly trades: ReadonlyArray<TapeTradeRow>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface CopyGuardAssessment {
+  readonly tokenMint: string;
+  readonly symbol: string | null;
+  readonly verdict: CopyGuardVerdict;
+  readonly reasons: ReadonlyArray<string>;
+  readonly issuerRestrictions: ReadonlyArray<string>;
+  readonly tokenProgramLabel: "SPL" | "Token-2022";
+  readonly blockingToken2022Flags: number;
+  readonly extensionKinds: ReadonlyArray<string>;
+  readonly transferFeeBps: number;
+  readonly maxTransferFeeBps: number;
+  readonly defaultAccountStateFrozen: boolean;
+  readonly pausable: boolean;
+  readonly paused: boolean;
+  readonly nonTransferable: boolean;
+  readonly permanentDelegate: string | null;
+  readonly transferHookProgramId: string | null;
+  readonly scaledUiMultiplier: number | null;
+  readonly curatedRwaAllowlisted: boolean;
+  readonly poolReserveUsd: number | null;
+  readonly roundTripImpactBps: number | null;
+  readonly routeDexes: ReadonlyArray<string>;
+  readonly gtScore: number | null;
+  readonly top10HolderPct: number | null;
+  readonly tradeSizeUsd: number;
+}
+
+export interface RwaAssetRow {
+  readonly mint: string;
+  readonly symbol: string;
+  readonly name: string;
+  readonly issuer: string;
+  readonly category: "tokenized-equity" | "tokenized-etf" | "commodity" | "treasury";
+  readonly underlyingTicker: string;
+  readonly curatedRwaAllowlisted: boolean;
+  readonly isNegativeControl: boolean;
+  readonly priceUsd: number | null;
+  readonly priceChangePct24h: number | null;
+  readonly volume24hUsd: number | null;
+  readonly marketCapUsd: number | null;
+  readonly reserveInUsd: number | null;
+  readonly roundTripImpactBps: number | null;
+  readonly marketHoursStatus: "US Equities Open" | "Off-Hours Onchain Liquidity" | "24/7 Treasury";
+  readonly copyGuard: CopyGuardAssessment;
+}
+
+export interface RwasResponse {
+  readonly marketHoursStatus: "US Equities Open" | "Off-Hours Onchain Liquidity";
+  readonly assets: ReadonlyArray<RwaAssetRow>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface OverviewResponse {
+  readonly pulse: RegimePulse;
+  readonly funnel: UniverseFunnel;
+  readonly activeSwarms: ReadonlyArray<SwarmFormationRow>;
+  readonly topWallets: ReadonlyArray<LeaderboardWalletRow>;
+  readonly proofWallSummary: ProofWallResponse["summary"];
+  readonly recentTape: ReadonlyArray<TapeTradeRow>;
+  readonly diagnosticPresets: ReadonlyArray<{
+    readonly address: string;
+    readonly label: string;
+    readonly note: string;
+    readonly tier: WalletTier;
+    readonly realizedPnlUsd: number;
+  }>;
+  readonly attribution: string;
+  readonly disclaimer: string;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface LeaderboardResponse {
+  readonly proven: ReadonlyArray<LeaderboardWalletRow>;
+  readonly rejected: ReadonlyArray<LeaderboardWalletRow>;
+  readonly funnel: UniverseFunnel;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface SwarmsResponse {
+  readonly active: ReadonlyArray<SwarmFormationRow>;
+  readonly recent: ReadonlyArray<SwarmFormationRow>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface TokenDetailResponse {
+  readonly mint: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly imageUrl: string | null;
+  readonly coingeckoCoinId: string | null;
+  readonly priceUsd: number | null;
+  readonly fdvUsd: number | null;
+  readonly marketCapUsd: number | null;
+  readonly volume24hUsd: number | null;
+  readonly totalReserveInUsd: number | null;
+  readonly gtScore: number | null;
+  readonly websites: ReadonlyArray<string>;
+  readonly copyGuard: CopyGuardAssessment;
+  readonly ohlcv: ReadonlyArray<{
+    readonly ts: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+    readonly volume: number;
+  }>;
+  readonly topHolders: ReadonlyArray<{
+    readonly rank: number;
+    readonly address: string;
+    readonly label: string | null;
+    readonly percentage: number | null;
+    readonly valueUsd: number | null;
+    readonly realizedPnlUsd: number | null;
+  }>;
+  readonly smartMoneyConcentration: {
+    readonly activeSwarm: SwarmFormationRow | null;
+    readonly recentSmartTrades: ReadonlyArray<TapeTradeRow>;
+  };
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface WalletProfileResponse {
+  readonly walletAddress: string;
+  readonly score: LeaderboardWalletRow;
+  readonly funderLineage: {
+    readonly funderAddress: string | null;
+    readonly rootFunderAddress: string | null;
+    readonly hopChain: ReadonlyArray<string>;
+    readonly method: string;
+    readonly historyTruncated: boolean;
+    readonly funderClusterId: string;
+  };
+  readonly balances: ReadonlyArray<{
+    readonly mint: string;
+    readonly symbol: string;
+    readonly name: string | null;
+    readonly balanceUi: number;
+    readonly priceUsd: number | null;
+    readonly valueUsd: number | null;
+    readonly h24PriceChangePercentage: number | null;
+  }>;
+  readonly recentTrades: ReadonlyArray<{
+    readonly txHash: string;
+    readonly blockTimestamp: string | null;
+    readonly kind: "buy" | "sell" | "unknown";
+    readonly tokenMint: string | null;
+    readonly tokenSymbol: string | null;
+    readonly poolDex: string | null;
+    readonly volumeInUsd: number;
+    readonly isAnomalous: boolean;
+  }>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface DiagnosticResponse {
+  readonly walletAddress: string;
+  readonly cached: boolean;
+  readonly diagnosedAt: string;
+  readonly verdict: "PROVEN_EDGE" | "BOT_OR_MM_FILTERED" | "NEGATIVE_SKEW_LEAK" | "DEVELOPING" | "SMALL_SAMPLE";
+  readonly archetypeLabel: string;
+  readonly score: LeaderboardWalletRow;
+  readonly insight: {
+    readonly headline: string;
+    readonly subInsights: ReadonlyArray<string>;
+    readonly chips: ReadonlyArray<{ readonly label: string; readonly tone: "good" | "warn" | "bad" | "neutral" }>;
+  };
+  readonly expectancy: {
+    readonly avgWinUsd: number;
+    readonly avgLossUsd: number;
+    readonly expectancyUsd: number;
+    readonly payoffRatio: number | null;
+  };
+  readonly streaks: {
+    readonly bestWinStreak: number;
+    readonly worstLossStreak: number;
+    readonly currentStreak: number;
+  };
+  readonly winRateBySize: ReadonlyArray<{
+    readonly bucket: "<$1K" | "$1K-$10K" | "$10K-$50K" | ">$50K";
+    readonly decided: number;
+    readonly wins: number;
+    readonly winRate: number;
+    readonly realizedPnlUsd: number;
+  }>;
+  readonly equityCurve: ReadonlyArray<{
+    readonly label: string;
+    readonly cumulativePnlUsd: number;
+    readonly drawdownUsd: number;
+  }>;
+  readonly perTokenSkill: ReadonlyArray<{
+    readonly mint: string;
+    readonly symbol: string;
+    readonly assetClass: AssetClass;
+    readonly buys: number;
+    readonly sells: number;
+    readonly realizedPnlUsd: number;
+    readonly unrealizedPnlUsd: number;
+    readonly volumeUsd: number;
+    readonly win: boolean;
+    readonly status: "WIN" | "LOSS" | "OPEN" | "FLAT";
+  }>;
+  readonly tradeHistory: {
+    readonly recent: ReadonlyArray<{
+      readonly txHash: string;
+      readonly blockTimestamp: string | null;
+      readonly kind: "buy" | "sell" | "unknown";
+      readonly tokenMint: string | null;
+      readonly tokenSymbol: string | null;
+      readonly poolDex: string | null;
+      readonly volumeInUsd: number;
+      readonly isAnomalous: boolean;
+    }>;
+    readonly biggestWins: ReadonlyArray<{
+      readonly mint: string;
+      readonly symbol: string;
+      readonly realizedPnlUsd: number;
+      readonly volumeUsd: number;
+    }>;
+    readonly biggestLosses: ReadonlyArray<{
+      readonly mint: string;
+      readonly symbol: string;
+      readonly realizedPnlUsd: number;
+      readonly volumeUsd: number;
+    }>;
+  };
+  readonly activityHeatmap: ReadonlyArray<{
+    readonly dayOfWeek: number; // 0=Sun..6=Sat UTC
+    readonly hourUtc: number;   // 0..23
+    readonly count: number;
+  }>;
+  readonly peerComparison: {
+    readonly cohortMedianWinRate: number;
+    readonly cohortMedianProfitFactor: number;
+    readonly cohortMedianRealizedPnlUsd: number;
+    readonly cohortMedianHoldSec: number;
+    readonly cohortSize: number;
+  };
+  readonly holdings: ReadonlyArray<{
+    readonly mint: string;
+    readonly symbol: string;
+    readonly balanceUi: number;
+    readonly valueUsd: number | null;
+    readonly h24PriceChangePercentage: number | null;
+  }>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface CopyGuardSimulateRequest {
+  readonly tokenMint: string;
+  readonly inputMint?: string;
+  readonly amountUsd: number;
+  readonly userPublicKey?: string;
+  readonly slippageBps?: number;
+}
+
+export interface CopyGuardSimulateResponse {
+  readonly tokenMint: string;
+  readonly inputMint: string;
+  readonly amountUsd: number;
+  readonly slippageBps: number;
+  readonly copyGuard: CopyGuardAssessment;
+  readonly quote: {
+    readonly inputAmountRaw: string;
+    readonly estimatedOutAmountRaw: string;
+    readonly exitUsdcAmountRaw: string | null;
+    readonly roundTripImpactBps: number | null;
+    readonly buyPriceImpactPct: number | null;
+    readonly routeDexes: ReadonlyArray<string>;
+  } | null;
+  readonly simulation: {
+    readonly destAta: string;
+    readonly destTokenProgram: string;
+    readonly err: unknown;
+    readonly unitsConsumed: number | null;
+    readonly destAtaDeltaRaw: string;
+    readonly logsPreview: ReadonlyArray<string>;
+    readonly unsignedSwapTransaction: string;
+    readonly lastValidBlockHeight: number;
+  } | null;
+  readonly disclaimer: string;
+  readonly attribution: string;
+}
+
+export interface HeatmapTokenRow {
+  readonly mint: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly assetClass: "crypto" | "rwa";
+  readonly priceUsd: number | null;
+  readonly priceChangePct24h: number | null;
+  readonly volume24hUsd: number;
+  readonly reserveInUsd: number;
+  readonly smartBuyCount: number;
+  readonly smartSellCount: number;
+  readonly consensusPct: number; // 0..100 buy share
+  readonly direction: SwarmDirection;
+  readonly conviction: 1 | 2 | 3 | 4 | 5;
+  readonly activeProvenWallets: number;
+  readonly swarmPhase: SwarmPhase | null;
+  readonly copyGuardVerdict: CopyGuardVerdict;
+}
+
+export interface HeatmapResponse {
+  readonly tokens: ReadonlyArray<HeatmapTokenRow>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface FeedCardRow {
+  readonly id: string;
+  readonly arc: "swarm_accumulation" | "smart_exit" | "proof_wall_resolved" | "rwa_liquidity";
+  readonly headline: string;
+  readonly verdictBlurb: string;
+  readonly crowdContrast: string;
+  readonly tokenMint: string;
+  readonly symbol: string;
+  readonly direction: SwarmDirection;
+  readonly phase: SwarmPhase;
+  readonly conviction: 1 | 2 | 3 | 4 | 5;
+  readonly independentClusters: number;
+  readonly roundTripImpactBps: number | null;
+  readonly returnBps: number | null;
+  readonly copyGuardVerdict: CopyGuardVerdict;
+  readonly tweetText: string;
+  readonly timestamp: string;
+}
+
+export interface FeedResponse {
+  readonly cards: ReadonlyArray<FeedCardRow>;
+  readonly provenance: ProvenanceMeta;
+}
+
+export type CohortWindowKey = "24h" | "7d" | "30d" | "all";
+export type CohortBand = "skill" | "scale";
+export type CohortId =
+  | "tier_a"
+  | "tier_b"
+  | "developing"
+  | "rejected_bots"
+  | "mega_whales"
+  | "whales"
+  | "sharks";
+export type CohortSentiment =
+  | "very_bullish"
+  | "bullish"
+  | "neutral"
+  | "bearish"
+  | "very_bearish";
+
+export interface CohortDefinition {
+  readonly id: CohortId;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly band: CohortBand;
+  readonly description: string;
+  readonly isContrarian?: boolean;
+}
+
+export interface CohortMatrixCell {
+  readonly cohortId: CohortId;
+  readonly buyUsd: number;
+  readonly sellUsd: number;
+  readonly netUsd: number;
+  readonly totalUsd: number;
+  readonly walletCount: number;
+  readonly clusterCount: number;
+  readonly biasPct: number;
+  readonly sentiment: CohortSentiment;
+  readonly topWallets: ReadonlyArray<string>;
+}
+
+export interface CohortMatrixTokenRow {
+  readonly mint: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly assetClass: AssetClass;
+  readonly priceUsd: number | null;
+  readonly priceChangePct24h: number | null;
+  readonly volume24hUsd: number;
+  readonly reserveInUsd: number;
+  readonly copyGuardVerdict: CopyGuardVerdict;
+  readonly totalFlowUsd: number;
+  readonly provenNetUsd: number;
+  readonly botNetUsd: number;
+  readonly origin: DataOrigin;
+  readonly cells: Readonly<Record<CohortId, CohortMatrixCell>>;
+}
+
+export interface CohortSummaryCard {
+  readonly cohort: CohortDefinition;
+  readonly totalWallets: number;
+  readonly activeWalletsInWindow: number;
+  readonly buyUsd: number;
+  readonly sellUsd: number;
+  readonly netUsd: number;
+  readonly biasPct: number;
+  readonly sentiment: CohortSentiment;
+  readonly topTokens: ReadonlyArray<{
+    readonly mint: string;
+    readonly symbol: string;
+    readonly netUsd: number;
+    readonly totalUsd: number;
+  }>;
+}
+
+export interface CohortMatrixResponse {
+  readonly window: CohortWindowKey;
+  readonly cohorts: ReadonlyArray<CohortDefinition>;
+  readonly summaries: ReadonlyArray<CohortSummaryCard>;
+  readonly rows: ReadonlyArray<CohortMatrixTokenRow>;
+  readonly totalFlowsInWindow: number;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface IntelligenceStateResponse {
+  readonly stateUpdatedAt: string;
+  readonly stateUpdatedAtMs: number;
+  readonly nextStateUpdateAt: string | null;
+  readonly nextStateUpdateAtMs: number | null;
+  readonly tickCount: number;
+  readonly alarmIntervalMs: number;
+  readonly solanaSlot: string | null;
+  readonly liveWalletCount: number;
+  readonly liveProvenCount: number;
+  readonly liveSwarmCount: number;
+  readonly liveFlowCount: number;
+  readonly provenFlowCount?: number;
+  readonly botFlowCount?: number;
+  readonly freshness: "current" | "behind" | "overdue";
+}
+
+export interface SolaSwarmSeedSnapshot {
+  readonly generatedAt: string;
+  readonly solanaEpoch: string | null;
+  readonly solanaSlot: string | null;
+  readonly pulse: RegimePulse;
+  readonly funnel: UniverseFunnel;
+  readonly wallets: ReadonlyArray<
+    Omit<LeaderboardWalletRow, "origin"> & { readonly origin?: DataOrigin }
+  >;
+  readonly swarms: ReadonlyArray<
+    Omit<SwarmFormationRow, "origin"> & { readonly origin?: DataOrigin }
+  >;
+  readonly proofWall: ReadonlyArray<
+    Omit<ProofWallRow, "origin"> & { readonly origin?: DataOrigin }
+  >;
+  readonly tape: ReadonlyArray<TapeTradeRow>;
+  readonly rwas: ReadonlyArray<RwaAssetRow>;
+  readonly diagnosticPresets: OverviewResponse["diagnosticPresets"];
+}

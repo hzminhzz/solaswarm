@@ -1,0 +1,3 @@
+/token/* /token?mint=:splat 302
+/wallet/* /wallet?address=:splat 302
+/diagnostic/result/* /diagnose?address=:splat 302

@@ -1,0 +1,30 @@
+{
+  "name": "solaswarm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "check:machine": "pnpm --filter @solaswarm/swarm-machine check",
+    "mutate:machine": "pnpm --filter @solaswarm/swarm-machine exec vibestack mutate spec/index.md",
+    "typecheck:api": "pnpm --filter @solaswarm/api typecheck",
+    "typecheck:worker": "pnpm --filter @solaswarm/api typecheck:worker",
+    "test:api": "pnpm --filter @solaswarm/api test",
+    "deploy:api:dry-run": "pnpm --filter @solaswarm/api deploy:dry-run",
+    "crucible": "node --env-file-if-exists=.env scripts/crucible.ts",
+    "seed:build": "node --env-file-if-exists=.env scripts/build-seed.ts",
+    "typecheck:web": "pnpm --filter @solaswarm/web typecheck",
+    "build:web": "pnpm --filter @solaswarm/web build"
+  },
+  "devDependencies": {
+    "@solana-program/token": "^0.18.0",
+    "@solana-program/token-2022": "^0.20.2",
+    "@solana/kit": "^8.4.0",
+    "@solaswarm/swarm-machine": "workspace:*",
+    "@types/node": "^26.6.6",
+    "effect": "4.1.1",
+    "typescript": "6.0.3"
+  }
+}

@@ -1,0 +1,190 @@
+{
+  "version": 1,
+  "specs": {
+    "spec/cohortIntel/index.md": {
+      "@document": [
+        "633b1f1b1ce8"
+      ],
+      "## Domain": [
+        "e3b0c44298fc"
+      ],
+      "Domain / Freshness status, flow event, and cohort state records": [
+        "fb06821fdbf6",
+        "273486d40607"
+      ],
+      "Domain / Entry recency window constants and flow volume bounds": [
+        "10e2fa2d1418",
+        "1154a18626b2"
+      ],
+      "Domain / Window and cohort flow validation predicates": [
+        "576e02090a21",
+        "cd070df81761",
+        "367b26bd3d03"
+      ],
+      "Domain / Inductive safety invariants": [
+        "f56d4a89c070",
+        "428f267687c1",
+        "0e375fa6d393"
+      ],
+      "Domain / Cohort isolation and monotonic snapshot clock step laws": [
+        "889ac89fd8f8",
+        "788b6175ce1e",
+        "367b26bd3d03"
+      ],
+      "## Story: Monotonic Snapshot Advancement, Client Sync, and Overdue Freshness": [
+        "8ad19e1090bb"
+      ],
+      "Story: Monotonic Snapshot Advancement, Client Sync, and Overdue Freshness / Cohort intelligence starts Current at epoch zero in the 24h window": [
+        "e3b0c44298fc",
+        "1f7ef0c962d4",
+        "367b26bd3d03"
+      ],
+      "Story: Monotonic Snapshot Advancement, Client Sync, and Overdue Freshness / Advancing a snapshot moves stateUpdatedAt and clock forward and marks Behind when client lags": [
+        "e3b0c44298fc",
+        "d58ef5005223",
+        "67645e69cc88"
+      ],
+      "Story: Monotonic Snapshot Advancement, Client Sync, and Overdue Freshness / Acknowledging client sync catches up to stateUpdatedAt and sets Current or Overdue": [
+        "e3b0c44298fc",
+        "b8fc25730c84",
+        "67645e69cc88"
+      ],
+      "Story: Monotonic Snapshot Advancement, Client Sync, and Overdue Freshness / Marking overdue requires the logical clock to move past nextStateUpdateAt": [
+        "e3b0c44298fc",
+        "94a5059e736e",
+        "67645e69cc88"
+      ],
+      "Story: Monotonic Snapshot Advancement, Client Sync, and Overdue Freshness / Behind and Overdue freshness states are both reachable": [
+        "e3b0c44298fc",
+        "5b394ce4e4c1",
+        "67645e69cc88"
+      ],
+      "## Story: Entry Recency Window Filtering and Isolated Cohort Flow Accounting": [
+        "695f7c23f080"
+      ],
+      "Story: Entry Recency Window Filtering and Isolated Cohort Flow Accounting / Switching the entry recency window requires a valid window and resets all six flow counters": [
+        "e3b0c44298fc",
+        "7e59b064d4f2",
+        "0e375fa6d393"
+      ],
+      "Story: Entry Recency Window Filtering and Isolated Cohort Flow Accounting / Recording a cohort flow enforces monotonic clock, valid flow bounds, and strict cohort isolation": [
+        "e3b0c44298fc",
+        "13f373d02b17",
+        "0e375fa6d393"
+      ],
+      "Story: Entry Recency Window Filtering and Isolated Cohort Flow Accounting / Proven flows, bot flows, and all-time recency window aggregation are reachable": [
+        "e3b0c44298fc",
+        "ea7dae5a6c8f",
+        "367b26bd3d03"
+      ],
+      "## Domain: Simulation Bounds and Witnesses": [
+        "e3b0c44298fc"
+      ],
+      "Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses": [
+        "a557e10ff646",
+        "5ba34180eef4",
+        "367b26bd3d03"
+      ]
+    },
+    "spec/index.md": {
+      "@document": [
+        "33cd1e2acd83"
+      ],
+      "## Domain": [
+        "e3b0c44298fc"
+      ],
+      "Domain / Swarm formation state and boundary records": [
+        "9ffc5e4bdd3d",
+        "97691acfc7a8"
+      ],
+      "Domain / Policy thresholds and bounds": [
+        "a946325edcfa",
+        "d6ce4ceea2dc"
+      ],
+      "Domain / Validated smart wallet and liquidity gate checks": [
+        "4f721c411759",
+        "1788da20f26c",
+        "c9f6490a180d"
+      ],
+      "Domain / Inductive safety invariants": [
+        "f5cc73f7cf02",
+        "b0ea7b7ddd96",
+        "c9f6490a180d"
+      ],
+      "Domain / Monotonic clock, write-once Proof Wall, and terminal immutability": [
+        "d430bd1b7cc8",
+        "56e355cadf73",
+        "d2215cae021d"
+      ],
+      "## Story: PnL-Gated Watch Opening and Independent Cluster Accumulation": [
+        "b1b042566422"
+      ],
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / A new token formation starts cleanly in Quiet": [
+        "e3b0c44298fc",
+        "27067006d982",
+        "c9f6490a180d"
+      ],
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Opening a watch requires a valid PnL-gated smart wallet": [
+        "e3b0c44298fc",
+        "802fb9963e5d",
+        "f59bc9bce0a7"
+      ],
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Recording an independent entry requires below-quorum count, distinct wallet, distinct cluster, and active window": [
+        "e3b0c44298fc",
+        "2fcf8c735c16",
+        "f59bc9bce0a7"
+      ],
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Flagging a Sybil or duplicate cluster never inflates independent cluster counts": [
+        "e3b0c44298fc",
+        "340ce2788621",
+        "d2215cae021d"
+      ],
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Multi-cluster watching and Sybil flagging are reachable": [
+        "e3b0c44298fc",
+        "d7b59ce2e5d0",
+        "d2215cae021d"
+      ],
+      "## Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall": [
+        "0c0f94efcb7d"
+      ],
+      "Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall / Promoting a swarm requires cluster quorum, zero Sybil flags, valid liquidity/Token-2022 gate, and unexpired window": [
+        "e3b0c44298fc",
+        "5a61ee7bbe00",
+        "f59bc9bce0a7"
+      ],
+      "## Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting": [
+        "750853f54639"
+      ],
+      "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Invalidating an unconfirmed watch leaves the Proof Wall untouched": [
+        "e3b0c44298fc",
+        "029ef3a149b8",
+        "d2215cae021d"
+      ],
+      "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Closing a confirmed swarm records realized return and locks Exhausted": [
+        "e3b0c44298fc",
+        "dd3f3d602f8d",
+        "c9f6490a180d"
+      ],
+      "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Halting a confirmed swarm on pause or liquidity rug retains Proof Wall entry and records realized outcome": [
+        "e3b0c44298fc",
+        "4772a1922e50",
+        "c9f6490a180d"
+      ],
+      "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / All terminal outcomes are reachable": [
+        "e3b0c44298fc",
+        "a105ba558406",
+        "d2215cae021d"
+      ],
+      "## Domain: Simulation Bounds and Witnesses": [
+        "e3b0c44298fc"
+      ],
+      "Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses": [
+        "069d57ff2814",
+        "8eb032c13723",
+        "d2215cae021d"
+      ]
+    }
+  },
+  "contracts": {},
+  "unproved": {}
+}

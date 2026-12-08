@@ -1,0 +1,1074 @@
+import { Effect, Exit } from "effect";
+import { describe, expect, it } from "vitest";
+import {
+  buildValidatedLiquidityGate,
+  buildValidatedSmartWallet,
+  computeBlockingToken2022Flags,
+  computeDeterministicHash,
+  defaultWindowSec,
+  maxAnomalousBps,
+  maxRoundTripImpactBps,
+  maxTradesPerDay,
+  maxWindowSec,
+  minAvgHoldSec,
+  minDecidedTokens,
+  minProfitFactorBps,
+  minRealizedPnlCents,
+  minReserveCents,
+  minWindowSec,
+  SwarmFormationStore,
+  TOKEN_2022_FLAG_FREEZE_AUTHORITY,
+  TOKEN_2022_FLAG_FROZEN,
+  TOKEN_2022_FLAG_MINT_AUTHORITY,
+  TOKEN_2022_FLAG_PAUSABLE_UNPAUSED,
+  TOKEN_2022_FLAG_PAUSED,
+  TOKEN_2022_FLAG_PERMANENT_DELEGATE,
+  TOKEN_2022_FLAG_TRANSFER_FEE_EXCESSIVE,
+  validLiquidityGate,
+  validSmartWallet,
+  type LiquidityGate,
+  type SmartWallet,
+} from "../src/index.ts";
+
+const TOKEN_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+const POOL_ADDR = "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE";
+
+const CLEAN_BOT_DEFAULTS = {
+  isMarketMakerOrArb: false,
+  avgHoldSec: 3600,
+  tradesPerDay: 8,
+} as const;
+
+// spec/index.md, "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation"
+describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", () => {
+  it("enforces ValidSmartWallet PnL/anti-bot gate, rejects negative-PnL and bot traps, and flags Sybil shared-funder clusters without inflating cluster count", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* SwarmFormationStore;
+      const initialState = yield* store.get("token-watch");
+      expect(initialState.phase).toBe("Quiet");
+      expect(initialState.independentClusters).toBe(0);
+      expect(initialState.wallet1Hash).toBe(0);
+      expect(initialState.wallet2Hash).toBe(0);
+      expect(initialState.cluster1Hash).toBe(0);
+      expect(initialState.cluster2Hash).toBe(0);
+      expect(computeDeterministicHash("solaswarm-seed")).toBe(
+        computeDeterministicHash("solaswarm-seed"),
+      );
+
+      const negativePnlTrap = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "Panther8135NegativePnlTrapWallet1111111111111",
+          funderClusterId: "funder-panther",
+          decidedTokens: 40,
+          realizedPnlCents: -66379916,
+          profitFactorBps: 8500,
+          anomalousBps: 100,
+          ...CLEAN_BOT_DEFAULTS,
+        }),
+      );
+      expect(Exit.isFailure(negativePnlTrap)).toBe(true);
+
+      const sub5kPnlFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "Sub5kPnlWallet111111111111111111111111111111",
+          funderClusterId: "funder-sub5k",
+          decidedTokens: 25,
+          realizedPnlCents: minRealizedPnlCents - 1,
+          profitFactorBps: 18000,
+          anomalousBps: 0,
+          ...CLEAN_BOT_DEFAULTS,
+        }),
+      );
+      expect(Exit.isFailure(sub5kPnlFail)).toBe(true);
+
+      const lowSampleFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "LowSampleWallet11111111111111111111111111111",
+          funderClusterId: "funder-low",
+          decidedTokens: minDecidedTokens - 1,
+          realizedPnlCents: 600000,
+          profitFactorBps: 20000,
+          anomalousBps: 0,
+          ...CLEAN_BOT_DEFAULTS,
+        }),
+      );
+      expect(Exit.isFailure(lowSampleFail)).toBe(true);
+
+      const lowPfFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "LowPfWallet111111111111111111111111111111111",
+          funderClusterId: "funder-pf",
+          decidedTokens: 20,
+          realizedPnlCents: 600000,
+          profitFactorBps: minProfitFactorBps - 1,
+          anomalousBps: 0,
+          ...CLEAN_BOT_DEFAULTS,
+        }),
+      );
+      expect(Exit.isFailure(lowPfFail)).toBe(true);
+
+      const mevBotFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "MevSandwichBotWallet111111111111111111111111",
+          funderClusterId: "funder-mev",
+          decidedTokens: 50,
+          realizedPnlCents: 900000,
+          profitFactorBps: 22000,
+          anomalousBps: maxAnomalousBps + 1,
+          ...CLEAN_BOT_DEFAULTS,
+        }),
+      );
+      expect(Exit.isFailure(mevBotFail)).toBe(true);
+
+      const arbBotFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "ArbBotWallet11111111111111111111111111111111",
+          funderClusterId: "funder-arb",
+          decidedTokens: 50,
+          realizedPnlCents: 1200000,
+          profitFactorBps: 22000,
+          anomalousBps: 50,
+          isMarketMakerOrArb: true,
+          avgHoldSec: 3600,
+          tradesPerDay: 8,
+        }),
+      );
+      expect(Exit.isFailure(arbBotFail)).toBe(true);
+
+      const hftHoldFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "HftShortHoldWallet11111111111111111111111111",
+          funderClusterId: "funder-hft",
+          decidedTokens: 50,
+          realizedPnlCents: 1200000,
+          profitFactorBps: 22000,
+          anomalousBps: 50,
+          isMarketMakerOrArb: false,
+          avgHoldSec: 10,
+          tradesPerDay: 8,
+        }),
+      );
+      expect(Exit.isFailure(hftHoldFail)).toBe(true);
+
+      const highVelocityFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "HighVelocityBot11111111111111111111111111111",
+          funderClusterId: "funder-vel",
+          decidedTokens: 50,
+          realizedPnlCents: 1200000,
+          profitFactorBps: 22000,
+          anomalousBps: 50,
+          isMarketMakerOrArb: false,
+          avgHoldSec: 3600,
+          tradesPerDay: 500,
+        }),
+      );
+      expect(Exit.isFailure(highVelocityFail)).toBe(true);
+
+      const zeroTradesFail = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "ZeroTradesWallet1111111111111111111111111111",
+          funderClusterId: "funder-zero-trades",
+          decidedTokens: 50,
+          realizedPnlCents: 1200000,
+          profitFactorBps: 22000,
+          anomalousBps: 50,
+          isMarketMakerOrArb: false,
+          avgHoldSec: 3600,
+          tradesPerDay: 0,
+        }),
+      );
+      expect(Exit.isFailure(zeroTradesFail)).toBe(true);
+
+      const rawBadWallets: ReadonlyArray<SmartWallet> = [
+        {
+          decidedTokens: 30,
+          realizedPnlCents: 499_999,
+          profitFactorBps: 15000,
+          anomalousBps: 0,
+          isMarketMakerOrArb: false,
+          avgHoldSec: 3600,
+          tradesPerDay: 8,
+          walletHash: 501,
+          funderClusterHash: 601,
+        },
+        {
+          decidedTokens: 30,
+          realizedPnlCents: 1_500_000,
+          profitFactorBps: 15000,
+          anomalousBps: 0,
+          isMarketMakerOrArb: true,
+          avgHoldSec: 3600,
+          tradesPerDay: 8,
+          walletHash: 502,
+          funderClusterHash: 602,
+        },
+        {
+          decidedTokens: 30,
+          realizedPnlCents: 1_500_000,
+          profitFactorBps: 15000,
+          anomalousBps: 0,
+          isMarketMakerOrArb: false,
+          avgHoldSec: minAvgHoldSec - 290,
+          tradesPerDay: 8,
+          walletHash: 503,
+          funderClusterHash: 603,
+        },
+        {
+          decidedTokens: 30,
+          realizedPnlCents: 1_500_000,
+          profitFactorBps: 15000,
+          anomalousBps: 0,
+          isMarketMakerOrArb: false,
+          avgHoldSec: 3600,
+          tradesPerDay: maxTradesPerDay + 300,
+          walletHash: 504,
+          funderClusterHash: 604,
+        },
+      ];
+      for (const badWallet of rawBadWallets) {
+        const rejectedOpen = yield* Effect.exit(
+          store.send("token-watch", {
+            type: "openWatch",
+            wallet: badWallet,
+            dir: "Accumulation",
+            now: 100,
+          }),
+        );
+        expect(Exit.isFailure(rejectedOpen)).toBe(true);
+      }
+
+      const w1 = yield* buildValidatedSmartWallet({
+        walletAddress: "SmartWallet111111111111111111111111111111111",
+        funderClusterId: "funder-alpha",
+        decidedTokens: 25,
+        realizedPnlCents: 18500000,
+        profitFactorBps: 21000,
+        anomalousBps: 150,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w2 = yield* buildValidatedSmartWallet({
+        walletAddress: "SmartWallet222222222222222222222222222222222",
+        funderClusterId: "funder-beta",
+        decidedTokens: 18,
+        realizedPnlCents: 4200000,
+        profitFactorBps: 15500,
+        anomalousBps: 400,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const sybilOfW1 = yield* buildValidatedSmartWallet({
+        walletAddress: "SybilCloneOfWallet11111111111111111111111111",
+        funderClusterId: "funder-alpha",
+        decidedTokens: 22,
+        realizedPnlCents: 5100000,
+        profitFactorBps: 17000,
+        anomalousBps: 50,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+
+      expect(validSmartWallet(w1)).toBe(true);
+      expect(sybilOfW1.funderClusterHash).toBe(w1.funderClusterHash);
+
+      const opened = yield* store.recordWalletArrival("token-watch", w1, "Accumulation", 100);
+      expect(opened.kind).toBe("opened");
+      expect(opened.state.phase).toBe("Watching");
+      expect(opened.state.independentClusters).toBe(1);
+      expect(opened.state.wallet1Hash).toBe(w1.walletHash);
+      expect(opened.state.cluster1Hash).toBe(w1.funderClusterHash);
+
+      const second = yield* store.recordWalletArrival("token-watch", w2, "Accumulation", 140);
+      expect(second.kind).toBe("qualified");
+      expect(second.state.independentClusters).toBe(2);
+      expect(second.state.observedArrivals).toBe(2);
+      expect(second.state.wallet2Hash).toBe(w2.walletHash);
+      expect(second.state.cluster2Hash).toBe(w2.funderClusterHash);
+
+      const sybilArrival = yield* store.recordWalletArrival(
+        "token-watch",
+        sybilOfW1,
+        "Accumulation",
+        160,
+      );
+      expect(sybilArrival.kind).toBe("sybil_flagged");
+      expect(sybilArrival.state.independentClusters).toBe(2);
+      expect(sybilArrival.state.sybilFlags).toBe(1);
+      expect(sybilArrival.state.observedArrivals).toBe(3);
+    }).pipe(Effect.provide(SwarmFormationStore.layer));
+
+    await Effect.runPromise(program);
+  });
+
+  it("rejects direct A -> B -> A ping-pong via store.send(), treats DCA repeat fills as duplicate_wallet_noop, and ignores direction mismatches", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* SwarmFormationStore;
+
+      const wA = yield* buildValidatedSmartWallet({
+        walletAddress: "PingPongWalletA11111111111111111111111111111",
+        funderClusterId: "cluster-a",
+        decidedTokens: 25,
+        realizedPnlCents: 18500000,
+        profitFactorBps: 21000,
+        anomalousBps: 150,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const wB = yield* buildValidatedSmartWallet({
+        walletAddress: "PingPongWalletB22222222222222222222222222222",
+        funderClusterId: "cluster-b",
+        decidedTokens: 18,
+        realizedPnlCents: 4200000,
+        profitFactorBps: 15500,
+        anomalousBps: 200,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const wC = yield* buildValidatedSmartWallet({
+        walletAddress: "PingPongWalletC33333333333333333333333333333",
+        funderClusterId: "cluster-c",
+        decidedTokens: 32,
+        realizedPnlCents: 9100000,
+        profitFactorBps: 18200,
+        anomalousBps: 100,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const wD = yield* buildValidatedSmartWallet({
+        walletAddress: "PingPongWalletD44444444444444444444444444444",
+        funderClusterId: "cluster-d",
+        decidedTokens: 28,
+        realizedPnlCents: 7500000,
+        profitFactorBps: 17500,
+        anomalousBps: 120,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+
+      // Direct store.send() A -> B -> A ping-pong must fail with Rejected
+      yield* store.send("ping-pong", {
+        type: "openWatch",
+        wallet: wA,
+        dir: "Accumulation",
+        now: 100,
+      });
+      yield* store.send("ping-pong", {
+        type: "recordQualifiedEntry",
+        wallet: wB,
+        now: 140,
+      });
+      const pingPongAttempt = yield* Effect.exit(
+        store.send("ping-pong", {
+          type: "recordQualifiedEntry",
+          wallet: wA,
+          now: 180,
+        }),
+      );
+      expect(Exit.isFailure(pingPongAttempt)).toBe(true);
+      const pingPongState = yield* store.get("ping-pong");
+      expect(pingPongState.independentClusters).toBe(2);
+
+      // Direct store.send() A -> B -> C -> D must fail with Rejected (closes 4-wallet D->C ping-pong)
+      yield* store.send("ping-pong", {
+        type: "recordQualifiedEntry",
+        wallet: wC,
+        now: 190,
+      });
+      const fourthWalletDirect = yield* Effect.exit(
+        store.send("ping-pong", {
+          type: "recordQualifiedEntry",
+          wallet: wD,
+          now: 200,
+        }),
+      );
+      expect(Exit.isFailure(fourthWalletDirect)).toBe(true);
+      if (Exit.isFailure(fourthWalletDirect)) {
+        expect(
+          fourthWalletDirect.cause.reasons[0]?._tag === "Fail" &&
+            fourthWalletDirect.cause.reasons[0].error._tag,
+        ).toBe("Rejected");
+      }
+      expect((yield* store.get("ping-pong")).independentClusters).toBe(3);
+
+      // Repeat DCA fill from same walletHash returns duplicate_wallet_noop without poisoning sybilFlags
+      yield* store.recordWalletArrival("dca-token", wA, "Accumulation", 100);
+      yield* store.recordWalletArrival("dca-token", wB, "Accumulation", 140);
+
+      // Direction mismatch returns direction_mismatch with state unchanged
+      const mismatch = yield* store.recordWalletArrival("dca-token", wC, "Distribution", 150);
+      expect(mismatch.kind).toBe("direction_mismatch");
+      expect(mismatch.state.independentClusters).toBe(2);
+      expect(mismatch.state.sybilFlags).toBe(0);
+      expect(mismatch.state.direction).toBe("Accumulation");
+
+      // Repeat DCA from wA does not increment sybilFlags
+      const dcaRepeat = yield* store.recordWalletArrival("dca-token", wA, "Accumulation", 160);
+      expect(dcaRepeat.kind).toBe("duplicate_wallet_noop");
+      expect(dcaRepeat.state.independentClusters).toBe(2);
+      expect(dcaRepeat.state.sybilFlags).toBe(0);
+      expect(dcaRepeat.state.observedArrivals).toBe(2);
+
+      // Third distinct cluster still allows clean promotion
+      const third = yield* store.recordWalletArrival("dca-token", wC, "Accumulation", 180);
+      expect(third.kind).toBe("qualified");
+      expect(third.state.independentClusters).toBe(3);
+      expect(third.state.sybilFlags).toBe(0);
+
+      // Fourth distinct cluster after quorum 3 returns quorum_already_reached without mutating independentClusters
+      const fourthArrival = yield* store.recordWalletArrival("dca-token", wD, "Accumulation", 190);
+      expect(fourthArrival.kind).toBe("quorum_already_reached");
+      expect(fourthArrival.state.independentClusters).toBe(3);
+      expect(fourthArrival.state.observedArrivals).toBe(3);
+      expect(fourthArrival.state.sybilFlags).toBe(0);
+
+      const safeGate = yield* buildValidatedLiquidityGate({
+        tokenMint: TOKEN_MINT,
+        poolAddress: POOL_ADDR,
+        direction: "Accumulation",
+        poolReserveCents: 25000000,
+        roundTripImpactBps: 80,
+        token2022: {
+          defaultAccountStateFrozen: false,
+          paused: false,
+          nonTransferable: false,
+          transferHookProgramId: null,
+          transferFeeBps: 0,
+        },
+        entryPriceMicroUsd: 1425000,
+        confirmedAt: 200,
+      });
+      const promoted = yield* store.promoteSwarmWithReceipt("dca-token", safeGate, 200);
+      expect(promoted.state.phase).toBe("Confirmed");
+      expect(promoted.state.proofWallIndex).toBe(1);
+    }).pipe(Effect.provide(SwarmFormationStore.layer));
+
+    await Effect.runPromise(program);
+  });
+});
+
+// spec/index.md, "Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall"
+describe("Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall", () => {
+  it("blocks promotion on frozen/pausable/permanent-delegate/high-fee Token-2022, allows allowlisted RWA, and issues proof_wall_commit receipts on valid promotion", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* SwarmFormationStore;
+
+      const frozenMask = computeBlockingToken2022Flags({
+        defaultAccountStateFrozen: true,
+        paused: true,
+        nonTransferable: false,
+        transferHookProgramId: null,
+        transferFeeBps: 0,
+      });
+      expect(frozenMask).toBe(TOKEN_2022_FLAG_FROZEN | TOKEN_2022_FLAG_PAUSED);
+
+      const permissionlessStrictMask = computeBlockingToken2022Flags({
+        defaultAccountStateFrozen: false,
+        paused: false,
+        pausable: true,
+        nonTransferable: false,
+        transferHookProgramId: null,
+        transferFeeBps: 150,
+        permanentDelegate: "Delegate11111111111111111111111111111111111",
+        freezeAuthority: "FreezeAuth111111111111111111111111111111111",
+        mintAuthority: "MintAuth11111111111111111111111111111111111",
+      });
+      expect(permissionlessStrictMask).toBe(
+        TOKEN_2022_FLAG_TRANSFER_FEE_EXCESSIVE |
+          TOKEN_2022_FLAG_PERMANENT_DELEGATE |
+          TOKEN_2022_FLAG_PAUSABLE_UNPAUSED |
+          TOKEN_2022_FLAG_FREEZE_AUTHORITY |
+          TOKEN_2022_FLAG_MINT_AUTHORITY,
+      );
+
+      // Permissionless mint with permanentDelegate rejected
+      const permDelegateFail = yield* Effect.exit(
+        buildValidatedLiquidityGate({
+          tokenMint: TOKEN_MINT,
+          poolAddress: POOL_ADDR,
+          direction: "Accumulation",
+          poolReserveCents: 25000000,
+          roundTripImpactBps: 50,
+          token2022: {
+            defaultAccountStateFrozen: false,
+            paused: false,
+            nonTransferable: false,
+            transferHookProgramId: null,
+            transferFeeBps: 0,
+            permanentDelegate: "Delegate11111111111111111111111111111111111",
+          },
+          entryPriceMicroUsd: 1200000,
+        }),
+      );
+      expect(Exit.isFailure(permDelegateFail)).toBe(true);
+
+      // Permissionless mint with pausable: true rejected
+      const pausableFail = yield* Effect.exit(
+        buildValidatedLiquidityGate({
+          tokenMint: TOKEN_MINT,
+          poolAddress: POOL_ADDR,
+          direction: "Accumulation",
+          poolReserveCents: 25000000,
+          roundTripImpactBps: 50,
+          token2022: {
+            defaultAccountStateFrozen: false,
+            paused: false,
+            pausable: true,
+            nonTransferable: false,
+            transferHookProgramId: null,
+            transferFeeBps: 0,
+          },
+          entryPriceMicroUsd: 1200000,
+        }),
+      );
+      expect(Exit.isFailure(pausableFail)).toBe(true);
+
+      // Permissionless mint with transferFeeBps: 150 (> 125 one-way => > 250 round-trip) rejected
+      const highFeeFail = yield* Effect.exit(
+        buildValidatedLiquidityGate({
+          tokenMint: TOKEN_MINT,
+          poolAddress: POOL_ADDR,
+          direction: "Accumulation",
+          poolReserveCents: 25000000,
+          roundTripImpactBps: 50,
+          token2022: {
+            defaultAccountStateFrozen: false,
+            paused: false,
+            nonTransferable: false,
+            transferHookProgramId: null,
+            transferFeeBps: 150,
+          },
+          entryPriceMicroUsd: 1200000,
+        }),
+      );
+      expect(Exit.isFailure(highFeeFail)).toBe(true);
+
+      // Curated RWA allowlisted mint with paused: false and defaultAccountStateFrozen: false passes
+      const curatedRwaGate = yield* buildValidatedLiquidityGate({
+        tokenMint: TOKEN_MINT,
+        poolAddress: POOL_ADDR,
+        direction: "Accumulation",
+        poolReserveCents: 25000000,
+        roundTripImpactBps: 50,
+        token2022: {
+          defaultAccountStateFrozen: false,
+          paused: false,
+          pausable: true,
+          nonTransferable: false,
+          transferHookProgramId: null,
+          transferFeeBps: 0,
+          permanentDelegate: "CuratedRwaDelegate1111111111111111111111111",
+          freezeAuthority: "CuratedRwaFreeze111111111111111111111111111",
+          mintAuthority: "CuratedRwaMint11111111111111111111111111111",
+          curatedRwaAllowlisted: true,
+        },
+        entryPriceMicroUsd: 1200000,
+      });
+      expect(validLiquidityGate(curatedRwaGate)).toBe(true);
+
+      const frozenGateFail = yield* Effect.exit(
+        buildValidatedLiquidityGate({
+          tokenMint: TOKEN_MINT,
+          poolAddress: POOL_ADDR,
+          direction: "Accumulation",
+          poolReserveCents: 20000000,
+          roundTripImpactBps: 50,
+          token2022: {
+            defaultAccountStateFrozen: true,
+            paused: false,
+            nonTransferable: false,
+            transferHookProgramId: null,
+            transferFeeBps: 0,
+            curatedRwaAllowlisted: true,
+          },
+          entryPriceMicroUsd: 1200000,
+        }),
+      );
+      expect(Exit.isFailure(frozenGateFail)).toBe(true);
+
+      const thinPoolFail = yield* Effect.exit(
+        buildValidatedLiquidityGate({
+          tokenMint: TOKEN_MINT,
+          poolAddress: POOL_ADDR,
+          direction: "Accumulation",
+          poolReserveCents: minReserveCents - 1,
+          roundTripImpactBps: 50,
+          token2022: {
+            defaultAccountStateFrozen: false,
+            paused: false,
+            nonTransferable: false,
+            transferHookProgramId: null,
+            transferFeeBps: 0,
+          },
+          entryPriceMicroUsd: 1200000,
+        }),
+      );
+      expect(Exit.isFailure(thinPoolFail)).toBe(true);
+
+      const highImpactFail = yield* Effect.exit(
+        buildValidatedLiquidityGate({
+          tokenMint: TOKEN_MINT,
+          poolAddress: POOL_ADDR,
+          direction: "Accumulation",
+          poolReserveCents: 25000000,
+          roundTripImpactBps: maxRoundTripImpactBps + 1,
+          token2022: {
+            defaultAccountStateFrozen: false,
+            paused: false,
+            nonTransferable: false,
+            transferHookProgramId: null,
+            transferFeeBps: 0,
+          },
+          entryPriceMicroUsd: 1200000,
+        }),
+      );
+      expect(Exit.isFailure(highImpactFail)).toBe(true);
+
+      const safeGate = yield* buildValidatedLiquidityGate({
+        tokenMint: TOKEN_MINT,
+        poolAddress: POOL_ADDR,
+        direction: "Accumulation",
+        poolReserveCents: 25000000,
+        roundTripImpactBps: 85,
+        token2022: {
+          defaultAccountStateFrozen: false,
+          paused: false,
+          nonTransferable: false,
+          transferHookProgramId: null,
+          transferFeeBps: 0,
+        },
+        entryPriceMicroUsd: 1425000,
+        confirmedAt: 220,
+      });
+      expect(validLiquidityGate(safeGate)).toBe(true);
+
+      const w1 = yield* buildValidatedSmartWallet({
+        walletAddress: "PromoteW111111111111111111111111111111111111",
+        funderClusterId: "cluster-1",
+        decidedTokens: 20,
+        realizedPnlCents: 10000000,
+        profitFactorBps: 18000,
+        anomalousBps: 50,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w2 = yield* buildValidatedSmartWallet({
+        walletAddress: "PromoteW222222222222222222222222222222222222",
+        funderClusterId: "cluster-2",
+        decidedTokens: 22,
+        realizedPnlCents: 8000000,
+        profitFactorBps: 16500,
+        anomalousBps: 100,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w3 = yield* buildValidatedSmartWallet({
+        walletAddress: "PromoteW333333333333333333333333333333333333",
+        funderClusterId: "cluster-3",
+        decidedTokens: 30,
+        realizedPnlCents: 12000000,
+        profitFactorBps: 21000,
+        anomalousBps: 200,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+
+      yield* store.recordWalletArrival("token-promote", w1, "Accumulation", 100);
+      yield* store.recordWalletArrival("token-promote", w2, "Accumulation", 140);
+
+      const prematurePromote = yield* Effect.exit(
+        store.promoteSwarmWithReceipt("token-promote", safeGate, 150),
+      );
+      expect(Exit.isFailure(prematurePromote)).toBe(true);
+
+      yield* store.recordWalletArrival("token-promote", w3, "Accumulation", 180);
+
+      const expiredPromote = yield* Effect.exit(
+        store.promoteSwarmWithReceipt("token-promote", safeGate, 100 + defaultWindowSec + 1),
+      );
+      expect(Exit.isFailure(expiredPromote)).toBe(true);
+
+      const rawFrozenGate: LiquidityGate = {
+        poolReserveCents: 25000000,
+        roundTripImpactBps: 85,
+        blockingToken2022Flags: TOKEN_2022_FLAG_FROZEN,
+        entryPriceMicroUsd: 1425000,
+        signalHash: 9999,
+      };
+      const frozenPromote = yield* Effect.exit(
+        store.promoteSwarmWithReceipt("token-promote", rawFrozenGate, 200),
+      );
+      expect(Exit.isFailure(frozenPromote)).toBe(true);
+
+      const promoted = yield* store.promoteSwarmWithReceipt("token-promote", safeGate, 220);
+      expect(promoted.state.phase).toBe("Confirmed");
+      expect(promoted.state.proofWallIndex).toBe(1);
+      expect(promoted.state.proofWallCount).toBe(1);
+      expect(promoted.state.entryPriceMicroUsd).toBe(safeGate.entryPriceMicroUsd);
+      expect(promoted.receipt.spec).toBe("index");
+      expect(promoted.receipt.effect).toBe("proof_wall_commit");
+      expect(promoted.receipt.step).toBe("promoteSwarm");
+
+      const wall = yield* store.getProofWall();
+      expect(wall.length).toBe(1);
+      expect(wall[0]?.signalHash).toBe(safeGate.signalHash);
+      expect(wall[0]?.entryPriceMicroUsd).toBe(1425000);
+    }).pipe(Effect.provide(SwarmFormationStore.layer));
+
+    await Effect.runPromise(program);
+  });
+
+  it("supports 4h default convergence window (9000s span promotes, defaultWindowSec+1 rejects) and rehydrates legacy 1800s formations", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* SwarmFormationStore;
+
+      expect(minWindowSec).toBe(300);
+      expect(defaultWindowSec).toBe(14400);
+      expect(maxWindowSec).toBe(86400);
+
+      const w1 = yield* buildValidatedSmartWallet({
+        walletAddress: "Win4hW11111111111111111111111111111111111111",
+        funderClusterId: "win4h-cluster-1",
+        decidedTokens: 20,
+        realizedPnlCents: 10000000,
+        profitFactorBps: 18000,
+        anomalousBps: 50,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w2 = yield* buildValidatedSmartWallet({
+        walletAddress: "Win4hW22222222222222222222222222222222222222",
+        funderClusterId: "win4h-cluster-2",
+        decidedTokens: 22,
+        realizedPnlCents: 8000000,
+        profitFactorBps: 16500,
+        anomalousBps: 100,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w3 = yield* buildValidatedSmartWallet({
+        walletAddress: "Win4hW33333333333333333333333333333333333333",
+        funderClusterId: "win4h-cluster-3",
+        decidedTokens: 30,
+        realizedPnlCents: 12000000,
+        profitFactorBps: 21000,
+        anomalousBps: 200,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+
+      const firstEntryAt = 1000;
+      const safeGate = yield* buildValidatedLiquidityGate({
+        tokenMint: TOKEN_MINT,
+        poolAddress: POOL_ADDR,
+        direction: "Accumulation",
+        poolReserveCents: 25000000,
+        roundTripImpactBps: 85,
+        token2022: {
+          defaultAccountStateFrozen: false,
+          paused: false,
+          nonTransferable: false,
+          transferHookProgramId: null,
+          transferFeeBps: 0,
+        },
+        entryPriceMicroUsd: 1425000,
+        confirmedAt: firstEntryAt + 9000,
+      });
+
+      // (a) 3-cluster formation spanning 9000s (2.5h, inside defaultWindowSec = 14400)
+      yield* store.recordWalletArrival("token-window-4h", w1, "Accumulation", firstEntryAt);
+      const watchSnap = yield* store.snapshotFormation("token-window-4h");
+      expect(watchSnap).not.toBeNull();
+      expect(watchSnap?.state.windowSec).toBe(14400);
+
+      yield* store.recordWalletArrival("token-window-4h", w2, "Accumulation", firstEntryAt + 4500);
+      yield* store.recordWalletArrival("token-window-4h", w3, "Accumulation", firstEntryAt + 9000);
+
+      // (b) Promotion at firstEntryAt + defaultWindowSec + 1 is rejected
+      const expiredPromote = yield* Effect.exit(
+        store.promoteSwarmWithReceipt(
+          "token-window-4h",
+          safeGate,
+          firstEntryAt + defaultWindowSec + 1,
+        ),
+      );
+      expect(Exit.isFailure(expiredPromote)).toBe(true);
+      if (Exit.isFailure(expiredPromote)) {
+        expect(
+          expiredPromote.cause.reasons[0]?._tag === "Fail" &&
+            expiredPromote.cause.reasons[0].error._tag,
+        ).toBe("Rejected");
+      }
+
+      // Promotion at 9000s span succeeds cleanly
+      const promoted = yield* store.promoteSwarmWithReceipt(
+        "token-window-4h",
+        safeGate,
+        firstEntryAt + 9000,
+      );
+      expect(promoted.state.phase).toBe("Confirmed");
+      expect(promoted.state.proofWallIndex).toBe(1);
+      expect(promoted.state.windowSec).toBe(defaultWindowSec);
+      expect(promoted.state.confirmedAt - promoted.state.firstEntryAt).toBe(9000);
+
+      // (c) Rehydrating a legacy windowSec = 1800 formation still succeeds (minWindowSec <= 1800 <= maxWindowSec)
+      const legacyState = {
+        ...watchSnap!.state,
+        windowSec: 1800,
+      };
+      const rehydratedLegacy = yield* store.rehydrateFormation(
+        "token-legacy-1800",
+        legacyState,
+        watchSnap!.seenWalletHashes,
+        watchSnap!.seenClusterHashes,
+      );
+      expect(rehydratedLegacy.phase).toBe("Watching");
+      expect(rehydratedLegacy.windowSec).toBe(1800);
+      expect(rehydratedLegacy.windowSec).toBeGreaterThanOrEqual(minWindowSec);
+      expect(rehydratedLegacy.windowSec).toBeLessThanOrEqual(maxWindowSec);
+    }).pipe(Effect.provide(SwarmFormationStore.layer));
+
+    await Effect.runPromise(program);
+  });
+});
+
+// spec/index.md, "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting"
+describe("Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting", () => {
+  it("leaves Proof Wall untouched on pre-confirm invalidation, locks write-once fields on Exhausted/Halted outcomes, rejects post-terminal edits, and supports rehydrateFormation", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* SwarmFormationStore;
+
+      const w1 = yield* buildValidatedSmartWallet({
+        walletAddress: "TermW111111111111111111111111111111111111111",
+        funderClusterId: "term-c1",
+        decidedTokens: 16,
+        realizedPnlCents: 500000,
+        profitFactorBps: 13000,
+        anomalousBps: 0,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w2 = yield* buildValidatedSmartWallet({
+        walletAddress: "TermW222222222222222222222222222222222222222",
+        funderClusterId: "term-c2",
+        decidedTokens: 19,
+        realizedPnlCents: 900000,
+        profitFactorBps: 14500,
+        anomalousBps: 50,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w3 = yield* buildValidatedSmartWallet({
+        walletAddress: "TermW333333333333333333333333333333333333333",
+        funderClusterId: "term-c3",
+        decidedTokens: 25,
+        realizedPnlCents: 1500000,
+        profitFactorBps: 16000,
+        anomalousBps: 75,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const gate = yield* buildValidatedLiquidityGate({
+        tokenMint: TOKEN_MINT,
+        poolAddress: POOL_ADDR,
+        direction: "Distribution",
+        poolReserveCents: 30000000,
+        roundTripImpactBps: 60,
+        token2022: {
+          defaultAccountStateFrozen: false,
+          paused: false,
+          nonTransferable: false,
+          transferHookProgramId: null,
+          transferFeeBps: 0,
+        },
+        entryPriceMicroUsd: 2500000,
+        confirmedAt: 150,
+      });
+
+      yield* store.recordWalletArrival("pre-confirm-invalid", w1, "Accumulation", 10);
+      const invalidated = yield* store.send("pre-confirm-invalid", {
+        type: "invalidateSwarm",
+        now: 1900,
+      });
+      expect(invalidated.phase).toBe("Invalidated");
+      expect(invalidated.proofWallIndex).toBe(0);
+      expect(invalidated.outcomeRecorded).toBe(false);
+
+      yield* store.recordWalletArrival("exhaust-swarm", w1, "Distribution", 10);
+      yield* store.recordWalletArrival("exhaust-swarm", w2, "Distribution", 50);
+      yield* store.recordWalletArrival("exhaust-swarm", w3, "Distribution", 90);
+      const confirmed = yield* store.promoteSwarmWithReceipt("exhaust-swarm", gate, 150);
+
+      // Out-of-range outcomeReturnBps (-10001 and 1000001) must fail closeSwarmOutcome with Rejected
+      for (const badReturnBps of [-10001, 1000001]) {
+        const outOfRangeClose = yield* Effect.exit(
+          store.send("exhaust-swarm", {
+            type: "closeSwarmOutcome",
+            outcomeReturnBps: badReturnBps,
+            now: 1850,
+          }),
+        );
+        expect(Exit.isFailure(outOfRangeClose)).toBe(true);
+        if (Exit.isFailure(outOfRangeClose)) {
+          expect(
+            outOfRangeClose.cause.reasons[0]?._tag === "Fail" &&
+              outOfRangeClose.cause.reasons[0].error._tag,
+          ).toBe("Rejected");
+        }
+      }
+
+      const exhausted = yield* store.send("exhaust-swarm", {
+        type: "closeSwarmOutcome",
+        outcomeReturnBps: 2450,
+        now: 1900,
+      });
+      expect(exhausted.phase).toBe("Exhausted");
+      expect(exhausted.entryPriceMicroUsd).toBe(confirmed.state.entryPriceMicroUsd);
+      expect(exhausted.confirmedAt).toBe(confirmed.state.confirmedAt);
+      expect(exhausted.signalHash).toBe(confirmed.state.signalHash);
+      expect(exhausted.outcomeRecorded).toBe(true);
+      expect(exhausted.outcomeReturnBps).toBe(2450);
+
+      const postExhaustEdit = yield* Effect.exit(
+        store.send("exhaust-swarm", {
+          type: "haltSwarm",
+          outcomeReturnBps: -5000,
+          now: 2000,
+        }),
+      );
+      expect(Exit.isFailure(postExhaustEdit)).toBe(true);
+
+      yield* store.recordWalletArrival("halt-swarm", w1, "Distribution", 10);
+      yield* store.recordWalletArrival("halt-swarm", w2, "Distribution", 50);
+      yield* store.recordWalletArrival("halt-swarm", w3, "Distribution", 90);
+      const confirmedHalt = yield* store.promoteSwarmWithReceipt("halt-swarm", gate, 150);
+      const halted = yield* store.send("halt-swarm", {
+        type: "haltSwarm",
+        outcomeReturnBps: -4200,
+        now: 1900,
+      });
+      expect(halted.phase).toBe("Invalidated");
+      expect(halted.proofWallIndex).toBe(1);
+      expect(halted.entryPriceMicroUsd).toBe(confirmedHalt.state.entryPriceMicroUsd);
+      expect(halted.outcomeRecorded).toBe(true);
+      expect(halted.outcomeReturnBps).toBe(-4200);
+
+      const wall = yield* store.getProofWall();
+      expect(wall.length).toBe(2);
+      expect(wall[0]?.phase).toBe("Exhausted");
+      expect(wall[0]?.outcomeReturnBps).toBe(2450);
+      expect(wall[1]?.phase).toBe("Invalidated");
+      expect(wall[1]?.outcomeReturnBps).toBe(-4200);
+
+      // Snapshot & listFormations
+      expect(yield* store.snapshotFormation("nonexistent-key")).toBeNull();
+      const exhaustSnap = yield* store.snapshotFormation("exhaust-swarm");
+      expect(exhaustSnap).not.toBeNull();
+      expect(exhaustSnap?.state.phase).toBe("Exhausted");
+      expect(exhaustSnap?.seenWalletHashes.length).toBe(3);
+      expect(exhaustSnap?.seenClusterHashes.length).toBe(3);
+
+      const listed = yield* store.listFormations();
+      expect(listed.length).toBe(3);
+
+      // Rehydrate valid state into a new key and reject corrupted state with NotAState
+      const rehydrated = yield* store.rehydrateFormation(
+        "rehydrated-swarm",
+        exhaustSnap!.state,
+        exhaustSnap!.seenWalletHashes,
+        exhaustSnap!.seenClusterHashes,
+      );
+      expect(rehydrated.phase).toBe("Exhausted");
+      expect(rehydrated.proofWallIndex).toBe(1);
+      expect(rehydrated.outcomeReturnBps).toBe(2450);
+
+      const corrupted = yield* Effect.exit(
+        store.rehydrateFormation(
+          "corrupted-swarm",
+          {
+            ...exhaustSnap!.state,
+            phase: "Confirmed",
+            independentClusters: 1, // violates alwaysClusterCountersConsistent!
+          },
+          [],
+          [],
+        ),
+      );
+      expect(Exit.isFailure(corrupted)).toBe(true);
+      if (Exit.isFailure(corrupted)) {
+        expect(corrupted.cause.reasons[0]?._tag === "Fail" && corrupted.cause.reasons[0].error._tag).toBe(
+          "NotAState",
+        );
+      }
+    }).pipe(Effect.provide(SwarmFormationStore.layer));
+
+    await Effect.runPromise(program);
+  });
+
+  it("never evicts Confirmed, Exhausted, or proofWallIndex > 0 formations during bounded LRU eviction", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* SwarmFormationStore;
+
+      const w1 = yield* buildValidatedSmartWallet({
+        walletAddress: "EvictW11111111111111111111111111111111111111",
+        funderClusterId: "evict-c1",
+        decidedTokens: 20,
+        realizedPnlCents: 1000000,
+        profitFactorBps: 16000,
+        anomalousBps: 50,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w2 = yield* buildValidatedSmartWallet({
+        walletAddress: "EvictW22222222222222222222222222222222222222",
+        funderClusterId: "evict-c2",
+        decidedTokens: 21,
+        realizedPnlCents: 1100000,
+        profitFactorBps: 16500,
+        anomalousBps: 60,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w3 = yield* buildValidatedSmartWallet({
+        walletAddress: "EvictW33333333333333333333333333333333333333",
+        funderClusterId: "evict-c3",
+        decidedTokens: 22,
+        realizedPnlCents: 1200000,
+        profitFactorBps: 17000,
+        anomalousBps: 70,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const gate = yield* buildValidatedLiquidityGate({
+        tokenMint: TOKEN_MINT,
+        poolAddress: POOL_ADDR,
+        direction: "Accumulation",
+        poolReserveCents: 25000000,
+        roundTripImpactBps: 80,
+        token2022: {
+          defaultAccountStateFrozen: false,
+          paused: false,
+          nonTransferable: false,
+          transferHookProgramId: null,
+          transferFeeBps: 0,
+        },
+        entryPriceMicroUsd: 1500000,
+        confirmedAt: 200,
+      });
+
+      // Promote key-confirmed so it sits at head of map (oldest entry)
+      yield* store.recordWalletArrival("key-confirmed", w1, "Accumulation", 100);
+      yield* store.recordWalletArrival("key-confirmed", w2, "Accumulation", 120);
+      yield* store.recordWalletArrival("key-confirmed", w3, "Accumulation", 140);
+      yield* store.promoteSwarmWithReceipt("key-confirmed", gate, 200);
+
+      // Add a Watching key (fills cap=2)
+      yield* store.recordWalletArrival("key-watching", w1, "Accumulation", 210);
+
+      // Adding a 3rd key must evict key-watching, NOT key-confirmed
+      yield* store.recordWalletArrival("key-watching-2", w1, "Accumulation", 220);
+      expect((yield* store.snapshotFormation("key-confirmed"))?.state.phase).toBe("Confirmed");
+      expect(yield* store.snapshotFormation("key-watching")).toBeNull();
+      expect((yield* store.snapshotFormation("key-watching-2"))?.state.phase).toBe("Watching");
+
+      // Promote key-watching-2 and close to Exhausted; now both entries are protected
+      yield* store.recordWalletArrival("key-watching-2", w2, "Accumulation", 230);
+      yield* store.recordWalletArrival("key-watching-2", w3, "Accumulation", 240);
+      yield* store.promoteSwarmWithReceipt("key-watching-2", gate, 250);
+      yield* store.send("key-watching-2", {
+        type: "closeSwarmOutcome",
+        outcomeReturnBps: 1500,
+        now: 300,
+      });
+
+      // Adding another key when all existing keys are protected must keep both protected keys intact
+      yield* store.recordWalletArrival("key-extra", w1, "Accumulation", 310);
+      expect((yield* store.snapshotFormation("key-confirmed"))?.state.phase).toBe("Confirmed");
+      expect((yield* store.snapshotFormation("key-watching-2"))?.state.phase).toBe("Exhausted");
+      expect((yield* store.snapshotFormation("key-extra"))?.state.phase).toBe("Watching");
+    }).pipe(Effect.provide(SwarmFormationStore.makeLayer(2)));
+
+    await Effect.runPromise(program);
+  });
+});

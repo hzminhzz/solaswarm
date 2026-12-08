@@ -1,0 +1,3032 @@
+import type { SwarmDirection, SwarmFormation, SwarmPhase } from "@solaswarm/swarm-machine";
+import { Context, Data, Effect, Layer, Ref } from "effect";
+import { AppConfig } from "./config.ts";
+import type {
+  CopyGuardVerdict,
+  DataOrigin,
+  LeaderboardWalletRow,
+  ProofWallRow,
+} from "./domain/contracts.ts";
+import type { NeonSqlClient, NeonSqlQuery } from "./neon-sql.ts";
+import {
+  CoinGeckoCreditGate,
+  CoinGeckoRateLimitError,
+  type CoinGeckoCreditBucket,
+} from "./services/coingecko.ts";
+import type { FirstFunderResult } from "./services/solana-rpc.ts";
+
+export class PersistenceConstraintError extends Data.TaggedError("PersistenceConstraintError")<{
+  readonly operation: string;
+  readonly message: string;
+  readonly cause?: unknown;
+}> {}
+
+export class CreditBudgetExceededError extends Data.TaggedError("CreditBudgetExceededError")<{
+  readonly bucket: CoinGeckoCreditBucket;
+  readonly used: number;
+  readonly limit: number;
+  readonly dayUtc: string;
+  readonly message: string;
+}> {}
+
+export interface SqliteCursorLike {
+  toArray(): Array<Record<string, unknown>>;
+}
+
+export interface SqliteStorageLike {
+  exec(query: string, ...bindings: unknown[]): SqliteCursorLike;
+}
+
+export interface PersistedFormationRow {
+  readonly formationKey: string;
+  readonly tokenMint: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly poolAddress: string;
+  readonly dexId: string | null;
+  readonly state: SwarmFormation;
+  readonly seenWalletHashes: ReadonlyArray<number>;
+  readonly seenClusterHashes: ReadonlyArray<number>;
+  readonly walletAddresses: ReadonlyArray<string>;
+  readonly currentPriceUsd: number | null;
+  readonly copyGuardVerdict: CopyGuardVerdict;
+  readonly updatedAt: string;
+}
+
+export interface CreditUsageSummary {
+  readonly dayUtc: string;
+  readonly globalUsed: number;
+  readonly diagnoseUsed: number;
+}
+
+export interface CreditLimits {
+  readonly globalLimit: number;
+  readonly diagnoseLimit: number;
+}
+
+export interface KvSnapshotRecord<T> {
+  readonly value: T;
+  readonly fetchedAt: number;
+  readonly expiresAt: number;
+}
+
+export interface PersistedWalletRecord {
+  readonly wallet: LeaderboardWalletRow;
+  readonly origin: DataOrigin;
+  readonly discoveredAt: string;
+  readonly updatedAt: string;
+}
+
+export type TokenFlowBucket = "proven" | "bot";
+
+export interface PersistedTokenFlowRow {
+  readonly flowId: string;
+  readonly walletAddress: string;
+  readonly tokenMint: string;
+  readonly tokenSymbol: string;
+  readonly kind: "buy" | "sell";
+  readonly volumeUsd: number;
+  readonly blockTs: number;
+  readonly origin: DataOrigin;
+  readonly recordedAt: string;
+  readonly bucket?: TokenFlowBucket;
+}
+
+const MAX_PROVEN_TOKEN_FLOWS = 2500;
+const MAX_BOT_TOKEN_FLOWS = 1000;
+const DEFAULT_LIST_TOKEN_FLOWS_LIMIT = MAX_PROVEN_TOKEN_FLOWS + MAX_BOT_TOKEN_FLOWS;
+
+function compareTokenFlowDesc(a: PersistedTokenFlowRow, b: PersistedTokenFlowRow): number {
+  return b.blockTs - a.blockTs || (a.flowId < b.flowId ? 1 : a.flowId > b.flowId ? -1 : 0);
+}
+
+function upsertAndPruneFlowMap(
+  prev: ReadonlyMap<string, PersistedTokenFlowRow>,
+  rows: ReadonlyArray<PersistedTokenFlowRow>,
+  bucket: TokenFlowBucket,
+  limit: number,
+): Map<string, PersistedTokenFlowRow> {
+  const next = new Map(prev);
+  for (const row of rows) {
+    const existing = next.get(row.flowId);
+    if (existing && existing.origin === "live" && row.origin === "seed") {
+      continue;
+    }
+    next.set(row.flowId, {
+      ...row,
+      volumeUsd: Number.isFinite(row.volumeUsd) ? row.volumeUsd : 0,
+      blockTs: Math.trunc(row.blockTs),
+      bucket,
+    });
+  }
+  if (next.size <= limit) {
+    return next;
+  }
+  const sorted = [...next.values()].sort(compareTokenFlowDesc);
+  const pruned = new Map<string, PersistedTokenFlowRow>();
+  for (const item of sorted.slice(0, limit)) {
+    pruned.set(item.flowId, item);
+  }
+  return pruned;
+}
+
+function mergeTokenFlowBuckets(
+  provenRows: ReadonlyArray<PersistedTokenFlowRow>,
+  botRows: ReadonlyArray<PersistedTokenFlowRow>,
+  limit: number,
+): ReadonlyArray<PersistedTokenFlowRow> {
+  const merged = new Map<string, PersistedTokenFlowRow>();
+  for (const row of provenRows) {
+    merged.set(row.flowId, row.bucket === "proven" ? row : { ...row, bucket: "proven" });
+  }
+  for (const row of botRows) {
+    if (!merged.has(row.flowId)) {
+      merged.set(row.flowId, row.bucket === "bot" ? row : { ...row, bucket: "bot" });
+    }
+  }
+  return [...merged.values()].sort(compareTokenFlowDesc).slice(0, limit);
+}
+
+function mapSqlTokenFlowRow(
+  raw: Record<string, unknown>,
+  bucket: TokenFlowBucket,
+): PersistedTokenFlowRow {
+  return {
+    flowId: asString(raw.flow_id),
+    walletAddress: asString(raw.wallet_address),
+    tokenMint: asString(raw.token_mint),
+    tokenSymbol: asString(raw.token_symbol),
+    kind: asString(raw.kind, "buy") === "sell" ? "sell" : "buy",
+    volumeUsd: asNumber(raw.volume_usd, 0),
+    blockTs: Math.trunc(asNumber(raw.block_ts, 0)),
+    origin: asString(raw.origin, "seed") === "live" ? "live" : "seed",
+    recordedAt: asString(raw.recorded_at),
+    bucket,
+  };
+}
+
+export interface SwarmPersistenceShape {
+  readonly listProofWall: () => Effect.Effect<ReadonlyArray<ProofWallRow>>;
+  readonly insertProofWallEntry: (
+    entry: Omit<ProofWallRow, "id" | "origin"> & { readonly origin?: DataOrigin },
+  ) => Effect.Effect<ProofWallRow, PersistenceConstraintError>;
+  readonly resolveProofWallEntry: (
+    formationKey: string,
+    update: {
+      readonly phase: "Exhausted" | "Invalidated";
+      readonly outcomeReturnBps: number;
+      readonly resolvedAt: number;
+    },
+  ) => Effect.Effect<ProofWallRow, PersistenceConstraintError>;
+  readonly attemptDeleteProofWallEntry: (
+    formationKey: string,
+  ) => Effect.Effect<void, PersistenceConstraintError>;
+  readonly attemptTamperProofWallEntry: (
+    formationKey: string,
+    newEntryPriceMicroUsd: number,
+  ) => Effect.Effect<void, PersistenceConstraintError>;
+  readonly attemptTamperProofWallId: (
+    formationKey: string,
+    newId: number,
+  ) => Effect.Effect<void, PersistenceConstraintError>;
+  readonly saveFormation: (row: PersistedFormationRow) => Effect.Effect<void>;
+  readonly listFormations: () => Effect.Effect<ReadonlyArray<PersistedFormationRow>>;
+  readonly getKv: <T>(
+    key: string,
+    nowMs?: number,
+  ) => Effect.Effect<KvSnapshotRecord<T> | null>;
+  readonly setKv: (
+    key: string,
+    value: unknown,
+    ttlMs: number,
+    nowMs?: number,
+  ) => Effect.Effect<void>;
+  readonly getFunderCache: (walletAddress: string) => Effect.Effect<FirstFunderResult | null>;
+  readonly setFunderCache: (result: FirstFunderResult) => Effect.Effect<void>;
+  readonly consumeCredits: (
+    credits: number,
+    bucket: CoinGeckoCreditBucket,
+    limits: CreditLimits,
+    dayUtc?: string,
+  ) => Effect.Effect<CreditUsageSummary, CreditBudgetExceededError>;
+  readonly getCreditUsage: (dayUtc?: string) => Effect.Effect<CreditUsageSummary>;
+  readonly upsertWallets: (rows: ReadonlyArray<PersistedWalletRecord>) => Effect.Effect<void>;
+  readonly listWallets: () => Effect.Effect<ReadonlyArray<PersistedWalletRecord>>;
+  readonly getMeta: <T>(key: string) => Effect.Effect<T | null>;
+  readonly setMeta: (key: string, value: unknown, updatedAt?: string) => Effect.Effect<void>;
+  readonly recordTokenFlows: (
+    rows: ReadonlyArray<PersistedTokenFlowRow>,
+    maxRows?: number,
+  ) => Effect.Effect<void>;
+  readonly listTokenFlows: (opts?: {
+    readonly sinceTs?: number;
+    readonly limit?: number;
+  }) => Effect.Effect<ReadonlyArray<PersistedTokenFlowRow>>;
+}
+
+function currentUtcDay(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function asNumber(value: unknown, fallback: number = 0): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function asNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function asString(value: unknown, fallback: string = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function asNullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function deriveProofWallOrigin(formationKey: string): DataOrigin {
+  return formationKey.startsWith("seed:") ? "seed" : "live";
+}
+
+function mapSqlProofWallRow(raw: Record<string, unknown>): ProofWallRow {
+  const formationKey = asString(raw.formation_key);
+  return {
+    id: Math.trunc(asNumber(raw.id, 0)),
+    formationKey,
+    origin: deriveProofWallOrigin(formationKey),
+    tokenMint: asString(raw.token_mint),
+    symbol: asString(raw.symbol),
+    direction: asString(raw.direction, "Accumulation") as SwarmDirection,
+    entryPriceMicroUsd: Math.trunc(asNumber(raw.entry_price_micro_usd, 0)),
+    currentPriceUsd: asNullableNumber(raw.current_price_usd),
+    confirmedAt: Math.trunc(asNumber(raw.confirmed_at, 0)),
+    signalHash: Math.trunc(asNumber(raw.signal_hash, 0)),
+    independentClusters: Math.trunc(asNumber(raw.independent_clusters, 0)),
+    poolReserveUsd: asNumber(raw.pool_reserve_usd, 0),
+    roundTripImpactBps: Math.trunc(asNumber(raw.round_trip_impact_bps, 0)),
+    phase: asString(raw.phase, "Confirmed") as SwarmPhase,
+    outcomeRecorded: asNumber(raw.outcome_recorded, 0) !== 0,
+    outcomeReturnBps: Math.trunc(asNumber(raw.outcome_return_bps, 0)),
+    unrealizedReturnBps: asNullableNumber(raw.unrealized_return_bps),
+    resolvedAt: asNullableNumber(raw.resolved_at),
+  };
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string") return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function bootstrapSqliteSchema(sql: SqliteStorageLike): void {
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS proof_wall_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      formation_key TEXT NOT NULL UNIQUE,
+      token_mint TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      entry_price_micro_usd INTEGER NOT NULL CHECK (entry_price_micro_usd >= 1),
+      current_price_usd REAL,
+      confirmed_at INTEGER NOT NULL,
+      signal_hash INTEGER NOT NULL,
+      independent_clusters INTEGER NOT NULL CHECK (independent_clusters >= 3),
+      pool_reserve_usd REAL NOT NULL CHECK (pool_reserve_usd >= 50000),
+      round_trip_impact_bps INTEGER NOT NULL CHECK (round_trip_impact_bps >= 0 AND round_trip_impact_bps <= 250),
+      phase TEXT NOT NULL CHECK (phase IN ('Confirmed','Exhausted','Invalidated')),
+      outcome_recorded INTEGER NOT NULL DEFAULT 0 CHECK (outcome_recorded IN (0, 1)),
+      outcome_return_bps INTEGER NOT NULL DEFAULT 0 CHECK (outcome_return_bps >= -10000 AND outcome_return_bps <= 1000000),
+      unrealized_return_bps INTEGER,
+      resolved_at INTEGER
+    )`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS swarm_formations (
+      formation_key TEXT PRIMARY KEY,
+      token_mint TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      name TEXT,
+      pool_address TEXT NOT NULL,
+      dex_id TEXT,
+      state_json TEXT NOT NULL,
+      seen_wallet_hashes_json TEXT NOT NULL,
+      seen_cluster_hashes_json TEXT NOT NULL,
+      wallet_addresses_json TEXT NOT NULL,
+      current_price_usd REAL,
+      copy_guard_verdict TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS kv_snapshots (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      fetched_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    )`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS wallet_funder_cache (
+      wallet_address TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS coingecko_credit_budget (
+      day_utc TEXT PRIMARY KEY,
+      global_used INTEGER NOT NULL DEFAULT 0,
+      diagnose_used INTEGER NOT NULL DEFAULT 0
+    )`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS wallets (
+      wallet_address TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      origin TEXT NOT NULL CHECK (origin IN ('live', 'seed')),
+      proven INTEGER NOT NULL CHECK (proven IN (0, 1)),
+      skill_score REAL NOT NULL DEFAULT 0,
+      discovered_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS coordinator_meta (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS wallet_token_flows (
+      flow_id TEXT PRIMARY KEY,
+      wallet_address TEXT NOT NULL,
+      token_mint TEXT NOT NULL,
+      token_symbol TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('buy', 'sell')),
+      volume_usd REAL NOT NULL,
+      block_ts INTEGER NOT NULL,
+      origin TEXT NOT NULL CHECK (origin IN ('live', 'seed')),
+      recorded_at TEXT NOT NULL
+    )`,
+  );
+
+  sql.exec(
+    `CREATE INDEX IF NOT EXISTS idx_wallet_token_flows_ts ON wallet_token_flows(block_ts DESC)`,
+  );
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS proven_token_flows (
+      flow_id TEXT PRIMARY KEY,
+      wallet_address TEXT NOT NULL,
+      token_mint TEXT NOT NULL,
+      token_symbol TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('buy', 'sell')),
+      volume_usd REAL NOT NULL,
+      block_ts INTEGER NOT NULL,
+      origin TEXT NOT NULL CHECK (origin IN ('live', 'seed')),
+      recorded_at TEXT NOT NULL
+    )`,
+  );
+
+  sql.exec(
+    `CREATE INDEX IF NOT EXISTS idx_proven_token_flows_ts ON proven_token_flows(block_ts DESC)`,
+  );
+
+  sql.exec(
+    `CREATE TRIGGER IF NOT EXISTS proof_wall_no_delete
+     BEFORE DELETE ON proof_wall_entries
+     BEGIN
+       SELECT RAISE(ABORT, 'proof_wall_entries is append-only: deletes are forbidden');
+     END`,
+  );
+
+  sql.exec(`DROP TRIGGER IF EXISTS proof_wall_write_once`);
+
+  sql.exec(
+    `CREATE TRIGGER proof_wall_write_once
+     BEFORE UPDATE ON proof_wall_entries
+     WHEN
+       OLD.id != NEW.id OR
+       OLD.formation_key != NEW.formation_key OR
+       OLD.token_mint != NEW.token_mint OR
+       OLD.symbol != NEW.symbol OR
+       OLD.direction != NEW.direction OR
+       OLD.entry_price_micro_usd != NEW.entry_price_micro_usd OR
+       OLD.confirmed_at != NEW.confirmed_at OR
+       OLD.signal_hash != NEW.signal_hash OR
+       OLD.independent_clusters != NEW.independent_clusters OR
+       OLD.pool_reserve_usd != NEW.pool_reserve_usd OR
+       OLD.round_trip_impact_bps != NEW.round_trip_impact_bps OR
+       OLD.outcome_recorded = 1 OR
+       (NEW.phase = 'Confirmed' AND NEW.outcome_recorded = 1) OR
+       (NEW.phase IN ('Exhausted','Invalidated') AND NEW.outcome_recorded = 0) OR
+       (NEW.resolved_at IS NOT NULL AND NEW.resolved_at < OLD.confirmed_at)
+     BEGIN
+       SELECT RAISE(ABORT, 'proof_wall_entries is write-once: immutable fields or resolved entries cannot be modified');
+     END`,
+  );
+}
+
+export class SwarmPersistence extends Context.Service<
+  SwarmPersistence,
+  SwarmPersistenceShape
+>()("@solaswarm/api/SwarmPersistence") {
+  static readonly memoryLayer: Layer.Layer<SwarmPersistence> = Layer.effect(
+    SwarmPersistence,
+    Effect.gen(function* () {
+      const proofWallRef = yield* Ref.make<ReadonlyArray<ProofWallRow>>([]);
+      const nextProofIdRef = yield* Ref.make<number>(1);
+      const formationsRef = yield* Ref.make(new Map<string, PersistedFormationRow>());
+      const kvRef = yield* Ref.make(new Map<string, KvSnapshotRecord<unknown>>());
+      const funderRef = yield* Ref.make(new Map<string, FirstFunderResult>());
+      const creditsRef = yield* Ref.make(
+        new Map<string, { readonly globalUsed: number; readonly diagnoseUsed: number }>(),
+      );
+      const walletsRef = yield* Ref.make(new Map<string, PersistedWalletRecord>());
+      const metaRef = yield* Ref.make(
+        new Map<string, { readonly value: unknown; readonly updatedAt: string }>(),
+      );
+      const provenFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
+      const botFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
+
+      const listProofWall: SwarmPersistenceShape["listProofWall"] = () =>
+        Ref.get(proofWallRef);
+
+      const insertProofWallEntry: SwarmPersistenceShape["insertProofWallEntry"] = (entry) =>
+        Effect.gen(function* () {
+          const existing = yield* Ref.get(proofWallRef);
+          if (existing.some((row) => row.formationKey === entry.formationKey)) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "insertProofWallEntry",
+                message: `Duplicate proof_wall_entries formation_key: ${entry.formationKey}`,
+              }),
+            );
+          }
+          const id = yield* Ref.getAndUpdate(nextProofIdRef, (n) => n + 1);
+          const inserted: ProofWallRow = {
+            ...entry,
+            id,
+            origin: entry.origin ?? deriveProofWallOrigin(entry.formationKey),
+          };
+          yield* Ref.update(proofWallRef, (rows) => [...rows, inserted]);
+          return inserted;
+        });
+
+      const resolveProofWallEntry: SwarmPersistenceShape["resolveProofWallEntry"] = (
+        formationKey,
+        update,
+      ) =>
+        Effect.gen(function* () {
+          const rows = yield* Ref.get(proofWallRef);
+          const idx = rows.findIndex((row) => row.formationKey === formationKey);
+          if (idx < 0) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "resolveProofWallEntry",
+                message: `Proof Wall entry not found: ${formationKey}`,
+              }),
+            );
+          }
+          const current = rows[idx]!;
+          if (current.outcomeRecorded) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "resolveProofWallEntry",
+                message: `Proof Wall entry is write-once and already resolved: ${formationKey}`,
+              }),
+            );
+          }
+          if (Math.trunc(update.resolvedAt) < current.confirmedAt) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "resolveProofWallEntry",
+                message: `resolved_at cannot precede confirmed_at for ${formationKey}`,
+              }),
+            );
+          }
+          const updated: ProofWallRow = {
+            ...current,
+            phase: update.phase,
+            outcomeRecorded: true,
+            outcomeReturnBps: Math.trunc(update.outcomeReturnBps),
+            resolvedAt: Math.trunc(update.resolvedAt),
+          };
+          yield* Ref.update(proofWallRef, (prev) =>
+            prev.map((row) => (row.formationKey === formationKey ? updated : row)),
+          );
+          return updated;
+        });
+
+      const attemptDeleteProofWallEntry: SwarmPersistenceShape["attemptDeleteProofWallEntry"] = (
+        formationKey,
+      ) =>
+        Effect.fail(
+          new PersistenceConstraintError({
+            operation: "attemptDeleteProofWallEntry",
+            message: `proof_wall_entries is append-only: deletes are forbidden (${formationKey})`,
+          }),
+        );
+
+      const attemptTamperProofWallEntry: SwarmPersistenceShape["attemptTamperProofWallEntry"] = (
+        formationKey,
+        _newEntryPriceMicroUsd,
+      ) =>
+        Effect.fail(
+          new PersistenceConstraintError({
+            operation: "attemptTamperProofWallEntry",
+            message: `proof_wall_entries is write-once: entry_price_micro_usd cannot be modified (${formationKey})`,
+          }),
+        );
+
+      const attemptTamperProofWallId: SwarmPersistenceShape["attemptTamperProofWallId"] = (
+        formationKey,
+        _newId,
+      ) =>
+        Effect.fail(
+          new PersistenceConstraintError({
+            operation: "attemptTamperProofWallId",
+            message: `proof_wall_entries is write-once: id cannot be modified (${formationKey})`,
+          }),
+        );
+
+      const saveFormation: SwarmPersistenceShape["saveFormation"] = (row) =>
+        Ref.update(formationsRef, (prev) => {
+          const next = new Map(prev);
+          next.set(row.formationKey, row);
+          return next;
+        });
+
+      const listFormations: SwarmPersistenceShape["listFormations"] = () =>
+        Ref.get(formationsRef).pipe(Effect.map((m) => [...m.values()]));
+
+      const getKv: SwarmPersistenceShape["getKv"] = <T>(
+        key: string,
+        nowMs: number = Date.now(),
+      ): Effect.Effect<KvSnapshotRecord<T> | null> =>
+        Effect.gen(function* () {
+          const map = yield* Ref.get(kvRef);
+          const entry = map.get(key);
+          if (!entry || entry.expiresAt <= nowMs) {
+            return null;
+          }
+          return entry as KvSnapshotRecord<T>;
+        });
+
+      const setKv: SwarmPersistenceShape["setKv"] = (
+        key,
+        value,
+        ttlMs,
+        nowMs = Date.now(),
+      ) =>
+        Ref.update(kvRef, (prev) => {
+          const next = new Map(prev);
+          next.set(key, {
+            value,
+            fetchedAt: nowMs,
+            expiresAt: nowMs + Math.max(0, Math.trunc(ttlMs)),
+          });
+          return next;
+        });
+
+      const getFunderCache: SwarmPersistenceShape["getFunderCache"] = (walletAddress) =>
+        Ref.get(funderRef).pipe(Effect.map((m) => m.get(walletAddress) ?? null));
+
+      const setFunderCache: SwarmPersistenceShape["setFunderCache"] = (result) =>
+        Ref.update(funderRef, (prev) => {
+          const next = new Map(prev);
+          next.set(result.walletAddress, result);
+          return next;
+        });
+
+      const consumeCredits: SwarmPersistenceShape["consumeCredits"] = (
+        rawCredits,
+        bucket,
+        limits,
+        dayUtc = currentUtcDay(),
+      ) =>
+        Effect.gen(function* () {
+          const credits = Math.max(0, Math.trunc(rawCredits));
+          type ConsumeOutcome =
+            | { readonly ok: true; readonly summary: CreditUsageSummary }
+            | { readonly ok: false; readonly err: CreditBudgetExceededError };
+
+          const outcome = yield* Ref.modify(
+            creditsRef,
+            (
+              prev,
+            ): readonly [
+              ConsumeOutcome,
+              Map<string, { readonly globalUsed: number; readonly diagnoseUsed: number }>,
+            ] => {
+              const current = prev.get(dayUtc) ?? { globalUsed: 0, diagnoseUsed: 0 };
+              const nextGlobal = current.globalUsed + credits;
+              const nextDiagnose =
+                bucket === "diagnose" ? current.diagnoseUsed + credits : current.diagnoseUsed;
+
+              if (bucket === "diagnose" && nextDiagnose > limits.diagnoseLimit) {
+                return [
+                  {
+                    ok: false as const,
+                    err: new CreditBudgetExceededError({
+                      bucket: "diagnose",
+                      used: current.diagnoseUsed,
+                      limit: limits.diagnoseLimit,
+                      dayUtc,
+                      message: `Daily diagnose CoinGecko credit budget exceeded (${current.diagnoseUsed}/${limits.diagnoseLimit} on ${dayUtc})`,
+                    }),
+                  },
+                  prev,
+                ] as const;
+              }
+
+              if (nextGlobal > limits.globalLimit) {
+                return [
+                  {
+                    ok: false as const,
+                    err: new CreditBudgetExceededError({
+                      bucket: "global",
+                      used: current.globalUsed,
+                      limit: limits.globalLimit,
+                      dayUtc,
+                      message: `Daily global CoinGecko credit budget exceeded (${current.globalUsed}/${limits.globalLimit} on ${dayUtc})`,
+                    }),
+                  },
+                  prev,
+                ] as const;
+              }
+
+              const next = new Map(prev);
+              next.set(dayUtc, { globalUsed: nextGlobal, diagnoseUsed: nextDiagnose });
+              return [
+                {
+                  ok: true as const,
+                  summary: {
+                    dayUtc,
+                    globalUsed: nextGlobal,
+                    diagnoseUsed: nextDiagnose,
+                  },
+                },
+                next,
+              ] as const;
+            },
+          );
+
+          if (!outcome.ok) {
+            return yield* Effect.fail(outcome.err);
+          }
+          return outcome.summary;
+        });
+
+      const getCreditUsage: SwarmPersistenceShape["getCreditUsage"] = (
+        dayUtc = currentUtcDay(),
+      ) =>
+        Ref.get(creditsRef).pipe(
+          Effect.map((map) => {
+            const row = map.get(dayUtc) ?? { globalUsed: 0, diagnoseUsed: 0 };
+            return {
+              dayUtc,
+              globalUsed: row.globalUsed,
+              diagnoseUsed: row.diagnoseUsed,
+            };
+          }),
+        );
+
+      const upsertWallets: SwarmPersistenceShape["upsertWallets"] = (rows) =>
+        Ref.update(walletsRef, (prev) => {
+          if (rows.length === 0) return prev;
+          const next = new Map(prev);
+          for (const record of rows) {
+            const address = record.wallet.walletAddress;
+            const existing = next.get(address);
+            if (existing && existing.origin === "live" && record.origin === "seed") {
+              continue;
+            }
+            const origin: DataOrigin = record.origin;
+            next.set(address, {
+              wallet: { ...record.wallet, origin },
+              origin,
+              discoveredAt: existing ? existing.discoveredAt : record.discoveredAt,
+              updatedAt: record.updatedAt,
+            });
+          }
+          return next;
+        });
+
+      const listWallets: SwarmPersistenceShape["listWallets"] = () =>
+        Ref.get(walletsRef).pipe(
+          Effect.map((m) =>
+            [...m.values()]
+              .map((record) => ({
+                ...record,
+                wallet: { ...record.wallet, origin: record.origin },
+              }))
+              .sort(
+                (a, b) =>
+                  b.wallet.skillScore - a.wallet.skillScore ||
+                  a.wallet.walletAddress.localeCompare(b.wallet.walletAddress),
+              ),
+          ),
+        );
+
+      const getMeta: SwarmPersistenceShape["getMeta"] = <T>(
+        key: string,
+      ): Effect.Effect<T | null> =>
+        Ref.get(metaRef).pipe(
+          Effect.map((m) => {
+            const entry = m.get(key);
+            return entry ? (entry.value as T) : null;
+          }),
+        );
+
+      const setMeta: SwarmPersistenceShape["setMeta"] = (
+        key,
+        value,
+        updatedAt = new Date().toISOString(),
+      ) =>
+        Ref.update(metaRef, (prev) => {
+          const next = new Map(prev);
+          next.set(key, { value, updatedAt });
+          return next;
+        });
+
+      const recordTokenFlows: SwarmPersistenceShape["recordTokenFlows"] = (
+        rows,
+        maxRows,
+      ) =>
+        Effect.gen(function* () {
+          if (rows.length === 0) return;
+          const provenRows: PersistedTokenFlowRow[] = [];
+          const botRows: PersistedTokenFlowRow[] = [];
+          for (const row of rows) {
+            if (row.bucket === "bot") {
+              botRows.push(row);
+            } else {
+              provenRows.push(row);
+            }
+          }
+          if (provenRows.length > 0) {
+            const maxProvenRows = Math.max(
+              0,
+              Math.min(MAX_PROVEN_TOKEN_FLOWS, Math.trunc(maxRows ?? MAX_PROVEN_TOKEN_FLOWS)),
+            );
+            yield* Ref.update(provenFlowsRef, (prev) =>
+              upsertAndPruneFlowMap(prev, provenRows, "proven", maxProvenRows),
+            );
+          }
+          if (botRows.length > 0) {
+            const maxBotRows = Math.max(
+              0,
+              Math.min(MAX_BOT_TOKEN_FLOWS, Math.trunc(maxRows ?? MAX_BOT_TOKEN_FLOWS)),
+            );
+            yield* Ref.update(botFlowsRef, (prev) =>
+              upsertAndPruneFlowMap(prev, botRows, "bot", maxBotRows),
+            );
+          }
+        });
+
+      const listTokenFlows: SwarmPersistenceShape["listTokenFlows"] = (opts) =>
+        Effect.gen(function* () {
+          const provenMap = yield* Ref.get(provenFlowsRef);
+          const botMap = yield* Ref.get(botFlowsRef);
+          const limit = Math.max(0, Math.trunc(opts?.limit ?? DEFAULT_LIST_TOKEN_FLOWS_LIMIT));
+          const sinceTs = opts?.sinceTs;
+          const hasSince =
+            sinceTs !== undefined && Number.isFinite(sinceTs) && sinceTs > 0;
+          const minTs = hasSince ? Math.trunc(sinceTs) : 0;
+          const provenRows = [...provenMap.values()]
+            .filter((row) => (!hasSince ? true : row.blockTs >= minTs))
+            .sort(compareTokenFlowDesc)
+            .slice(0, MAX_PROVEN_TOKEN_FLOWS);
+          const botRows = [...botMap.values()]
+            .filter((row) => (!hasSince ? true : row.blockTs >= minTs))
+            .sort(compareTokenFlowDesc)
+            .slice(0, MAX_BOT_TOKEN_FLOWS);
+          return mergeTokenFlowBuckets(provenRows, botRows, limit);
+        });
+
+      return SwarmPersistence.of({
+        listProofWall,
+        insertProofWallEntry,
+        resolveProofWallEntry,
+        attemptDeleteProofWallEntry,
+        attemptTamperProofWallEntry,
+        attemptTamperProofWallId,
+        saveFormation,
+        listFormations,
+        getKv,
+        setKv,
+        getFunderCache,
+        setFunderCache,
+        consumeCredits,
+        getCreditUsage,
+        upsertWallets,
+        listWallets,
+        getMeta,
+        setMeta,
+        recordTokenFlows,
+        listTokenFlows,
+      });
+    }),
+  );
+
+  static doSqliteLayer(sql: SqliteStorageLike): Layer.Layer<SwarmPersistence> {
+    return Layer.sync(SwarmPersistence, () => {
+      bootstrapSqliteSchema(sql);
+
+      const listProofWall: SwarmPersistenceShape["listProofWall"] = () =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec("SELECT * FROM proof_wall_entries ORDER BY id ASC")
+            .toArray();
+          return rows.map(mapSqlProofWallRow);
+        });
+
+      const insertProofWallEntry: SwarmPersistenceShape["insertProofWallEntry"] = (entry) =>
+        Effect.try({
+          try: () => {
+            sql.exec(
+              `INSERT INTO proof_wall_entries (
+                formation_key,
+                token_mint,
+                symbol,
+                direction,
+                entry_price_micro_usd,
+                current_price_usd,
+                confirmed_at,
+                signal_hash,
+                independent_clusters,
+                pool_reserve_usd,
+                round_trip_impact_bps,
+                phase,
+                outcome_recorded,
+                outcome_return_bps,
+                unrealized_return_bps,
+                resolved_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              entry.formationKey,
+              entry.tokenMint,
+              entry.symbol,
+              entry.direction,
+              Math.trunc(entry.entryPriceMicroUsd),
+              entry.currentPriceUsd,
+              Math.trunc(entry.confirmedAt),
+              Math.trunc(entry.signalHash),
+              Math.trunc(entry.independentClusters),
+              entry.poolReserveUsd,
+              Math.trunc(entry.roundTripImpactBps),
+              entry.phase,
+              entry.outcomeRecorded ? 1 : 0,
+              Math.trunc(entry.outcomeReturnBps),
+              entry.unrealizedReturnBps,
+              entry.resolvedAt,
+            );
+            const rows = sql
+              .exec("SELECT * FROM proof_wall_entries WHERE formation_key = ?", entry.formationKey)
+              .toArray();
+            if (rows.length === 0) {
+              throw new Error(`Failed to read back inserted proof_wall_entries row: ${entry.formationKey}`);
+            }
+            return mapSqlProofWallRow(rows[0]!);
+          },
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "insertProofWallEntry",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `Failed to insert proof_wall_entries row: ${entry.formationKey}`,
+              cause,
+            }),
+        });
+
+      const resolveProofWallEntry: SwarmPersistenceShape["resolveProofWallEntry"] = (
+        formationKey,
+        update,
+      ) =>
+        Effect.try({
+          try: () => {
+            const existing = sql
+              .exec("SELECT * FROM proof_wall_entries WHERE formation_key = ?", formationKey)
+              .toArray();
+            if (existing.length === 0) {
+              throw new Error(`Proof Wall entry not found: ${formationKey}`);
+            }
+            sql.exec(
+              `UPDATE proof_wall_entries
+               SET phase = ?, outcome_recorded = 1, outcome_return_bps = ?, resolved_at = ?
+               WHERE formation_key = ?`,
+              update.phase,
+              Math.trunc(update.outcomeReturnBps),
+              Math.trunc(update.resolvedAt),
+              formationKey,
+            );
+            const updatedRows = sql
+              .exec("SELECT * FROM proof_wall_entries WHERE formation_key = ?", formationKey)
+              .toArray();
+            return mapSqlProofWallRow(updatedRows[0]!);
+          },
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "resolveProofWallEntry",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `Failed to resolve proof_wall_entries row: ${formationKey}`,
+              cause,
+            }),
+        });
+
+      const attemptDeleteProofWallEntry: SwarmPersistenceShape["attemptDeleteProofWallEntry"] = (
+        formationKey,
+      ) =>
+        Effect.try({
+          try: () => {
+            sql.exec("DELETE FROM proof_wall_entries WHERE formation_key = ?", formationKey);
+          },
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "attemptDeleteProofWallEntry",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `proof_wall_entries is append-only: deletes are forbidden (${formationKey})`,
+              cause,
+            }),
+        });
+
+      const attemptTamperProofWallEntry: SwarmPersistenceShape["attemptTamperProofWallEntry"] = (
+        formationKey,
+        newEntryPriceMicroUsd,
+      ) =>
+        Effect.try({
+          try: () => {
+            sql.exec(
+              "UPDATE proof_wall_entries SET entry_price_micro_usd = ? WHERE formation_key = ?",
+              Math.trunc(newEntryPriceMicroUsd),
+              formationKey,
+            );
+          },
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "attemptTamperProofWallEntry",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `proof_wall_entries is write-once: entry_price_micro_usd cannot be modified (${formationKey})`,
+              cause,
+            }),
+        });
+
+      const attemptTamperProofWallId: SwarmPersistenceShape["attemptTamperProofWallId"] = (
+        formationKey,
+        newId,
+      ) =>
+        Effect.try({
+          try: () => {
+            sql.exec(
+              "UPDATE proof_wall_entries SET id = ? WHERE formation_key = ?",
+              Math.trunc(newId),
+              formationKey,
+            );
+          },
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "attemptTamperProofWallId",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `proof_wall_entries is write-once: id cannot be modified (${formationKey})`,
+              cause,
+            }),
+        });
+
+      const saveFormation: SwarmPersistenceShape["saveFormation"] = (row) =>
+        Effect.sync(() => {
+          sql.exec(
+            `INSERT INTO swarm_formations (
+              formation_key,
+              token_mint,
+              symbol,
+              name,
+              pool_address,
+              dex_id,
+              state_json,
+              seen_wallet_hashes_json,
+              seen_cluster_hashes_json,
+              wallet_addresses_json,
+              current_price_usd,
+              copy_guard_verdict,
+              updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(formation_key) DO UPDATE SET
+              token_mint = excluded.token_mint,
+              symbol = excluded.symbol,
+              name = excluded.name,
+              pool_address = excluded.pool_address,
+              dex_id = excluded.dex_id,
+              state_json = excluded.state_json,
+              seen_wallet_hashes_json = excluded.seen_wallet_hashes_json,
+              seen_cluster_hashes_json = excluded.seen_cluster_hashes_json,
+              wallet_addresses_json = excluded.wallet_addresses_json,
+              current_price_usd = excluded.current_price_usd,
+              copy_guard_verdict = excluded.copy_guard_verdict,
+              updated_at = excluded.updated_at`,
+            row.formationKey,
+            row.tokenMint,
+            row.symbol,
+            row.name,
+            row.poolAddress,
+            row.dexId,
+            JSON.stringify(row.state),
+            JSON.stringify(row.seenWalletHashes),
+            JSON.stringify(row.seenClusterHashes),
+            JSON.stringify(row.walletAddresses),
+            row.currentPriceUsd,
+            row.copyGuardVerdict,
+            row.updatedAt,
+          );
+        });
+
+      const listFormations: SwarmPersistenceShape["listFormations"] = () =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec("SELECT * FROM swarm_formations ORDER BY updated_at DESC")
+            .toArray();
+          const out: PersistedFormationRow[] = [];
+          for (const raw of rows) {
+            const state = safeJsonParse<SwarmFormation | null>(raw.state_json, null);
+            if (!state) continue;
+            out.push({
+              formationKey: asString(raw.formation_key),
+              tokenMint: asString(raw.token_mint),
+              symbol: asString(raw.symbol),
+              name: asNullableString(raw.name),
+              poolAddress: asString(raw.pool_address),
+              dexId: asNullableString(raw.dex_id),
+              state,
+              seenWalletHashes: safeJsonParse<number[]>(raw.seen_wallet_hashes_json, []),
+              seenClusterHashes: safeJsonParse<number[]>(raw.seen_cluster_hashes_json, []),
+              walletAddresses: safeJsonParse<string[]>(raw.wallet_addresses_json, []),
+              currentPriceUsd: asNullableNumber(raw.current_price_usd),
+              copyGuardVerdict: asString(raw.copy_guard_verdict, "CAUTION") as CopyGuardVerdict,
+              updatedAt: asString(raw.updated_at),
+            });
+          }
+          return out;
+        });
+
+      const getKv: SwarmPersistenceShape["getKv"] = <T>(
+        key: string,
+        nowMs: number = Date.now(),
+      ): Effect.Effect<KvSnapshotRecord<T> | null> =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec("SELECT value_json, fetched_at, expires_at FROM kv_snapshots WHERE key = ?", key)
+            .toArray();
+          if (rows.length === 0) return null;
+          const row = rows[0]!;
+          const expiresAt = Math.trunc(asNumber(row.expires_at, 0));
+          if (expiresAt <= nowMs) return null;
+          const value = safeJsonParse<T | undefined>(row.value_json, undefined);
+          if (value === undefined) return null;
+          return {
+            value,
+            fetchedAt: Math.trunc(asNumber(row.fetched_at, 0)),
+            expiresAt,
+          };
+        });
+
+      const setKv: SwarmPersistenceShape["setKv"] = (
+        key,
+        value,
+        ttlMs,
+        nowMs = Date.now(),
+      ) =>
+        Effect.sync(() => {
+          const expiresAt = nowMs + Math.max(0, Math.trunc(ttlMs));
+          sql.exec(
+            `INSERT INTO kv_snapshots (key, value_json, fetched_at, expires_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+               value_json = excluded.value_json,
+               fetched_at = excluded.fetched_at,
+               expires_at = excluded.expires_at`,
+            key,
+            JSON.stringify(value),
+            Math.trunc(nowMs),
+            Math.trunc(expiresAt),
+          );
+        });
+
+      const getFunderCache: SwarmPersistenceShape["getFunderCache"] = (walletAddress) =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec(
+              "SELECT payload_json FROM wallet_funder_cache WHERE wallet_address = ?",
+              walletAddress,
+            )
+            .toArray();
+          if (rows.length === 0) return null;
+          return safeJsonParse<FirstFunderResult | null>(rows[0]!.payload_json, null);
+        });
+
+      const setFunderCache: SwarmPersistenceShape["setFunderCache"] = (result) =>
+        Effect.sync(() => {
+          sql.exec(
+            `INSERT INTO wallet_funder_cache (wallet_address, payload_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(wallet_address) DO UPDATE SET
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at`,
+            result.walletAddress,
+            JSON.stringify(result),
+            Date.now(),
+          );
+        });
+
+      const readCreditRow = (dayUtc: string): CreditUsageSummary => {
+        const rows = sql
+          .exec(
+            "SELECT global_used, diagnose_used FROM coingecko_credit_budget WHERE day_utc = ?",
+            dayUtc,
+          )
+          .toArray();
+        if (rows.length === 0) {
+          return { dayUtc, globalUsed: 0, diagnoseUsed: 0 };
+        }
+        return {
+          dayUtc,
+          globalUsed: Math.trunc(asNumber(rows[0]!.global_used, 0)),
+          diagnoseUsed: Math.trunc(asNumber(rows[0]!.diagnose_used, 0)),
+        };
+      };
+
+      const consumeCredits: SwarmPersistenceShape["consumeCredits"] = (
+        rawCredits,
+        bucket,
+        limits,
+        dayUtc = currentUtcDay(),
+      ) =>
+        Effect.suspend(() => {
+          const credits = Math.max(0, Math.trunc(rawCredits));
+          const current = readCreditRow(dayUtc);
+          const nextGlobal = current.globalUsed + credits;
+          const nextDiagnose =
+            bucket === "diagnose" ? current.diagnoseUsed + credits : current.diagnoseUsed;
+
+          if (bucket === "diagnose" && nextDiagnose > limits.diagnoseLimit) {
+            return Effect.fail(
+              new CreditBudgetExceededError({
+                bucket: "diagnose",
+                used: current.diagnoseUsed,
+                limit: limits.diagnoseLimit,
+                dayUtc,
+                message: `Daily diagnose CoinGecko credit budget exceeded (${current.diagnoseUsed}/${limits.diagnoseLimit} on ${dayUtc})`,
+              }),
+            );
+          }
+
+          if (nextGlobal > limits.globalLimit) {
+            return Effect.fail(
+              new CreditBudgetExceededError({
+                bucket: "global",
+                used: current.globalUsed,
+                limit: limits.globalLimit,
+                dayUtc,
+                message: `Daily global CoinGecko credit budget exceeded (${current.globalUsed}/${limits.globalLimit} on ${dayUtc})`,
+              }),
+            );
+          }
+
+          sql.exec(
+            `INSERT INTO coingecko_credit_budget (day_utc, global_used, diagnose_used)
+             VALUES (?, ?, ?)
+             ON CONFLICT(day_utc) DO UPDATE SET
+               global_used = excluded.global_used,
+               diagnose_used = excluded.diagnose_used`,
+            dayUtc,
+            nextGlobal,
+            nextDiagnose,
+          );
+
+          return Effect.succeed({
+            dayUtc,
+            globalUsed: nextGlobal,
+            diagnoseUsed: nextDiagnose,
+          });
+        });
+
+      const getCreditUsage: SwarmPersistenceShape["getCreditUsage"] = (
+        dayUtc = currentUtcDay(),
+      ) => Effect.sync(() => readCreditRow(dayUtc));
+
+      const upsertWallets: SwarmPersistenceShape["upsertWallets"] = (rows) =>
+        Effect.sync(() => {
+          for (const record of rows) {
+            const origin: DataOrigin = record.origin;
+            const stampedWallet: LeaderboardWalletRow = { ...record.wallet, origin };
+            sql.exec(
+              `INSERT INTO wallets (
+                wallet_address,
+                payload_json,
+                origin,
+                proven,
+                skill_score,
+                discovered_at,
+                updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(wallet_address) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                origin = excluded.origin,
+                proven = excluded.proven,
+                skill_score = excluded.skill_score,
+                updated_at = excluded.updated_at
+              WHERE excluded.origin = 'live' OR wallets.origin = 'seed'`,
+              stampedWallet.walletAddress,
+              JSON.stringify(stampedWallet),
+              origin,
+              stampedWallet.proven ? 1 : 0,
+              Number.isFinite(stampedWallet.skillScore) ? stampedWallet.skillScore : 0,
+              record.discoveredAt,
+              record.updatedAt,
+            );
+          }
+        });
+
+      const listWallets: SwarmPersistenceShape["listWallets"] = () =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec("SELECT * FROM wallets ORDER BY skill_score DESC, wallet_address ASC")
+            .toArray();
+          const out: PersistedWalletRecord[] = [];
+          for (const raw of rows) {
+            const parsedWallet = safeJsonParse<LeaderboardWalletRow | null>(raw.payload_json, null);
+            if (!parsedWallet) continue;
+            const origin: DataOrigin = asString(raw.origin, "seed") === "live" ? "live" : "seed";
+            out.push({
+              wallet: { ...parsedWallet, origin },
+              origin,
+              discoveredAt: asString(raw.discovered_at),
+              updatedAt: asString(raw.updated_at),
+            });
+          }
+          return out;
+        });
+
+      const getMeta: SwarmPersistenceShape["getMeta"] = <T>(
+        key: string,
+      ): Effect.Effect<T | null> =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec("SELECT value_json FROM coordinator_meta WHERE key = ?", key)
+            .toArray();
+          if (rows.length === 0) return null;
+          const value = safeJsonParse<T | undefined>(rows[0]!.value_json, undefined);
+          return value === undefined ? null : value;
+        });
+
+      const setMeta: SwarmPersistenceShape["setMeta"] = (
+        key,
+        value,
+        updatedAt = new Date().toISOString(),
+      ) =>
+        Effect.sync(() => {
+          sql.exec(
+            `INSERT INTO coordinator_meta (key, value_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at = excluded.updated_at`,
+            key,
+            JSON.stringify(value),
+            updatedAt,
+          );
+        });
+
+      const recordTokenFlows: SwarmPersistenceShape["recordTokenFlows"] = (
+        rows,
+        maxRows,
+      ) =>
+        Effect.sync(() => {
+          if (rows.length === 0) return;
+          const provenRows: PersistedTokenFlowRow[] = [];
+          const botRows: PersistedTokenFlowRow[] = [];
+          for (const row of rows) {
+            if (row.bucket === "bot") {
+              botRows.push(row);
+            } else {
+              provenRows.push(row);
+            }
+          }
+
+          if (provenRows.length > 0) {
+            for (const row of provenRows) {
+              sql.exec(
+                `INSERT INTO proven_token_flows (
+                  flow_id,
+                  wallet_address,
+                  token_mint,
+                  token_symbol,
+                  kind,
+                  volume_usd,
+                  block_ts,
+                  origin,
+                  recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(flow_id) DO UPDATE SET
+                  wallet_address = excluded.wallet_address,
+                  token_mint = excluded.token_mint,
+                  token_symbol = excluded.token_symbol,
+                  kind = excluded.kind,
+                  volume_usd = excluded.volume_usd,
+                  block_ts = excluded.block_ts,
+                  origin = excluded.origin,
+                  recorded_at = excluded.recorded_at
+                WHERE excluded.origin = 'live' OR proven_token_flows.origin = 'seed'`,
+                row.flowId,
+                row.walletAddress,
+                row.tokenMint,
+                row.tokenSymbol,
+                row.kind,
+                Number.isFinite(row.volumeUsd) ? row.volumeUsd : 0,
+                Math.trunc(row.blockTs),
+                row.origin,
+                row.recordedAt,
+              );
+            }
+            const maxProvenRows = Math.max(
+              0,
+              Math.min(MAX_PROVEN_TOKEN_FLOWS, Math.trunc(maxRows ?? MAX_PROVEN_TOKEN_FLOWS)),
+            );
+            sql.exec(
+              `DELETE FROM proven_token_flows
+               WHERE flow_id NOT IN (
+                 SELECT flow_id FROM proven_token_flows
+                 ORDER BY block_ts DESC, flow_id DESC
+                 LIMIT ?
+               )`,
+              maxProvenRows,
+            );
+          }
+
+          if (botRows.length > 0) {
+            for (const row of botRows) {
+              sql.exec(
+                `INSERT INTO wallet_token_flows (
+                  flow_id,
+                  wallet_address,
+                  token_mint,
+                  token_symbol,
+                  kind,
+                  volume_usd,
+                  block_ts,
+                  origin,
+                  recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(flow_id) DO UPDATE SET
+                  wallet_address = excluded.wallet_address,
+                  token_mint = excluded.token_mint,
+                  token_symbol = excluded.token_symbol,
+                  kind = excluded.kind,
+                  volume_usd = excluded.volume_usd,
+                  block_ts = excluded.block_ts,
+                  origin = excluded.origin,
+                  recorded_at = excluded.recorded_at
+                WHERE excluded.origin = 'live' OR wallet_token_flows.origin = 'seed'`,
+                row.flowId,
+                row.walletAddress,
+                row.tokenMint,
+                row.tokenSymbol,
+                row.kind,
+                Number.isFinite(row.volumeUsd) ? row.volumeUsd : 0,
+                Math.trunc(row.blockTs),
+                row.origin,
+                row.recordedAt,
+              );
+            }
+            const maxBotRows = Math.max(
+              0,
+              Math.min(MAX_BOT_TOKEN_FLOWS, Math.trunc(maxRows ?? MAX_BOT_TOKEN_FLOWS)),
+            );
+            sql.exec(
+              `DELETE FROM wallet_token_flows
+               WHERE flow_id NOT IN (
+                 SELECT flow_id FROM wallet_token_flows
+                 ORDER BY block_ts DESC, flow_id DESC
+                 LIMIT ?
+               )`,
+              maxBotRows,
+            );
+          }
+        });
+
+      const listTokenFlows: SwarmPersistenceShape["listTokenFlows"] = (opts) =>
+        Effect.sync(() => {
+          const limit = Math.max(0, Math.trunc(opts?.limit ?? DEFAULT_LIST_TOKEN_FLOWS_LIMIT));
+          const sinceTs = opts?.sinceTs;
+          const hasSince =
+            sinceTs !== undefined && Number.isFinite(sinceTs) && sinceTs > 0;
+          const minTs = hasSince ? Math.trunc(sinceTs) : 0;
+
+          const provenRaw = hasSince
+            ? sql
+                .exec(
+                  "SELECT * FROM proven_token_flows WHERE block_ts >= ? ORDER BY block_ts DESC, flow_id DESC LIMIT ?",
+                  minTs,
+                  MAX_PROVEN_TOKEN_FLOWS,
+                )
+                .toArray()
+            : sql
+                .exec(
+                  "SELECT * FROM proven_token_flows ORDER BY block_ts DESC, flow_id DESC LIMIT ?",
+                  MAX_PROVEN_TOKEN_FLOWS,
+                )
+                .toArray();
+
+          const botRaw = hasSince
+            ? sql
+                .exec(
+                  "SELECT * FROM wallet_token_flows WHERE block_ts >= ? ORDER BY block_ts DESC, flow_id DESC LIMIT ?",
+                  minTs,
+                  MAX_BOT_TOKEN_FLOWS,
+                )
+                .toArray()
+            : sql
+                .exec(
+                  "SELECT * FROM wallet_token_flows ORDER BY block_ts DESC, flow_id DESC LIMIT ?",
+                  MAX_BOT_TOKEN_FLOWS,
+                )
+                .toArray();
+
+          const provenRows = provenRaw.map((raw) => mapSqlTokenFlowRow(raw, "proven"));
+          const botRows = botRaw.map((raw) => mapSqlTokenFlowRow(raw, "bot"));
+          return mergeTokenFlowBuckets(provenRows, botRows, limit);
+        });
+
+      return SwarmPersistence.of({
+        listProofWall,
+        insertProofWallEntry,
+        resolveProofWallEntry,
+        attemptDeleteProofWallEntry,
+        attemptTamperProofWallEntry,
+        attemptTamperProofWallId,
+        saveFormation,
+        listFormations,
+        getKv,
+        setKv,
+        getFunderCache,
+        setFunderCache,
+        consumeCredits,
+        getCreditUsage,
+        upsertWallets,
+        listWallets,
+        getMeta,
+        setMeta,
+        recordTokenFlows,
+        listTokenFlows,
+      });
+    });
+  }
+
+  static neonPostgresLayer(
+    client: NeonSqlClient,
+    opts?: NeonPersistenceOptions,
+  ): Layer.Layer<SwarmPersistence> {
+    return makeNeonPersistenceRuntime(client, opts).layer;
+  }
+}
+
+export interface NeonPersistenceOptions {
+  readonly flushCreditsImmediately?: boolean;
+  readonly batchWrites?: boolean;
+}
+
+export interface NeonPersistenceRuntime {
+  readonly layer: Layer.Layer<SwarmPersistence>;
+  readonly flushPendingCredits: () => Effect.Effect<void>;
+  readonly flushPendingWrites: () => Effect.Effect<void>;
+}
+
+function parseJsonColumn<T>(val: unknown): T | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return null as T;
+  if (typeof val === "string") {
+    try {
+      return JSON.parse(val) as T;
+    } catch {
+      return val as T;
+    }
+  }
+  return val as T;
+}
+
+function parseJsonObjectColumn<T extends object>(val: unknown): T | null {
+  const parsed = parseJsonColumn<unknown>(val);
+  if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as T;
+  }
+  return null;
+}
+
+function mapNeonProofWallRow(raw: Record<string, unknown>): ProofWallRow {
+  const base = mapSqlProofWallRow(raw);
+  const rawOrigin = asString(raw.origin);
+  const origin: DataOrigin =
+    rawOrigin === "live" || rawOrigin === "seed"
+      ? rawOrigin
+      : deriveProofWallOrigin(base.formationKey);
+  return {
+    ...base,
+    origin,
+  };
+}
+
+function dedupeWalletBatch(
+  rows: ReadonlyArray<PersistedWalletRecord>,
+): ReadonlyArray<PersistedWalletRecord> {
+  const deduped = new Map<string, PersistedWalletRecord>();
+  for (const record of rows) {
+    const address = record.wallet.walletAddress;
+    const existing = deduped.get(address);
+    if (existing && existing.origin === "live" && record.origin === "seed") {
+      continue;
+    }
+    const origin: DataOrigin = record.origin;
+    deduped.set(address, {
+      wallet: { ...record.wallet, origin },
+      origin,
+      discoveredAt: existing ? existing.discoveredAt : record.discoveredAt,
+      updatedAt: record.updatedAt,
+    });
+  }
+  return [...deduped.values()];
+}
+
+function dedupeTokenFlowBatch(
+  rows: ReadonlyArray<PersistedTokenFlowRow>,
+  bucket: TokenFlowBucket,
+): ReadonlyArray<PersistedTokenFlowRow> {
+  const deduped = new Map<string, PersistedTokenFlowRow>();
+  for (const row of rows) {
+    const existing = deduped.get(row.flowId);
+    if (existing && existing.origin === "live" && row.origin === "seed") {
+      continue;
+    }
+    deduped.set(row.flowId, {
+      ...row,
+      volumeUsd: Number.isFinite(row.volumeUsd) ? row.volumeUsd : 0,
+      blockTs: Math.trunc(row.blockTs),
+      bucket,
+    });
+  }
+  return [...deduped.values()];
+}
+
+function buildFormationsUnnestQuery(
+  rows: ReadonlyArray<PersistedFormationRow>,
+): NeonSqlQuery {
+  const formationKeys: string[] = [];
+  const payloadJsons: string[] = [];
+  const updatedAts: string[] = [];
+  for (const row of rows) {
+    formationKeys.push(row.formationKey);
+    payloadJsons.push(JSON.stringify(row));
+    updatedAts.push(row.updatedAt);
+  }
+  return {
+    query: `INSERT INTO swarm_formations (formation_key, payload_json, updated_at)
+    SELECT * FROM UNNEST($1::text[], $2::jsonb[], $3::text[])
+    ON CONFLICT (formation_key) DO UPDATE SET
+      payload_json = EXCLUDED.payload_json,
+      updated_at = EXCLUDED.updated_at`,
+    params: [formationKeys, payloadJsons, updatedAts],
+  };
+}
+
+function buildMetaUnnestQuery(
+  entries: ReadonlyArray<readonly [string, { readonly value: unknown; readonly updatedAt: string }]>,
+): NeonSqlQuery {
+  const metaKeys: string[] = [];
+  const valueJsons: string[] = [];
+  const updatedAts: string[] = [];
+  for (const [key, entry] of entries) {
+    metaKeys.push(key);
+    valueJsons.push(JSON.stringify(entry.value ?? null));
+    updatedAts.push(entry.updatedAt);
+  }
+  return {
+    query: `INSERT INTO coordinator_meta (meta_key, value_json, updated_at)
+    SELECT * FROM UNNEST($1::text[], $2::jsonb[], $3::text[])
+    ON CONFLICT (meta_key) DO UPDATE SET
+      value_json = EXCLUDED.value_json,
+      updated_at = EXCLUDED.updated_at`,
+    params: [metaKeys, valueJsons, updatedAts],
+  };
+}
+
+function buildFundersUnnestQuery(
+  rows: ReadonlyArray<FirstFunderResult>,
+  cachedAtMs: number,
+): NeonSqlQuery {
+  const walletAddresses: string[] = [];
+  const payloadJsons: string[] = [];
+  const cachedAts: number[] = [];
+  const ts = Math.trunc(cachedAtMs);
+  for (const row of rows) {
+    walletAddresses.push(row.walletAddress);
+    payloadJsons.push(JSON.stringify(row));
+    cachedAts.push(ts);
+  }
+  return {
+    query: `INSERT INTO funder_cache (wallet_address, payload_json, cached_at)
+    SELECT * FROM UNNEST($1::text[], $2::jsonb[], $3::bigint[])
+    ON CONFLICT (wallet_address) DO UPDATE SET
+      payload_json = EXCLUDED.payload_json,
+      cached_at = EXCLUDED.cached_at`,
+    params: [walletAddresses, payloadJsons, cachedAts],
+  };
+}
+
+function buildWalletsUnnestQuery(
+  deduped: ReadonlyArray<PersistedWalletRecord>,
+): NeonSqlQuery {
+  const walletAddresses: string[] = [];
+  const origins: string[] = [];
+  const provens: boolean[] = [];
+  const tiers: string[] = [];
+  const skillScores: number[] = [];
+  const realizedPnlUsds: number[] = [];
+  const payloadJsons: string[] = [];
+  const discoveredAts: string[] = [];
+  const updatedAts: string[] = [];
+
+  for (const record of deduped) {
+    const w = record.wallet;
+    walletAddresses.push(w.walletAddress);
+    origins.push(record.origin);
+    provens.push(Boolean(w.proven));
+    tiers.push(w.tier);
+    skillScores.push(Math.round(Number.isFinite(w.skillScore) ? w.skillScore : 0));
+    realizedPnlUsds.push(Number.isFinite(w.realizedPnlUsd) ? w.realizedPnlUsd : 0);
+    payloadJsons.push(JSON.stringify(w));
+    discoveredAts.push(record.discoveredAt);
+    updatedAts.push(record.updatedAt);
+  }
+
+  return {
+    query: `INSERT INTO wallets (
+      wallet_address,
+      origin,
+      proven,
+      tier,
+      skill_score,
+      realized_pnl_usd,
+      payload_json,
+      discovered_at,
+      updated_at
+    )
+    SELECT * FROM UNNEST(
+      $1::text[],
+      $2::text[],
+      $3::boolean[],
+      $4::text[],
+      $5::integer[],
+      $6::double precision[],
+      $7::jsonb[],
+      $8::text[],
+      $9::text[]
+    )
+    ON CONFLICT (wallet_address) DO UPDATE SET
+      origin = EXCLUDED.origin,
+      proven = EXCLUDED.proven,
+      tier = EXCLUDED.tier,
+      skill_score = EXCLUDED.skill_score,
+      realized_pnl_usd = EXCLUDED.realized_pnl_usd,
+      payload_json = EXCLUDED.payload_json,
+      updated_at = EXCLUDED.updated_at
+    WHERE EXCLUDED.origin = 'live' OR wallets.origin = 'seed'`,
+    params: [
+      walletAddresses,
+      origins,
+      provens,
+      tiers,
+      skillScores,
+      realizedPnlUsds,
+      payloadJsons,
+      discoveredAts,
+      updatedAts,
+    ],
+  };
+}
+
+function buildCreditUsageUnnestQuery(
+  entries: ReadonlyArray<
+    readonly [string, { readonly globalDelta: number; readonly diagnoseDelta: number }]
+  >,
+  updatedAtIso: string,
+): NeonSqlQuery {
+  const dayUtcs: string[] = [];
+  const globalDeltas: number[] = [];
+  const diagnoseDeltas: number[] = [];
+  const updatedAts: string[] = [];
+  for (const [dayUtc, delta] of entries) {
+    dayUtcs.push(dayUtc);
+    globalDeltas.push(delta.globalDelta);
+    diagnoseDeltas.push(delta.diagnoseDelta);
+    updatedAts.push(updatedAtIso);
+  }
+  return {
+    query: `INSERT INTO coingecko_credit_usage (day_utc, global_used, diagnose_used, updated_at)
+    SELECT * FROM UNNEST($1::text[], $2::integer[], $3::integer[], $4::text[])
+    ON CONFLICT (day_utc) DO UPDATE SET
+      global_used = coingecko_credit_usage.global_used + EXCLUDED.global_used,
+      diagnose_used = coingecko_credit_usage.diagnose_used + EXCLUDED.diagnose_used,
+      updated_at = EXCLUDED.updated_at
+    RETURNING day_utc, global_used, diagnose_used`,
+    params: [dayUtcs, globalDeltas, diagnoseDeltas, updatedAts],
+  };
+}
+
+function buildTokenFlowUnnestQuery(
+  table: "proven_token_flows" | "wallet_token_flows",
+  rows: ReadonlyArray<PersistedTokenFlowRow>,
+): NeonSqlQuery {
+  const flowIds: string[] = [];
+  const walletAddresses: string[] = [];
+  const tokenMints: string[] = [];
+  const tokenSymbols: string[] = [];
+  const kinds: string[] = [];
+  const volumeUsds: number[] = [];
+  const blockTss: number[] = [];
+  const origins: string[] = [];
+  const recordedAts: string[] = [];
+
+  for (const row of rows) {
+    flowIds.push(row.flowId);
+    walletAddresses.push(row.walletAddress);
+    tokenMints.push(row.tokenMint);
+    tokenSymbols.push(row.tokenSymbol);
+    kinds.push(row.kind);
+    volumeUsds.push(Number.isFinite(row.volumeUsd) ? row.volumeUsd : 0);
+    blockTss.push(Math.trunc(row.blockTs));
+    origins.push(row.origin);
+    recordedAts.push(row.recordedAt);
+  }
+
+  return {
+    query: `INSERT INTO ${table} (
+      flow_id,
+      wallet_address,
+      token_mint,
+      token_symbol,
+      kind,
+      volume_usd,
+      block_ts,
+      origin,
+      recorded_at
+    )
+    SELECT * FROM UNNEST(
+      $1::text[],
+      $2::text[],
+      $3::text[],
+      $4::text[],
+      $5::text[],
+      $6::double precision[],
+      $7::bigint[],
+      $8::text[],
+      $9::text[]
+    )
+    ON CONFLICT (flow_id) DO UPDATE SET
+      wallet_address = EXCLUDED.wallet_address,
+      token_mint = EXCLUDED.token_mint,
+      token_symbol = EXCLUDED.token_symbol,
+      kind = EXCLUDED.kind,
+      volume_usd = EXCLUDED.volume_usd,
+      block_ts = EXCLUDED.block_ts,
+      origin = EXCLUDED.origin,
+      recorded_at = EXCLUDED.recorded_at
+    WHERE EXCLUDED.origin = 'live' OR ${table}.origin = 'seed'`,
+    params: [
+      flowIds,
+      walletAddresses,
+      tokenMints,
+      tokenSymbols,
+      kinds,
+      volumeUsds,
+      blockTss,
+      origins,
+      recordedAts,
+    ],
+  };
+}
+
+export async function acquireNeonWorkerLock(
+  client: NeonSqlClient,
+  lockName: string,
+  holder: string,
+  ttlMs: number,
+): Promise<boolean> {
+  const nowMs = Date.now();
+  const lockedUntilMs = nowMs + Math.max(0, Math.trunc(ttlMs));
+  const rows = await client.query(
+    `INSERT INTO worker_locks (lock_name, holder, locked_until_ms)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (lock_name) DO UPDATE
+     SET holder = EXCLUDED.holder, locked_until_ms = EXCLUDED.locked_until_ms
+     WHERE worker_locks.locked_until_ms < $4 OR worker_locks.holder = $2
+     RETURNING holder`,
+    [lockName, holder, lockedUntilMs, nowMs],
+  );
+  return rows.length > 0;
+}
+
+export async function releaseNeonWorkerLock(
+  client: NeonSqlClient,
+  lockName: string,
+  holder: string,
+): Promise<void> {
+  try {
+    await client.query(
+      "DELETE FROM worker_locks WHERE lock_name = $1 AND holder = $2",
+      [lockName, holder],
+    );
+  } catch {
+    // Best-effort release; expired leases are reclaimed automatically.
+  }
+}
+
+export function makeNeonPersistenceRuntime(
+  client: NeonSqlClient,
+  opts?: NeonPersistenceOptions,
+): NeonPersistenceRuntime {
+  const flushCreditsImmediately = opts?.flushCreditsImmediately ?? true;
+  const batchWrites = opts?.batchWrites ?? !flushCreditsImmediately;
+  const pendingCreditDeltas = new Map<string, { globalDelta: number; diagnoseDelta: number }>();
+  let activeCreditUsageRef: Ref.Ref<
+    Map<string, { readonly globalUsed: number; readonly diagnoseUsed: number }>
+  > | null = null;
+  let dirtyFormationsRef: Ref.Ref<Map<string, PersistedFormationRow>> | null = null;
+  let dirtyMetaRef: Ref.Ref<
+    Map<string, { readonly value: unknown; readonly updatedAt: string }>
+  > | null = null;
+  let dirtyFundersRef: Ref.Ref<Map<string, FirstFunderResult>> | null = null;
+  let dirtyWalletsRef: Ref.Ref<Map<string, PersistedWalletRecord>> | null = null;
+  let dirtyProvenFlowsRef: Ref.Ref<Map<string, PersistedTokenFlowRow>> | null = null;
+  let dirtyBotFlowsRef: Ref.Ref<Map<string, PersistedTokenFlowRow>> | null = null;
+
+  const clearFlushedMapKeys = <V>(
+    ref: Ref.Ref<Map<string, V>> | null,
+    flushed: ReadonlyMap<string, V>,
+  ): Effect.Effect<void> =>
+    ref === null || flushed.size === 0
+      ? Effect.void
+      : Ref.update(ref, (prev) => {
+          const next = new Map(prev);
+          for (const [key, val] of flushed.entries()) {
+            if (next.get(key) === val) {
+              next.delete(key);
+            }
+          }
+          return next;
+        });
+
+  const flushPendingWrites = (): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const formationsSnapshot = dirtyFormationsRef
+        ? yield* Ref.get(dirtyFormationsRef)
+        : new Map<string, PersistedFormationRow>();
+      const metaSnapshot = dirtyMetaRef
+        ? yield* Ref.get(dirtyMetaRef)
+        : new Map<string, { readonly value: unknown; readonly updatedAt: string }>();
+      const fundersSnapshot = dirtyFundersRef
+        ? yield* Ref.get(dirtyFundersRef)
+        : new Map<string, FirstFunderResult>();
+      const walletsSnapshot = dirtyWalletsRef
+        ? yield* Ref.get(dirtyWalletsRef)
+        : new Map<string, PersistedWalletRecord>();
+      const provenFlowsSnapshot = dirtyProvenFlowsRef
+        ? yield* Ref.get(dirtyProvenFlowsRef)
+        : new Map<string, PersistedTokenFlowRow>();
+      const botFlowsSnapshot = dirtyBotFlowsRef
+        ? yield* Ref.get(dirtyBotFlowsRef)
+        : new Map<string, PersistedTokenFlowRow>();
+      const creditEntries = [...pendingCreditDeltas.entries()]
+        .filter(([, delta]) => delta.globalDelta > 0 || delta.diagnoseDelta > 0)
+        .map(
+          ([dayUtc, delta]) =>
+            [
+              dayUtc,
+              { globalDelta: delta.globalDelta, diagnoseDelta: delta.diagnoseDelta },
+            ] as const,
+        );
+
+      const queries: NeonSqlQuery[] = [];
+      if (formationsSnapshot.size > 0) {
+        queries.push(buildFormationsUnnestQuery([...formationsSnapshot.values()]));
+      }
+      if (metaSnapshot.size > 0) {
+        queries.push(buildMetaUnnestQuery([...metaSnapshot.entries()]));
+      }
+      if (fundersSnapshot.size > 0) {
+        queries.push(buildFundersUnnestQuery([...fundersSnapshot.values()], Date.now()));
+      }
+      if (walletsSnapshot.size > 0) {
+        queries.push(buildWalletsUnnestQuery([...walletsSnapshot.values()]));
+      }
+      if (provenFlowsSnapshot.size > 0) {
+        queries.push(
+          buildTokenFlowUnnestQuery("proven_token_flows", [...provenFlowsSnapshot.values()]),
+        );
+      }
+      if (botFlowsSnapshot.size > 0) {
+        queries.push(
+          buildTokenFlowUnnestQuery("wallet_token_flows", [...botFlowsSnapshot.values()]),
+        );
+      }
+
+      let creditQueryIndex = -1;
+      if (creditEntries.length > 0) {
+        creditQueryIndex = queries.length;
+        queries.push(buildCreditUsageUnnestQuery(creditEntries, new Date().toISOString()));
+      }
+
+      if (queries.length === 0) {
+        return;
+      }
+
+      const results = yield* Effect.promise(() => client.transaction(queries));
+
+      yield* clearFlushedMapKeys(dirtyFormationsRef, formationsSnapshot);
+      yield* clearFlushedMapKeys(dirtyMetaRef, metaSnapshot);
+      yield* clearFlushedMapKeys(dirtyFundersRef, fundersSnapshot);
+      yield* clearFlushedMapKeys(dirtyWalletsRef, walletsSnapshot);
+      yield* clearFlushedMapKeys(dirtyProvenFlowsRef, provenFlowsSnapshot);
+      yield* clearFlushedMapKeys(dirtyBotFlowsRef, botFlowsSnapshot);
+
+      if (creditEntries.length > 0) {
+        for (const [dayUtc, flushed] of creditEntries) {
+          const current = pendingCreditDeltas.get(dayUtc);
+          if (!current) continue;
+          const remainingGlobal = Math.max(0, current.globalDelta - flushed.globalDelta);
+          const remainingDiagnose = Math.max(0, current.diagnoseDelta - flushed.diagnoseDelta);
+          if (remainingGlobal === 0 && remainingDiagnose === 0) {
+            pendingCreditDeltas.delete(dayUtc);
+          } else {
+            pendingCreditDeltas.set(dayUtc, {
+              globalDelta: remainingGlobal,
+              diagnoseDelta: remainingDiagnose,
+            });
+          }
+        }
+
+        const updatedRows = creditQueryIndex >= 0 ? (results[creditQueryIndex] ?? []) : [];
+        if (activeCreditUsageRef && updatedRows.length > 0) {
+          yield* Ref.update(activeCreditUsageRef, (prev) => {
+            const next = new Map(prev);
+            for (const row of updatedRows) {
+              const dayUtc = asString(row.day_utc);
+              if (!dayUtc) continue;
+              const pending = pendingCreditDeltas.get(dayUtc);
+              next.set(dayUtc, {
+                globalUsed: Math.trunc(asNumber(row.global_used, 0)) + (pending?.globalDelta ?? 0),
+                diagnoseUsed:
+                  Math.trunc(asNumber(row.diagnose_used, 0)) + (pending?.diagnoseDelta ?? 0),
+              });
+            }
+            return next;
+          });
+        }
+      }
+    });
+
+  const flushPendingCredits = (): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const entries = [...pendingCreditDeltas.entries()].filter(
+        ([, delta]) => delta.globalDelta > 0 || delta.diagnoseDelta > 0,
+      );
+      if (entries.length === 0) {
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const upsertSql = `INSERT INTO coingecko_credit_usage (day_utc, global_used, diagnose_used, updated_at)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (day_utc) DO UPDATE SET
+          global_used = coingecko_credit_usage.global_used + EXCLUDED.global_used,
+          diagnose_used = coingecko_credit_usage.diagnose_used + EXCLUDED.diagnose_used,
+          updated_at = EXCLUDED.updated_at
+        RETURNING day_utc, global_used, diagnose_used`;
+
+      const updatedRows: Array<Record<string, unknown>> = [];
+      if (entries.length === 1) {
+        const [dayUtc, delta] = entries[0]!;
+        const rows = yield* Effect.promise(() =>
+          client.query(upsertSql, [dayUtc, delta.globalDelta, delta.diagnoseDelta, nowIso]),
+        );
+        updatedRows.push(...rows);
+      } else {
+        const results = yield* Effect.promise(() =>
+          client.transaction(
+            entries.map(([dayUtc, delta]) => ({
+              query: upsertSql,
+              params: [dayUtc, delta.globalDelta, delta.diagnoseDelta, nowIso],
+            })),
+          ),
+        );
+        for (const rows of results) {
+          updatedRows.push(...rows);
+        }
+      }
+
+      for (const [dayUtc, flushed] of entries) {
+        const current = pendingCreditDeltas.get(dayUtc);
+        if (!current) continue;
+        const remainingGlobal = Math.max(0, current.globalDelta - flushed.globalDelta);
+        const remainingDiagnose = Math.max(0, current.diagnoseDelta - flushed.diagnoseDelta);
+        if (remainingGlobal === 0 && remainingDiagnose === 0) {
+          pendingCreditDeltas.delete(dayUtc);
+        } else {
+          pendingCreditDeltas.set(dayUtc, {
+            globalDelta: remainingGlobal,
+            diagnoseDelta: remainingDiagnose,
+          });
+        }
+      }
+
+      if (activeCreditUsageRef && updatedRows.length > 0) {
+        yield* Ref.update(activeCreditUsageRef, (prev) => {
+          const next = new Map(prev);
+          for (const row of updatedRows) {
+            const dayUtc = asString(row.day_utc);
+            if (!dayUtc) continue;
+            const pending = pendingCreditDeltas.get(dayUtc);
+            next.set(dayUtc, {
+              globalUsed: Math.trunc(asNumber(row.global_used, 0)) + (pending?.globalDelta ?? 0),
+              diagnoseUsed:
+                Math.trunc(asNumber(row.diagnose_used, 0)) + (pending?.diagnoseDelta ?? 0),
+            });
+          }
+          return next;
+        });
+      }
+    });
+
+  const layer: Layer.Layer<SwarmPersistence> = Layer.effect(
+    SwarmPersistence,
+    Effect.gen(function* () {
+      const todayUtc = currentUtcDay();
+      const bootstrapResults = yield* Effect.promise(() =>
+        client.transaction([
+          { query: "SELECT formation_key, payload_json FROM swarm_formations ORDER BY updated_at DESC" },
+          { query: "SELECT * FROM proof_wall_entries ORDER BY id ASC" },
+          {
+            query:
+              "SELECT wallet_address, origin, payload_json, discovered_at, updated_at FROM wallets ORDER BY updated_at DESC",
+          },
+          { query: "SELECT meta_key, value_json FROM coordinator_meta" },
+          {
+            query: `SELECT * FROM proven_token_flows ORDER BY block_ts DESC, flow_id DESC LIMIT ${MAX_PROVEN_TOKEN_FLOWS}`,
+          },
+          {
+            query: `SELECT * FROM wallet_token_flows ORDER BY block_ts DESC, flow_id DESC LIMIT ${MAX_BOT_TOKEN_FLOWS}`,
+          },
+          {
+            query:
+              "SELECT day_utc, global_used, diagnose_used FROM coingecko_credit_usage WHERE day_utc = $1",
+            params: [todayUtc],
+          },
+          { query: "SELECT wallet_address, payload_json FROM funder_cache" },
+        ]),
+      );
+
+      const initialFormations = new Map<string, PersistedFormationRow>();
+      for (const raw of bootstrapResults[0] ?? []) {
+        const parsed = parseJsonObjectColumn<PersistedFormationRow>(raw.payload_json);
+        if (!parsed) continue;
+        const formationKey = asString(raw.formation_key) || parsed.formationKey;
+        if (!formationKey) continue;
+        initialFormations.set(formationKey, { ...parsed, formationKey });
+      }
+
+      const initialProofWall: ProofWallRow[] = (bootstrapResults[1] ?? []).map(mapNeonProofWallRow);
+
+      const initialWallets = new Map<string, PersistedWalletRecord>();
+      for (const raw of bootstrapResults[2] ?? []) {
+        const parsedWallet = parseJsonObjectColumn<LeaderboardWalletRow>(raw.payload_json);
+        if (!parsedWallet) continue;
+        const address = asString(raw.wallet_address) || parsedWallet.walletAddress;
+        if (!address) continue;
+        const origin: DataOrigin = asString(raw.origin, "seed") === "live" ? "live" : "seed";
+        initialWallets.set(address, {
+          wallet: { ...parsedWallet, walletAddress: address, origin },
+          origin,
+          discoveredAt: asString(raw.discovered_at),
+          updatedAt: asString(raw.updated_at),
+        });
+      }
+
+      const initialMeta = new Map<string, unknown>();
+      for (const raw of bootstrapResults[3] ?? []) {
+        const metaKey = asString(raw.meta_key);
+        if (!metaKey) continue;
+        const parsedValue = parseJsonColumn<unknown>(raw.value_json);
+        if (parsedValue !== undefined) {
+          initialMeta.set(metaKey, parsedValue);
+        }
+      }
+
+      const initialProvenFlows = new Map<string, PersistedTokenFlowRow>();
+      for (const raw of bootstrapResults[4] ?? []) {
+        const flow = mapSqlTokenFlowRow(raw, "proven");
+        if (flow.flowId) {
+          initialProvenFlows.set(flow.flowId, flow);
+        }
+      }
+
+      const initialBotFlows = new Map<string, PersistedTokenFlowRow>();
+      for (const raw of bootstrapResults[5] ?? []) {
+        const flow = mapSqlTokenFlowRow(raw, "bot");
+        if (flow.flowId) {
+          initialBotFlows.set(flow.flowId, flow);
+        }
+      }
+
+      const initialCredits = new Map<
+        string,
+        { readonly globalUsed: number; readonly diagnoseUsed: number }
+      >();
+      for (const raw of bootstrapResults[6] ?? []) {
+        const dayUtc = asString(raw.day_utc) || todayUtc;
+        initialCredits.set(dayUtc, {
+          globalUsed: Math.trunc(asNumber(raw.global_used, 0)),
+          diagnoseUsed: Math.trunc(asNumber(raw.diagnose_used, 0)),
+        });
+      }
+
+      const initialFunderCache = new Map<string, FirstFunderResult>();
+      for (const raw of bootstrapResults[7] ?? []) {
+        const parsed = parseJsonObjectColumn<FirstFunderResult>(raw.payload_json);
+        if (!parsed) continue;
+        const address = asString(raw.wallet_address) || parsed.walletAddress;
+        if (!address) continue;
+        initialFunderCache.set(address, parsed);
+      }
+
+      const formationsRef = yield* Ref.make(initialFormations);
+      const proofWallRef = yield* Ref.make<ReadonlyArray<ProofWallRow>>(initialProofWall);
+      const walletsRef = yield* Ref.make(initialWallets);
+      const metaRef = yield* Ref.make(initialMeta);
+      const provenFlowsRef = yield* Ref.make(initialProvenFlows);
+      const botFlowsRef = yield* Ref.make(initialBotFlows);
+      const creditUsageRef = yield* Ref.make(initialCredits);
+      const funderCacheRef = yield* Ref.make(initialFunderCache);
+
+      const localDirtyFormationsRef = yield* Ref.make(new Map<string, PersistedFormationRow>());
+      const localDirtyMetaRef = yield* Ref.make(
+        new Map<string, { readonly value: unknown; readonly updatedAt: string }>(),
+      );
+      const localDirtyFundersRef = yield* Ref.make(new Map<string, FirstFunderResult>());
+      const localDirtyWalletsRef = yield* Ref.make(new Map<string, PersistedWalletRecord>());
+      const localDirtyProvenFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
+      const localDirtyBotFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
+
+      activeCreditUsageRef = creditUsageRef;
+      dirtyFormationsRef = localDirtyFormationsRef;
+      dirtyMetaRef = localDirtyMetaRef;
+      dirtyFundersRef = localDirtyFundersRef;
+      dirtyWalletsRef = localDirtyWalletsRef;
+      dirtyProvenFlowsRef = localDirtyProvenFlowsRef;
+      dirtyBotFlowsRef = localDirtyBotFlowsRef;
+
+      const listProofWall: SwarmPersistenceShape["listProofWall"] = () => Ref.get(proofWallRef);
+
+      const insertProofWallEntry: SwarmPersistenceShape["insertProofWallEntry"] = (entry) =>
+        Effect.gen(function* () {
+          const origin: DataOrigin = entry.origin ?? deriveProofWallOrigin(entry.formationKey);
+          const rows = yield* Effect.tryPromise({
+            try: () =>
+              client.query(
+                `INSERT INTO proof_wall_entries (
+                  formation_key,
+                  origin,
+                  token_mint,
+                  symbol,
+                  direction,
+                  entry_price_micro_usd,
+                  current_price_usd,
+                  confirmed_at,
+                  signal_hash,
+                  independent_clusters,
+                  pool_reserve_usd,
+                  round_trip_impact_bps,
+                  phase,
+                  outcome_recorded,
+                  outcome_return_bps,
+                  unrealized_return_bps,
+                  resolved_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                RETURNING *`,
+                [
+                  entry.formationKey,
+                  origin,
+                  entry.tokenMint,
+                  entry.symbol,
+                  entry.direction,
+                  Math.trunc(entry.entryPriceMicroUsd),
+                  entry.currentPriceUsd,
+                  Math.trunc(entry.confirmedAt),
+                  Math.trunc(entry.signalHash),
+                  Math.trunc(entry.independentClusters),
+                  entry.poolReserveUsd,
+                  Math.trunc(entry.roundTripImpactBps),
+                  entry.phase,
+                  entry.outcomeRecorded ? 1 : 0,
+                  Math.trunc(entry.outcomeReturnBps),
+                  entry.unrealizedReturnBps !== null ? Math.trunc(entry.unrealizedReturnBps) : 0,
+                  entry.resolvedAt !== null ? Math.trunc(entry.resolvedAt) : null,
+                ],
+              ),
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "insertProofWallEntry",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `Failed to insert proof_wall_entries row: ${entry.formationKey}`,
+                cause,
+              }),
+          });
+
+          if (rows.length === 0) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "insertProofWallEntry",
+                message: `Failed to read back inserted proof_wall_entries row: ${entry.formationKey}`,
+              }),
+            );
+          }
+
+          const inserted = mapNeonProofWallRow(rows[0]!);
+          yield* Ref.update(proofWallRef, (prev) => [...prev, inserted]);
+          return inserted;
+        });
+
+      const resolveProofWallEntry: SwarmPersistenceShape["resolveProofWallEntry"] = (
+        formationKey,
+        update,
+      ) =>
+        Effect.gen(function* () {
+          const currentRows = yield* Ref.get(proofWallRef);
+          const existing = currentRows.find((row) => row.formationKey === formationKey);
+          const resolvedAt = Math.trunc(update.resolvedAt);
+          if (existing && resolvedAt < existing.confirmedAt) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "resolveProofWallEntry",
+                message: `resolved_at cannot precede confirmed_at for ${formationKey}`,
+              }),
+            );
+          }
+
+          const outcomeReturnBps = Math.trunc(update.outcomeReturnBps);
+          const rows = yield* Effect.tryPromise({
+            try: () =>
+              client.query(
+                `UPDATE proof_wall_entries
+                 SET phase = $1,
+                     outcome_recorded = 1,
+                     outcome_return_bps = $2,
+                     unrealized_return_bps = $2,
+                     resolved_at = $3
+                 WHERE formation_key = $4
+                 RETURNING *`,
+                [update.phase, outcomeReturnBps, resolvedAt, formationKey],
+              ),
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "resolveProofWallEntry",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `Failed to resolve proof_wall_entries row: ${formationKey}`,
+                cause,
+              }),
+          });
+
+          if (rows.length === 0) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "resolveProofWallEntry",
+                message: `Proof Wall entry not found: ${formationKey}`,
+              }),
+            );
+          }
+
+          const updated = mapNeonProofWallRow(rows[0]!);
+          yield* Ref.update(proofWallRef, (prev) =>
+            prev.some((row) => row.formationKey === formationKey)
+              ? prev.map((row) => (row.formationKey === formationKey ? updated : row))
+              : [...prev, updated],
+          );
+          return updated;
+        });
+
+      const attemptDeleteProofWallEntry: SwarmPersistenceShape["attemptDeleteProofWallEntry"] = (
+        formationKey,
+      ) =>
+        Effect.tryPromise({
+          try: () =>
+            client.query("DELETE FROM proof_wall_entries WHERE formation_key = $1", [
+              formationKey,
+            ]),
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "attemptDeleteProofWallEntry",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `proof_wall_entries is immutable: DELETE is forbidden (${formationKey})`,
+              cause,
+            }),
+        }).pipe(
+          Effect.flatMap(() =>
+            Effect.fail(
+              new PersistenceConstraintError({
+                operation: "attemptDeleteProofWallEntry",
+                message: `proof_wall_entries is immutable: DELETE is forbidden (${formationKey})`,
+              }),
+            ),
+          ),
+        );
+
+      const attemptTamperProofWallEntry: SwarmPersistenceShape["attemptTamperProofWallEntry"] = (
+        formationKey,
+        newEntryPriceMicroUsd,
+      ) =>
+        Effect.tryPromise({
+          try: () =>
+            client.query(
+              "UPDATE proof_wall_entries SET entry_price_micro_usd = $1 WHERE formation_key = $2",
+              [Math.trunc(newEntryPriceMicroUsd), formationKey],
+            ),
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "attemptTamperProofWallEntry",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `proof_wall_entries is write-once: entry_price_micro_usd cannot be modified (${formationKey})`,
+              cause,
+            }),
+        }).pipe(
+          Effect.flatMap(() =>
+            Effect.fail(
+              new PersistenceConstraintError({
+                operation: "attemptTamperProofWallEntry",
+                message: `proof_wall_entries is write-once: entry_price_micro_usd cannot be modified (${formationKey})`,
+              }),
+            ),
+          ),
+        );
+
+      const attemptTamperProofWallId: SwarmPersistenceShape["attemptTamperProofWallId"] = (
+        formationKey,
+        newId,
+      ) =>
+        Effect.tryPromise({
+          try: () =>
+            client.query("UPDATE proof_wall_entries SET id = $1 WHERE formation_key = $2", [
+              Math.trunc(newId),
+              formationKey,
+            ]),
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "attemptTamperProofWallId",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `proof_wall_entries is write-once: id cannot be modified (${formationKey})`,
+              cause,
+            }),
+        }).pipe(
+          Effect.flatMap(() =>
+            Effect.fail(
+              new PersistenceConstraintError({
+                operation: "attemptTamperProofWallId",
+                message: `proof_wall_entries is write-once: id cannot be modified (${formationKey})`,
+              }),
+            ),
+          ),
+        );
+
+      const saveFormation: SwarmPersistenceShape["saveFormation"] = (row) =>
+        Effect.gen(function* () {
+          if (batchWrites) {
+            yield* Ref.update(formationsRef, (prev) => {
+              const next = new Map(prev);
+              next.set(row.formationKey, row);
+              return next;
+            });
+            yield* Ref.update(localDirtyFormationsRef, (prev) => {
+              const next = new Map(prev);
+              next.set(row.formationKey, row);
+              return next;
+            });
+            return;
+          }
+          yield* Effect.promise(() =>
+            client.query(
+              `INSERT INTO swarm_formations (formation_key, payload_json, updated_at)
+               VALUES ($1, $2::jsonb, $3)
+               ON CONFLICT (formation_key) DO UPDATE SET
+                 payload_json = EXCLUDED.payload_json,
+                 updated_at = EXCLUDED.updated_at`,
+              [row.formationKey, JSON.stringify(row), row.updatedAt],
+            ),
+          );
+          yield* Ref.update(formationsRef, (prev) => {
+            const next = new Map(prev);
+            next.set(row.formationKey, row);
+            return next;
+          });
+        });
+
+      const listFormations: SwarmPersistenceShape["listFormations"] = () =>
+        Ref.get(formationsRef).pipe(
+          Effect.map((m) =>
+            [...m.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+          ),
+        );
+
+      const getKv: SwarmPersistenceShape["getKv"] = <T>(
+        key: string,
+        nowMs: number = Date.now(),
+      ): Effect.Effect<KvSnapshotRecord<T> | null> =>
+        Effect.gen(function* () {
+          const rows = yield* Effect.promise(() =>
+            client.query(
+              "SELECT payload_json, fetched_at, expires_at FROM kv_snapshots WHERE cache_key = $1",
+              [key],
+            ),
+          );
+          if (rows.length === 0) return null;
+          const row = rows[0]!;
+          const expiresAt = Math.trunc(asNumber(row.expires_at, 0));
+          if (expiresAt <= nowMs) return null;
+          const value = parseJsonColumn<T>(row.payload_json);
+          if (value === undefined) return null;
+          return {
+            value,
+            fetchedAt: Math.trunc(asNumber(row.fetched_at, 0)),
+            expiresAt,
+          };
+        });
+
+      const setKv: SwarmPersistenceShape["setKv"] = (
+        key,
+        value,
+        ttlMs,
+        nowMs = Date.now(),
+      ) =>
+        Effect.promise(async () => {
+          const fetchedAt = Math.trunc(nowMs);
+          const expiresAt = fetchedAt + Math.max(0, Math.trunc(ttlMs));
+          await client.query(
+            `INSERT INTO kv_snapshots (cache_key, payload_json, fetched_at, expires_at)
+             VALUES ($1, $2::jsonb, $3, $4)
+             ON CONFLICT (cache_key) DO UPDATE SET
+               payload_json = EXCLUDED.payload_json,
+               fetched_at = EXCLUDED.fetched_at,
+               expires_at = EXCLUDED.expires_at`,
+            [key, JSON.stringify(value ?? null), fetchedAt, expiresAt],
+          );
+        });
+
+      const getFunderCache: SwarmPersistenceShape["getFunderCache"] = (walletAddress) =>
+        Ref.get(funderCacheRef).pipe(Effect.map((m) => m.get(walletAddress) ?? null));
+
+      const setFunderCache: SwarmPersistenceShape["setFunderCache"] = (result) =>
+        Effect.gen(function* () {
+          if (batchWrites) {
+            yield* Ref.update(funderCacheRef, (prev) => {
+              const next = new Map(prev);
+              next.set(result.walletAddress, result);
+              return next;
+            });
+            yield* Ref.update(localDirtyFundersRef, (prev) => {
+              const next = new Map(prev);
+              next.set(result.walletAddress, result);
+              return next;
+            });
+            return;
+          }
+          yield* Effect.promise(() =>
+            client.query(
+              `INSERT INTO funder_cache (wallet_address, payload_json, cached_at)
+               VALUES ($1, $2::jsonb, $3)
+               ON CONFLICT (wallet_address) DO UPDATE SET
+                 payload_json = EXCLUDED.payload_json,
+                 cached_at = EXCLUDED.cached_at`,
+              [result.walletAddress, JSON.stringify(result), Date.now()],
+            ),
+          );
+          yield* Ref.update(funderCacheRef, (prev) => {
+            const next = new Map(prev);
+            next.set(result.walletAddress, result);
+            return next;
+          });
+        });
+
+      const consumeCredits: SwarmPersistenceShape["consumeCredits"] = (
+        rawCredits,
+        bucket,
+        limits,
+        dayUtc = currentUtcDay(),
+      ) =>
+        Effect.gen(function* () {
+          const credits = Math.max(0, Math.trunc(rawCredits));
+          const diagnoseDelta = bucket === "diagnose" ? credits : 0;
+
+          if (batchWrites || !flushCreditsImmediately) {
+            type ConsumeOutcome =
+              | { readonly ok: true; readonly summary: CreditUsageSummary }
+              | { readonly ok: false; readonly err: CreditBudgetExceededError };
+
+            const outcome = yield* Ref.modify(
+              creditUsageRef,
+              (
+                prev,
+              ): readonly [
+                ConsumeOutcome,
+                Map<string, { readonly globalUsed: number; readonly diagnoseUsed: number }>,
+              ] => {
+                const current = prev.get(dayUtc) ?? { globalUsed: 0, diagnoseUsed: 0 };
+                const nextGlobal = current.globalUsed + credits;
+                const nextDiagnose = current.diagnoseUsed + diagnoseDelta;
+
+                if (bucket === "diagnose" && nextDiagnose > limits.diagnoseLimit) {
+                  return [
+                    {
+                      ok: false as const,
+                      err: new CreditBudgetExceededError({
+                        bucket: "diagnose",
+                        used: current.diagnoseUsed,
+                        limit: limits.diagnoseLimit,
+                        dayUtc,
+                        message: `Daily diagnose CoinGecko credit budget exceeded (${current.diagnoseUsed}/${limits.diagnoseLimit} on ${dayUtc})`,
+                      }),
+                    },
+                    prev,
+                  ] as const;
+                }
+
+                if (nextGlobal > limits.globalLimit) {
+                  return [
+                    {
+                      ok: false as const,
+                      err: new CreditBudgetExceededError({
+                        bucket: "global",
+                        used: current.globalUsed,
+                        limit: limits.globalLimit,
+                        dayUtc,
+                        message: `Daily global CoinGecko credit budget exceeded (${current.globalUsed}/${limits.globalLimit} on ${dayUtc})`,
+                      }),
+                    },
+                    prev,
+                  ] as const;
+                }
+
+                const next = new Map(prev);
+                next.set(dayUtc, { globalUsed: nextGlobal, diagnoseUsed: nextDiagnose });
+                return [
+                  {
+                    ok: true as const,
+                    summary: {
+                      dayUtc,
+                      globalUsed: nextGlobal,
+                      diagnoseUsed: nextDiagnose,
+                    },
+                  },
+                  next,
+                ] as const;
+              },
+            );
+
+            if (!outcome.ok) {
+              return yield* Effect.fail(outcome.err);
+            }
+
+            if (credits > 0) {
+              const existingPending = pendingCreditDeltas.get(dayUtc) ?? {
+                globalDelta: 0,
+                diagnoseDelta: 0,
+              };
+              pendingCreditDeltas.set(dayUtc, {
+                globalDelta: existingPending.globalDelta + credits,
+                diagnoseDelta: existingPending.diagnoseDelta + diagnoseDelta,
+              });
+            }
+
+            return outcome.summary;
+          }
+
+          const cachedUsageMap = yield* Ref.get(creditUsageRef);
+          const cached = cachedUsageMap.get(dayUtc) ?? { globalUsed: 0, diagnoseUsed: 0 };
+          if (bucket === "diagnose" && credits > limits.diagnoseLimit) {
+            return yield* Effect.fail(
+              new CreditBudgetExceededError({
+                bucket: "diagnose",
+                used: cached.diagnoseUsed,
+                limit: limits.diagnoseLimit,
+                dayUtc,
+                message: `Daily diagnose CoinGecko credit budget exceeded (${cached.diagnoseUsed}/${limits.diagnoseLimit} on ${dayUtc})`,
+              }),
+            );
+          }
+          if (credits > limits.globalLimit) {
+            return yield* Effect.fail(
+              new CreditBudgetExceededError({
+                bucket: "global",
+                used: cached.globalUsed,
+                limit: limits.globalLimit,
+                dayUtc,
+                message: `Daily global CoinGecko credit budget exceeded (${cached.globalUsed}/${limits.globalLimit} on ${dayUtc})`,
+              }),
+            );
+          }
+
+          const rows = yield* Effect.promise(() =>
+            client.query(
+              `INSERT INTO coingecko_credit_usage (day_utc, global_used, diagnose_used, updated_at)
+               VALUES ($1, $2, $3, $6)
+               ON CONFLICT (day_utc) DO UPDATE SET
+                 global_used = coingecko_credit_usage.global_used + $2,
+                 diagnose_used = coingecko_credit_usage.diagnose_used + $3,
+                 updated_at = $6
+               WHERE coingecko_credit_usage.global_used + $2 <= $4
+                 AND ($3 = 0 OR coingecko_credit_usage.diagnose_used + $3 <= $5)
+               RETURNING day_utc, global_used, diagnose_used`,
+              [
+                dayUtc,
+                credits,
+                diagnoseDelta,
+                limits.globalLimit,
+                limits.diagnoseLimit,
+                new Date().toISOString(),
+              ],
+            ),
+          );
+
+          if (rows.length === 0) {
+            const isDiagnoseExceeded =
+              bucket === "diagnose" && cached.diagnoseUsed + credits > limits.diagnoseLimit;
+            if (isDiagnoseExceeded) {
+              return yield* Effect.fail(
+                new CreditBudgetExceededError({
+                  bucket: "diagnose",
+                  used: cached.diagnoseUsed,
+                  limit: limits.diagnoseLimit,
+                  dayUtc,
+                  message: `Daily diagnose CoinGecko credit budget exceeded (${cached.diagnoseUsed}/${limits.diagnoseLimit} on ${dayUtc})`,
+                }),
+              );
+            }
+            return yield* Effect.fail(
+              new CreditBudgetExceededError({
+                bucket: "global",
+                used: cached.globalUsed,
+                limit: limits.globalLimit,
+                dayUtc,
+                message: `Daily global CoinGecko credit budget exceeded (${cached.globalUsed}/${limits.globalLimit} on ${dayUtc})`,
+              }),
+            );
+          }
+
+          const globalUsed = Math.trunc(asNumber(rows[0]!.global_used, 0));
+          const diagnoseUsed = Math.trunc(asNumber(rows[0]!.diagnose_used, 0));
+          yield* Ref.update(creditUsageRef, (prev) => {
+            const next = new Map(prev);
+            next.set(dayUtc, { globalUsed, diagnoseUsed });
+            return next;
+          });
+
+          return {
+            dayUtc,
+            globalUsed,
+            diagnoseUsed,
+          };
+        });
+
+      const getCreditUsage: SwarmPersistenceShape["getCreditUsage"] = (
+        dayUtc = currentUtcDay(),
+      ) =>
+        Ref.get(creditUsageRef).pipe(
+          Effect.map((map) => {
+            const row = map.get(dayUtc) ?? { globalUsed: 0, diagnoseUsed: 0 };
+            return {
+              dayUtc,
+              globalUsed: row.globalUsed,
+              diagnoseUsed: row.diagnoseUsed,
+            };
+          }),
+        );
+
+      const upsertWallets: SwarmPersistenceShape["upsertWallets"] = (rows) =>
+        Effect.gen(function* () {
+          if (rows.length === 0) return;
+          const deduped = dedupeWalletBatch(rows);
+
+          if (!batchWrites) {
+            const unnestQuery = buildWalletsUnnestQuery(deduped);
+            yield* Effect.promise(() => client.query(unnestQuery.query, unnestQuery.params));
+          }
+
+          yield* Ref.update(walletsRef, (prev) => {
+            const next = new Map(prev);
+            for (const record of deduped) {
+              const address = record.wallet.walletAddress;
+              const existing = next.get(address);
+              if (existing && existing.origin === "live" && record.origin === "seed") {
+                continue;
+              }
+              next.set(address, {
+                wallet: { ...record.wallet, origin: record.origin },
+                origin: record.origin,
+                discoveredAt: existing ? existing.discoveredAt : record.discoveredAt,
+                updatedAt: record.updatedAt,
+              });
+            }
+            return next;
+          });
+
+          if (batchWrites) {
+            yield* Ref.update(localDirtyWalletsRef, (prev) => {
+              const next = new Map(prev);
+              for (const record of deduped) {
+                const address = record.wallet.walletAddress;
+                const existing = next.get(address);
+                if (existing && existing.origin === "live" && record.origin === "seed") {
+                  continue;
+                }
+                next.set(address, {
+                  wallet: { ...record.wallet, origin: record.origin },
+                  origin: record.origin,
+                  discoveredAt: existing ? existing.discoveredAt : record.discoveredAt,
+                  updatedAt: record.updatedAt,
+                });
+              }
+              return next;
+            });
+          }
+        });
+
+      const listWallets: SwarmPersistenceShape["listWallets"] = () =>
+        Ref.get(walletsRef).pipe(
+          Effect.map((m) =>
+            [...m.values()]
+              .map((record) => ({
+                ...record,
+                wallet: { ...record.wallet, origin: record.origin },
+              }))
+              .sort(
+                (a, b) =>
+                  b.wallet.skillScore - a.wallet.skillScore ||
+                  a.wallet.walletAddress.localeCompare(b.wallet.walletAddress),
+              ),
+          ),
+        );
+
+      const getMeta: SwarmPersistenceShape["getMeta"] = <T>(
+        key: string,
+      ): Effect.Effect<T | null> =>
+        Ref.get(metaRef).pipe(
+          Effect.map((m) => {
+            if (!m.has(key)) return null;
+            return m.get(key) as T;
+          }),
+        );
+
+      const setMeta: SwarmPersistenceShape["setMeta"] = (
+        key,
+        value,
+        updatedAt = new Date().toISOString(),
+      ) =>
+        Effect.gen(function* () {
+          if (batchWrites) {
+            yield* Ref.update(metaRef, (prev) => {
+              const next = new Map(prev);
+              next.set(key, value);
+              return next;
+            });
+            yield* Ref.update(localDirtyMetaRef, (prev) => {
+              const next = new Map(prev);
+              next.set(key, { value, updatedAt });
+              return next;
+            });
+            return;
+          }
+          yield* Effect.promise(() =>
+            client.query(
+              `INSERT INTO coordinator_meta (meta_key, value_json, updated_at)
+               VALUES ($1, $2::jsonb, $3)
+               ON CONFLICT (meta_key) DO UPDATE SET
+                 value_json = EXCLUDED.value_json,
+                 updated_at = EXCLUDED.updated_at`,
+              [key, JSON.stringify(value ?? null), updatedAt],
+            ),
+          );
+          yield* Ref.update(metaRef, (prev) => {
+            const next = new Map(prev);
+            next.set(key, value);
+            return next;
+          });
+        });
+
+      const recordTokenFlows: SwarmPersistenceShape["recordTokenFlows"] = (rows, maxRows) =>
+        Effect.gen(function* () {
+          if (rows.length === 0) return;
+
+          const rawProven: PersistedTokenFlowRow[] = [];
+          const rawBot: PersistedTokenFlowRow[] = [];
+          for (const row of rows) {
+            if (row.bucket === "bot") {
+              rawBot.push(row);
+            } else {
+              rawProven.push(row);
+            }
+          }
+
+          const dedupedProven =
+            rawProven.length > 0 ? dedupeTokenFlowBatch(rawProven, "proven") : [];
+          const dedupedBot = rawBot.length > 0 ? dedupeTokenFlowBatch(rawBot, "bot") : [];
+
+          if (batchWrites) {
+            if (dedupedProven.length > 0) {
+              yield* Ref.update(localDirtyProvenFlowsRef, (prev) => {
+                const next = new Map(prev);
+                for (const row of dedupedProven) {
+                  const existing = next.get(row.flowId);
+                  if (existing && existing.origin === "live" && row.origin === "seed") {
+                    continue;
+                  }
+                  next.set(row.flowId, row);
+                }
+                return next;
+              });
+            }
+            if (dedupedBot.length > 0) {
+              yield* Ref.update(localDirtyBotFlowsRef, (prev) => {
+                const next = new Map(prev);
+                for (const row of dedupedBot) {
+                  const existing = next.get(row.flowId);
+                  if (existing && existing.origin === "live" && row.origin === "seed") {
+                    continue;
+                  }
+                  next.set(row.flowId, row);
+                }
+                return next;
+              });
+            }
+          } else {
+            const queries: NeonSqlQuery[] = [];
+            if (dedupedProven.length > 0) {
+              queries.push(buildTokenFlowUnnestQuery("proven_token_flows", dedupedProven));
+            }
+            if (dedupedBot.length > 0) {
+              queries.push(buildTokenFlowUnnestQuery("wallet_token_flows", dedupedBot));
+            }
+
+            if (queries.length > 0) {
+              yield* Effect.promise(() => client.transaction(queries));
+            }
+          }
+
+          if (dedupedProven.length > 0) {
+            const maxProvenRows = Math.max(
+              0,
+              Math.min(MAX_PROVEN_TOKEN_FLOWS, Math.trunc(maxRows ?? MAX_PROVEN_TOKEN_FLOWS)),
+            );
+            yield* Ref.update(provenFlowsRef, (prev) =>
+              upsertAndPruneFlowMap(prev, dedupedProven, "proven", maxProvenRows),
+            );
+          }
+
+          if (dedupedBot.length > 0) {
+            const maxBotRows = Math.max(
+              0,
+              Math.min(MAX_BOT_TOKEN_FLOWS, Math.trunc(maxRows ?? MAX_BOT_TOKEN_FLOWS)),
+            );
+            yield* Ref.update(botFlowsRef, (prev) =>
+              upsertAndPruneFlowMap(prev, dedupedBot, "bot", maxBotRows),
+            );
+          }
+        });
+
+      const listTokenFlows: SwarmPersistenceShape["listTokenFlows"] = (opts) =>
+        Effect.gen(function* () {
+          const provenMap = yield* Ref.get(provenFlowsRef);
+          const botMap = yield* Ref.get(botFlowsRef);
+          const limit = Math.max(0, Math.trunc(opts?.limit ?? DEFAULT_LIST_TOKEN_FLOWS_LIMIT));
+          const sinceTs = opts?.sinceTs;
+          const hasSince = sinceTs !== undefined && Number.isFinite(sinceTs) && sinceTs > 0;
+          const minTs = hasSince ? Math.trunc(sinceTs) : 0;
+          const provenRows = [...provenMap.values()]
+            .filter((row) => (!hasSince ? true : row.blockTs >= minTs))
+            .sort(compareTokenFlowDesc)
+            .slice(0, MAX_PROVEN_TOKEN_FLOWS);
+          const botRows = [...botMap.values()]
+            .filter((row) => (!hasSince ? true : row.blockTs >= minTs))
+            .sort(compareTokenFlowDesc)
+            .slice(0, MAX_BOT_TOKEN_FLOWS);
+          return mergeTokenFlowBuckets(provenRows, botRows, limit);
+        });
+
+      return SwarmPersistence.of({
+        listProofWall,
+        insertProofWallEntry,
+        resolveProofWallEntry,
+        attemptDeleteProofWallEntry,
+        attemptTamperProofWallEntry,
+        attemptTamperProofWallId,
+        saveFormation,
+        listFormations,
+        getKv,
+        setKv,
+        getFunderCache,
+        setFunderCache,
+        consumeCredits,
+        getCreditUsage,
+        upsertWallets,
+        listWallets,
+        getMeta,
+        setMeta,
+        recordTokenFlows,
+        listTokenFlows,
+      });
+    }),
+  );
+
+  return {
+    layer,
+    flushPendingCredits,
+    flushPendingWrites,
+  };
+}
+
+export function makeCoinGeckoCreditGateLayer(): Layer.Layer<
+  CoinGeckoCreditGate,
+  never,
+  SwarmPersistence | AppConfig
+> {
+  return Layer.effect(
+    CoinGeckoCreditGate,
+    Effect.gen(function* () {
+      const persistence = yield* SwarmPersistence;
+      const cfg = yield* AppConfig;
+
+      return CoinGeckoCreditGate.of({
+        consume: (credits, bucket) =>
+          persistence
+            .consumeCredits(credits, bucket, {
+              globalLimit: cfg.dailyCoingeckoCreditBudget,
+              diagnoseLimit: cfg.dailyDiagnoseCreditBudget,
+            })
+            .pipe(
+              Effect.asVoid,
+              Effect.mapError(
+                (err) =>
+                  new CoinGeckoRateLimitError({
+                    endpoint: `budget:${err.bucket}`,
+                    status: 429,
+                    attempts: 1,
+                    message: err.message,
+                  }),
+              ),
+            ),
+      });
+    }),
+  );
+}

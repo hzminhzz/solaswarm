@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "solaswarm-api",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "COORDINATOR",
+        "class_name": "SolaSwarmCoordinatorDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SolaSwarmCoordinatorDO"]
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "vars": {
+    "JUPITER_API_BASE_URL": "https://lite-api.jup.ag",
+    "JUPITER_MIN_SPACING_MS": "1150",
+    "ALARM_INTERVAL_MS": "900000",
+    "CORS_ORIGIN": "https://solaswarm.minhvh-coding.workers.dev,http://localhost:3000,http://127.0.0.1:3000"
+  }
+}
