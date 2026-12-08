@@ -9,13 +9,16 @@ import {
   HttpServerResponse,
 } from "effect/http";
 import { AppConfig } from "./config.ts";
-import type {
-  CohortWindowKey,
-  CopyGuardSimulateRequest,
-  LeaderboardResponse,
-  LeaderboardWalletRow,
-  SolaSwarmSeedSnapshot,
-  TapeResponse,
+import {
+  SOLASWARM_DISCLAIMER,
+  type CohortWindowKey,
+  type CopyGuardAuditRequest,
+  type CopyGuardSimulateRequest,
+  type CopyGuardTradeSide,
+  type LeaderboardResponse,
+  type LeaderboardWalletRow,
+  type SolaSwarmSeedSnapshot,
+  type TapeResponse,
 } from "./domain/index.ts";
 import {
   CreditBudgetExceededError,
@@ -494,14 +497,270 @@ function parseCopyGuardSimulateBody(
     slippageBps = Math.trunc(obj.slippageBps);
   }
 
+  let side: CopyGuardTradeSide | undefined;
+  if (obj.side !== undefined && obj.side !== null) {
+    if (obj.side !== "buy" && obj.side !== "sell") {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "side must be buy or sell when provided.",
+        }),
+      );
+    }
+    side = obj.side;
+  }
+
+  let tokenAmountRaw: string | undefined;
+  if (obj.tokenAmountRaw !== undefined && obj.tokenAmountRaw !== null) {
+    if (typeof obj.tokenAmountRaw !== "string") {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "tokenAmountRaw must be a positive integer string when provided.",
+        }),
+      );
+    }
+    const trimmedAmt = obj.tokenAmountRaw.trim();
+    if (!/^\d+$/.test(trimmedAmt) || BigInt(trimmedAmt) <= 0n) {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "tokenAmountRaw must be a positive integer string when provided.",
+        }),
+      );
+    }
+    tokenAmountRaw = trimmedAmt;
+  }
+
   return Effect.succeed({
     tokenMint,
     amountUsd,
     ...(inputMint !== undefined ? { inputMint } : {}),
     ...(userPublicKey !== undefined ? { userPublicKey } : {}),
     ...(slippageBps !== undefined ? { slippageBps } : {}),
+    ...(side !== undefined ? { side } : {}),
+    ...(tokenAmountRaw !== undefined ? { tokenAmountRaw } : {}),
   });
 }
+
+function parseCopyGuardAuditBody(
+  rawBody: unknown,
+): Effect.Effect<CopyGuardAuditRequest, HttpBadRequestError> {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return Effect.fail(
+      new HttpBadRequestError({
+        message: "Request body must be a JSON object.",
+      }),
+    );
+  }
+  const obj = rawBody as Record<string, unknown>;
+
+  if (typeof obj.tokenMint !== "string" || !isAddress(obj.tokenMint.trim())) {
+    return Effect.fail(
+      new HttpBadRequestError({
+        message: "tokenMint must be a valid Solana address.",
+      }),
+    );
+  }
+  const tokenMint = obj.tokenMint.trim();
+
+  let tradeSizeUsd: number | undefined;
+  if (obj.tradeSizeUsd !== undefined && obj.tradeSizeUsd !== null) {
+    if (
+      typeof obj.tradeSizeUsd !== "number" ||
+      !Number.isFinite(obj.tradeSizeUsd) ||
+      obj.tradeSizeUsd < 10 ||
+      obj.tradeSizeUsd > 100_000
+    ) {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "tradeSizeUsd must be a finite number between 10 and 100000.",
+        }),
+      );
+    }
+    tradeSizeUsd = obj.tradeSizeUsd;
+  }
+
+  let inputMint: string | undefined;
+  if (obj.inputMint !== undefined && obj.inputMint !== null) {
+    if (typeof obj.inputMint !== "string" || !isAddress(obj.inputMint.trim())) {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "inputMint must be a valid Solana address when provided.",
+        }),
+      );
+    }
+    const trimmedInputMint = obj.inputMint.trim();
+    if (trimmedInputMint !== USDC_MINT && trimmedInputMint !== SOL_NATIVE_MINT) {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "Unsupported inputMint. Only USDC and native SOL are supported.",
+        }),
+      );
+    }
+    inputMint = trimmedInputMint;
+  }
+
+  let slippageBps: number | undefined;
+  if (obj.slippageBps !== undefined && obj.slippageBps !== null) {
+    if (
+      typeof obj.slippageBps !== "number" ||
+      !Number.isFinite(obj.slippageBps) ||
+      obj.slippageBps < 1 ||
+      obj.slippageBps > 2500
+    ) {
+      return Effect.fail(
+        new HttpBadRequestError({
+          message: "slippageBps must be a finite number between 1 and 2500.",
+        }),
+      );
+    }
+    slippageBps = Math.trunc(obj.slippageBps);
+  }
+
+  return Effect.succeed({
+    tokenMint,
+    ...(tradeSizeUsd !== undefined ? { tradeSizeUsd } : {}),
+    ...(inputMint !== undefined ? { inputMint } : {}),
+    ...(slippageBps !== undefined ? { slippageBps } : {}),
+  });
+}
+
+const COPYGUARD_SCHEMA_DOCUMENT = {
+  schemaVersion: "1.0.0",
+  service: "solaswarm-copyguard",
+  description:
+    "Pre-trade Solana SPL / Token-2022 risk auditing and gated Jupiter v1 swap simulation for AI trading agents, wallets, and B2B execution routers.",
+  formalGuarantees: {
+    engine: "Vibestack 0.4.0 (Quint + Dafny)",
+    dafnyObligationsProved: 130,
+    breakdown: {
+      swarmMachine: 86,
+      cohortIntel: 22,
+      copyGuardExec: 22,
+    },
+    invariants: [
+      "alwaysFeeBoundedAndAccounted: 0 <= platformFeeBps <= 100 and platformFeeBps > 0 requires a settlement-matched fee ATA",
+      "alwaysBlockedNeverExecutes: BLOCKED verdict always enforces canExecute=false and never builds a swap transaction",
+      "alwaysB2bAuditZeroCoinGecko: POST /v1/copyguard/audit consumes strictly 0 CoinGecko credits",
+      "stepMonotonicAuditAndExecCounters: audit, refusal, and execution counters are strictly monotonic",
+    ],
+  },
+  metering: {
+    protocol: "x402-ready / usage-metered",
+    tier: "hackathon_preview_free",
+    auditPlannedUnitPriceUsd: 0.005,
+    auditCoingeckoCreditsUsed: 0,
+    executionFeeStandardBps: 35,
+    executionFeeCompetitorBenchmarkBps: 100,
+    executionFeeCapBps: 100,
+  },
+  endpoints: {
+    audit: {
+      method: "POST",
+      path: "/v1/copyguard/audit",
+      summary:
+        "Fast, zero-CoinGecko pre-trade risk gate using Solana RPC mint inspection and Jupiter round-trip impact quotes.",
+      coingeckoCreditsUsed: 0,
+      requestSchema: {
+        type: "object",
+        required: ["tokenMint"],
+        properties: {
+          tokenMint: { type: "string", description: "Base58 Solana SPL or Token-2022 mint address." },
+          tradeSizeUsd: {
+            type: "number",
+            minimum: 10,
+            maximum: 100000,
+            default: 2000,
+            description: "Notional USD size for Jupiter round-trip liquidity impact test.",
+          },
+          inputMint: {
+            type: "string",
+            enum: [USDC_MINT, SOL_NATIVE_MINT],
+            default: USDC_MINT,
+            description: "Settlement asset mint (USDC or native SOL).",
+          },
+          slippageBps: {
+            type: "integer",
+            minimum: 1,
+            maximum: 2500,
+            default: 100,
+            description: "Max slippage tolerance in basis points.",
+          },
+        },
+      },
+      responseFields: {
+        verdict: ["SAFE", "CAUTION", "BLOCKED"],
+        canExecute: "boolean (strictly false when verdict === BLOCKED)",
+        machineCode: [
+          "PASS_SAFE",
+          "PASS_CAUTION_ALLOWLISTED_RWA",
+          "PASS_CAUTION_WARN",
+          "BLOCK_FROZEN_DEFAULT",
+          "BLOCK_PAUSED_OR_NON_TRANSFERABLE",
+          "BLOCK_TRANSFER_FEE_EXCEEDED",
+          "BLOCK_UNALLOWLISTED_AUTHORITY",
+          "BLOCK_LIQUIDITY_OR_SLIPPAGE",
+          "BLOCK_NO_ROUTE",
+        ],
+      },
+    },
+    simulate: {
+      method: "POST",
+      path: "/v1/copyguard/simulate",
+      summary:
+        "CopyGuard pre-trade safety gate + optional unsigned Jupiter v1 buy/sell swap build and Solana simulateTransaction preflight.",
+      requestSchema: {
+        type: "object",
+        required: ["tokenMint", "amountUsd"],
+        properties: {
+          tokenMint: { type: "string", description: "Base58 Solana SPL or Token-2022 mint address." },
+          inputMint: {
+            type: "string",
+            enum: [USDC_MINT, SOL_NATIVE_MINT],
+            default: USDC_MINT,
+            description: "Settlement asset mint (USDC or native SOL).",
+          },
+          amountUsd: {
+            type: "number",
+            minimum: 10,
+            maximum: 100000,
+            description: "Trade size in USD.",
+          },
+          side: {
+            type: "string",
+            enum: ["buy", "sell"],
+            default: "buy",
+            description: "Trade direction: buy (settlement -> token) or sell (token -> settlement).",
+          },
+          tokenAmountRaw: {
+            type: "string",
+            pattern: "^[0-9]+$",
+            description: "Optional exact raw token base units to sell when side === sell.",
+          },
+          userPublicKey: {
+            type: "string",
+            description: "Optional base58 wallet public key to build and simulate unsigned swap transaction.",
+          },
+          slippageBps: {
+            type: "integer",
+            minimum: 1,
+            maximum: 2500,
+            default: 100,
+          },
+        },
+      },
+      responseFields: {
+        side: ["buy", "sell"],
+        executionFee: {
+          platformFeeBps: "integer 0..100 (fails closed to 0 when settlement ATA is not configured)",
+          standardFeeBps: 35,
+          competitorBenchmarkBps: 100,
+          mode: ["hackathon_preview_0bps", "active_fee"],
+        },
+        simulation: "object | null (strictly null when copyGuard.verdict === BLOCKED)",
+      },
+    },
+  },
+  disclaimer: SOLASWARM_DISCLAIMER,
+} as const;
 
 // ---------------------------------------------------------------------------
 // 11 Locked Routes (ZERO /v1/rpc-relay)
@@ -829,6 +1088,43 @@ const SolaSwarmRoutes = HttpRouter.addAll([
         return HttpServerResponse.jsonUnsafe(body, {
           status: 200,
           headers: { "Cache-Control": "public, max-age=15, stale-while-revalidate=30" },
+        });
+      }),
+    ),
+  ),
+
+  // 16. POST /v1/copyguard/audit
+  HttpRouter.route("POST", "/v1/copyguard/audit", (request) =>
+    handleRoute(
+      Effect.gen(function* () {
+        yield* enforceRateLimit(request, "expensive");
+        const rawJson = yield* request.json.pipe(
+          Effect.mapError(
+            () =>
+              new HttpBadRequestError({
+                message: "Request body must be valid JSON.",
+              }),
+          ),
+        );
+        const payload = yield* parseCopyGuardAuditBody(rawJson);
+        const engine = yield* SwarmEngine;
+        const body = yield* engine.auditCopyGuard(payload);
+        return HttpServerResponse.jsonUnsafe(body, {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }),
+    ),
+  ),
+
+  // 17. GET /v1/copyguard/schema
+  HttpRouter.route("GET", "/v1/copyguard/schema", (request) =>
+    handleRoute(
+      Effect.gen(function* () {
+        yield* enforceRateLimit(request, "general");
+        return HttpServerResponse.jsonUnsafe(COPYGUARD_SCHEMA_DOCUMENT, {
+          status: 200,
+          headers: { "Cache-Control": "public, max-age=300" },
         });
       }),
     ),

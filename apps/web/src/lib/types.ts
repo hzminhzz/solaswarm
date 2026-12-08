@@ -491,10 +491,25 @@ export interface DiagnosticResponse {
   readonly provenance: ProvenanceMeta;
 }
 
+export type CopyGuardTradeSide = "buy" | "sell";
+
+export interface CopyGuardExecutionFee {
+  readonly platformFeeBps: number;
+  readonly standardFeeBps: number;
+  readonly competitorBenchmarkBps: number;
+  readonly estimatedFeeUsd: number;
+  readonly estimatedSavingsVs100BpsUsd: number;
+  readonly feeMint: string | null;
+  readonly feeAccountConfigured: boolean;
+  readonly mode: "hackathon_preview_0bps" | "active_fee";
+}
+
 export interface CopyGuardSimulateRequest {
   readonly tokenMint: string;
+  readonly side?: CopyGuardTradeSide;
   readonly inputMint?: string;
   readonly amountUsd: number;
+  readonly tokenAmountRaw?: string;
   readonly userPublicKey?: string;
   readonly slippageBps?: number;
 }
@@ -504,6 +519,8 @@ export interface CopyGuardSimulateResponse {
   readonly inputMint: string;
   readonly amountUsd: number;
   readonly slippageBps: number;
+  readonly side?: CopyGuardTradeSide;
+  readonly executionFee?: CopyGuardExecutionFee;
   readonly copyGuard: CopyGuardAssessment;
   readonly quote: {
     readonly inputAmountRaw: string;
@@ -525,6 +542,38 @@ export interface CopyGuardSimulateResponse {
   } | null;
   readonly disclaimer: string;
   readonly attribution: string;
+}
+
+export interface CopyGuardAuditRequest {
+  readonly tokenMint: string;
+  readonly tradeSizeUsd?: number;
+  readonly inputMint?: string;
+  readonly slippageBps?: number;
+}
+
+export interface CopyGuardAuditResponse {
+  readonly tokenMint: string;
+  readonly symbol: string | null;
+  readonly verdict: CopyGuardVerdict;
+  readonly canExecute: boolean;
+  readonly machineCode: string;
+  readonly copyGuard: CopyGuardAssessment;
+  readonly quote: {
+    readonly inputMint: string;
+    readonly tradeSizeUsd: number;
+    readonly roundTripImpactBps: number;
+    readonly routeDexes: ReadonlyArray<string>;
+  } | null;
+  readonly metering: {
+    readonly protocol: string;
+    readonly tier: string;
+    readonly plannedUnitPriceUsd: number;
+    readonly coingeckoCreditsUsed: number;
+    readonly dataSources: ReadonlyArray<string>;
+  };
+  readonly auditedAt: string;
+  readonly latencyMs: number;
+  readonly disclaimer: string;
 }
 
 export interface HeatmapTokenRow {

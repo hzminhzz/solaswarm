@@ -10,6 +10,8 @@ import {
   DEFAULT_DAILY_COINGECKO_CREDIT_BUDGET,
   DEFAULT_DAILY_DIAGNOSE_CREDIT_BUDGET,
   parseCorsOrigins,
+  parseOptionalSolanaAddress,
+  parseSwapPlatformFeeBps,
   type AppConfigShape,
 } from "./config.ts";
 import {
@@ -35,6 +37,9 @@ export interface WorkerEnv {
   readonly DAILY_DIAGNOSE_CREDIT_BUDGET?: string;
   readonly ALARM_INTERVAL_MS?: string;
   readonly NEON_DATABASE_URL?: string;
+  readonly SWAP_PLATFORM_FEE_BPS?: string;
+  readonly SWAP_FEE_ACCOUNT_USDC?: string;
+  readonly SWAP_FEE_ACCOUNT_SOL?: string;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
@@ -87,6 +92,9 @@ export function buildWorkerConfig(env: WorkerEnv): AppConfigShape {
       DEFAULT_ALARM_INTERVAL_MS,
       10_000,
     ),
+    swapPlatformFeeBps: parseSwapPlatformFeeBps(env.SWAP_PLATFORM_FEE_BPS),
+    swapFeeAccountUsdc: parseOptionalSolanaAddress(env.SWAP_FEE_ACCOUNT_USDC),
+    swapFeeAccountSol: parseOptionalSolanaAddress(env.SWAP_FEE_ACCOUNT_SOL),
   };
 }
 

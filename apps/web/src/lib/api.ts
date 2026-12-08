@@ -1,6 +1,8 @@
 import type {
   CohortMatrixResponse,
   CohortWindowKey,
+  CopyGuardAuditRequest,
+  CopyGuardAuditResponse,
   CopyGuardSimulateRequest,
   CopyGuardSimulateResponse,
   DiagnosticResponse,
@@ -170,9 +172,33 @@ export function fetchDiagnostic(address: string): Promise<DiagnosticResponse> {
 export function postCopyGuardSimulate(
   req: CopyGuardSimulateRequest,
 ): Promise<CopyGuardSimulateResponse> {
+  const payload: CopyGuardSimulateRequest = {
+    tokenMint: req.tokenMint,
+    amountUsd: req.amountUsd,
+    ...(req.side ? { side: req.side } : {}),
+    ...(req.inputMint ? { inputMint: req.inputMint } : {}),
+    ...(req.tokenAmountRaw ? { tokenAmountRaw: req.tokenAmountRaw } : {}),
+    ...(req.userPublicKey ? { userPublicKey: req.userPublicKey } : {}),
+    ...(req.slippageBps !== undefined ? { slippageBps: req.slippageBps } : {}),
+  };
   return requestJson<CopyGuardSimulateResponse>("/v1/copyguard/simulate", {
     method: "POST",
-    body: JSON.stringify(req),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function postCopyGuardAudit(
+  req: CopyGuardAuditRequest,
+): Promise<CopyGuardAuditResponse> {
+  const payload: CopyGuardAuditRequest = {
+    tokenMint: req.tokenMint,
+    ...(req.tradeSizeUsd !== undefined ? { tradeSizeUsd: req.tradeSizeUsd } : {}),
+    ...(req.inputMint ? { inputMint: req.inputMint } : {}),
+    ...(req.slippageBps !== undefined ? { slippageBps: req.slippageBps } : {}),
+  };
+  return requestJson<CopyGuardAuditResponse>("/v1/copyguard/audit", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 

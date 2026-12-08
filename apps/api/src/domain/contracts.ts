@@ -461,20 +461,35 @@ export interface DiagnosticResponse {
   readonly provenance: ProvenanceMeta;
 }
 
+export type CopyGuardTradeSide = "buy" | "sell";
+
 export interface CopyGuardSimulateRequest {
   readonly tokenMint: string;
   readonly inputMint?: string;
   readonly amountUsd: number;
   readonly userPublicKey?: string;
   readonly slippageBps?: number;
+  readonly side?: CopyGuardTradeSide;
+  readonly tokenAmountRaw?: string;
 }
 
 export interface CopyGuardSimulateResponse {
   readonly tokenMint: string;
   readonly inputMint: string;
+  readonly side: CopyGuardTradeSide;
   readonly amountUsd: number;
   readonly slippageBps: number;
   readonly copyGuard: CopyGuardAssessment;
+  readonly executionFee: {
+    readonly platformFeeBps: number;
+    readonly standardFeeBps: number;
+    readonly competitorBenchmarkBps: number;
+    readonly estimatedFeeUsd: number;
+    readonly estimatedSavingsVs100BpsUsd: number;
+    readonly feeMint: string | null;
+    readonly feeAccountConfigured: boolean;
+    readonly mode: "hackathon_preview_0bps" | "active_fee";
+  };
   readonly quote: {
     readonly inputAmountRaw: string;
     readonly estimatedOutAmountRaw: string;
@@ -495,6 +510,49 @@ export interface CopyGuardSimulateResponse {
   } | null;
   readonly disclaimer: string;
   readonly attribution: string;
+}
+
+export interface CopyGuardAuditRequest {
+  readonly tokenMint: string;
+  readonly tradeSizeUsd?: number;
+  readonly inputMint?: string;
+  readonly slippageBps?: number;
+}
+
+export type CopyGuardAuditMachineCode =
+  | "PASS_SAFE"
+  | "PASS_CAUTION_ALLOWLISTED_RWA"
+  | "PASS_CAUTION_WARN"
+  | "BLOCK_FROZEN_DEFAULT"
+  | "BLOCK_PAUSED_OR_NON_TRANSFERABLE"
+  | "BLOCK_TRANSFER_FEE_EXCEEDED"
+  | "BLOCK_UNALLOWLISTED_AUTHORITY"
+  | "BLOCK_LIQUIDITY_OR_SLIPPAGE"
+  | "BLOCK_NO_ROUTE";
+
+export interface CopyGuardAuditResponse {
+  readonly tokenMint: string;
+  readonly symbol: string | null;
+  readonly verdict: CopyGuardVerdict;
+  readonly canExecute: boolean;
+  readonly machineCode: CopyGuardAuditMachineCode;
+  readonly copyGuard: CopyGuardAssessment;
+  readonly quote: {
+    readonly inputMint: string;
+    readonly tradeSizeUsd: number;
+    readonly roundTripImpactBps: number;
+    readonly routeDexes: ReadonlyArray<string>;
+  } | null;
+  readonly metering: {
+    readonly protocol: "x402-ready / usage-metered";
+    readonly tier: "hackathon_preview_free";
+    readonly plannedUnitPriceUsd: number;
+    readonly coingeckoCreditsUsed: 0;
+    readonly dataSources: ReadonlyArray<string>;
+  };
+  readonly auditedAt: string;
+  readonly latencyMs: number;
+  readonly disclaimer: string;
 }
 
 export interface HeatmapTokenRow {

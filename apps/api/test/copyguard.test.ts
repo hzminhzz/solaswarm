@@ -4,24 +4,45 @@ import {
   minReserveCents,
 } from "@solaswarm/swarm-machine";
 import { Effect, Layer, Redacted } from "effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import { afterEach, describe, expect, it } from "vitest";
 import { createWebHandler } from "../src/app.ts";
-import { AppConfig, DEFAULT_ALARM_INTERVAL_MS } from "../src/config.ts";
-import { CURATED_RWA_ASSETS, evaluateCopyGuard } from "../src/domain/index.ts";
+import { AppConfig, DEFAULT_ALARM_INTERVAL_MS, type AppConfigShape } from "../src/config.ts";
+import {
+  CURATED_RWA_ASSETS,
+  evaluateCopyGuard,
+  type CopyGuardAuditResponse,
+  type CopyGuardSimulateResponse,
+} from "../src/domain/index.ts";
 import { RateLimiter } from "../src/rate-limit.ts";
 import { CoinGeckoClient, type CoinGeckoClientShape } from "../src/services/coingecko.ts";
-import { JupiterClient, JupiterRequestError } from "../src/services/jupiter.ts";
+import {
+  JupiterClient,
+  JupiterNoRoutesError,
+  JupiterRequestError,
+  SOL_NATIVE_MINT,
+  USDC_MINT,
+  type JupiterBuildSwapParams,
+  type JupiterClientShape,
+  type JupiterQuoteParams,
+  type JupiterQuoteResponse,
+} from "../src/services/jupiter.ts";
 import {
   SolanaRpcClient,
   SolanaRpcError,
   SPL_TOKEN_PROGRAM_ADDRESS,
   TOKEN_2022_PROGRAM_ADDRESS,
   type MintAudit,
+  type SimulateSwapParams,
 } from "../src/services/solana-rpc.ts";
 
 const VALID_MINT_CLEAN = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const SECURITIZE_FROZEN_MINT = "6yqHep7MGiy3tTkQv54BkjiATGdVszWZCp36j1VPCsF3";
 const NVDAX_CURATED_MINT = CURATED_RWA_ASSETS[0]!.mint;
+const TEST_WALLET = "86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY";
+const FEE_ATA_USDC = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+const FEE_ATA_SOL = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9";
+const SAMPLE_SWAP_TX_B64 = Buffer.from("copyguard-mock-swap-tx").toString("base64");
 
 function makeAudit(overrides: Partial<MintAudit>): MintAudit {
   const base = {
@@ -368,5 +389,669 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
     expect(bodyText).not.toContain("SQLITE_ERROR");
     expect(bodyText).not.toContain("/home/quant");
     expect(bodyText).not.toContain("x-cg-pro-api-key");
+  });
+
+  it("JupiterClient attaches platformFeeBps on /quote and feeAccount on /swap when configured, and omits both when unset or 0", async () => {
+    const capturedRequests: Array<{ readonly url: string; readonly method: string; readonly body: unknown }> = [];
+
+    const fakeHttpClient = HttpClient.make((req) =>
+      Effect.gen(function* () {
+        let parsedBody: unknown = null;
+        if (req.body._tag === "Uint8Array") {
+          parsedBody = JSON.parse(new TextDecoder().decode(req.body.body));
+        }
+        capturedRequests.push({
+          url: req.url,
+          method: req.method,
+          body: parsedBody,
+        });
+
+        if (req.url.includes("/swap/v1/quote")) {
+          const parsedUrl = new URL(req.url);
+          const feeParam = parsedUrl.searchParams.get("platformFeeBps");
+          const outAmount = feeParam ? "797200000" : "800000000";
+          return HttpClientResponse.fromWeb(
+            req,
+            new Response(
+              JSON.stringify({
+                inputMint: parsedUrl.searchParams.get("inputMint") ?? USDC_MINT,
+                inAmount: parsedUrl.searchParams.get("amount") ?? "1000000000",
+                outputMint: parsedUrl.searchParams.get("outputMint") ?? VALID_MINT_CLEAN,
+                outAmount,
+                priceImpactPct: "0.001",
+                routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+
+        return HttpClientResponse.fromWeb(
+          req,
+          new Response(
+            JSON.stringify({
+              swapTransaction: SAMPLE_SWAP_TX_B64,
+              lastValidBlockHeight: 390_001_234,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }),
+    );
+
+    const configLayer = Layer.succeed(AppConfig, {
+      host: "127.0.0.1",
+      port: 8787,
+      corsOrigin: "http://localhost:3000",
+      corsOrigins: ["http://localhost:3000"],
+      coingeckoApiKey: undefined,
+      solanaRpcUrl: "https://api.mainnet-beta.solana.com",
+      jupiterApiBaseUrl: "https://lite-api.jup.ag",
+      jupiterApiKey: undefined,
+      jupiterMinSpacingMs: 0,
+      dailyCoingeckoCreditBudget: 1000,
+      dailyDiagnoseCreditBudget: 100,
+      alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+    });
+
+    const jupiterLayer = JupiterClient.layerFromHttpClient.pipe(
+      Layer.provide(Layer.mergeAll(configLayer, Layer.succeed(HttpClient.HttpClient, fakeHttpClient))),
+    );
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const jup = yield* JupiterClient;
+
+        // 1. Quote with platformFeeBps = 0 -> omits platformFeeBps
+        const qZero = yield* jup.quote({
+          inputMint: USDC_MINT,
+          outputMint: VALID_MINT_CLEAN,
+          amountRaw: "1000000000",
+          slippageBps: 100,
+          platformFeeBps: 0,
+        });
+        expect(qZero.outAmount).toBe("800000000");
+
+        // 2. Quote with platformFeeBps = 35 -> separate cache key & appends platformFeeBps=35
+        const qFee = yield* jup.quote({
+          inputMint: USDC_MINT,
+          outputMint: VALID_MINT_CLEAN,
+          amountRaw: "1000000000",
+          slippageBps: 100,
+          platformFeeBps: 35,
+        });
+        expect(qFee.outAmount).toBe("797200000");
+
+        // 3. buildSwap with valid feeAccount -> includes feeAccount
+        yield* jup.buildSwap({
+          quoteResponse: qFee,
+          userPublicKey: TEST_WALLET,
+          feeAccount: ` ${FEE_ATA_USDC} `,
+        });
+
+        // 4. buildSwap with unset feeAccount -> omits feeAccount
+        yield* jup.buildSwap({
+          quoteResponse: qZero,
+          userPublicKey: TEST_WALLET,
+        });
+
+        // 5. buildSwap with invalid feeAccount -> omits feeAccount
+        yield* jup.buildSwap({
+          quoteResponse: qZero,
+          userPublicKey: TEST_WALLET,
+          feeAccount: "not-a-valid-solana-address",
+        });
+      }).pipe(Effect.provide(jupiterLayer)),
+    );
+
+    expect(capturedRequests).toHaveLength(5);
+    expect(capturedRequests[0]!.url).not.toContain("platformFeeBps=");
+    expect(capturedRequests[1]!.url).toContain("platformFeeBps=35");
+    expect((capturedRequests[2]!.body as Record<string, unknown>).feeAccount).toBe(FEE_ATA_USDC);
+    expect("feeAccount" in (capturedRequests[3]!.body as Record<string, unknown>)).toBe(false);
+    expect("feeAccount" in (capturedRequests[4]!.body as Record<string, unknown>)).toBe(false);
+  });
+
+  it("POST /v1/copyguard/simulate supports buy & sell sides, settlement-matched fees, fail-closed 0 bps when ATA missing, and refuses BLOCKED mints", async () => {
+    const quoteCalls: Array<JupiterQuoteParams> = [];
+    const buildSwapCalls: Array<JupiterBuildSwapParams> = [];
+    const simTxCalls: Array<SimulateSwapParams> = [];
+
+    const makeMockJupiter = (): JupiterClientShape => ({
+      quote: (params) => {
+        quoteCalls.push(params);
+        return Effect.succeed({
+          inputMint: params.inputMint,
+          inAmount: String(params.amountRaw),
+          outputMint: params.outputMint,
+          outAmount: params.inputMint === VALID_MINT_CLEAN ? "500000000" : "797200000",
+          priceImpactPct: "0.001",
+          routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+        });
+      },
+      buildSwap: (params) => {
+        buildSwapCalls.push(params);
+        return Effect.succeed({
+          swapTransaction: SAMPLE_SWAP_TX_B64,
+          lastValidBlockHeight: 390_005_000,
+        });
+      },
+      quoteRoundTripImpact: ({ tokenMint, usdcAmountUsd, inputMint, inputAmountRaw }) => {
+        const settleMint = inputMint ?? USDC_MINT;
+        const inRaw = inputAmountRaw !== undefined ? String(inputAmountRaw) : "1000000000";
+        const buyQuote: JupiterQuoteResponse = {
+          inputMint: settleMint,
+          inAmount: inRaw,
+          outputMint: tokenMint,
+          outAmount: "800000000",
+          priceImpactPct: "0.0012",
+          routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+        };
+        const sellQuote: JupiterQuoteResponse = {
+          inputMint: tokenMint,
+          inAmount: "800000000",
+          outputMint: settleMint,
+          outAmount: "996000000",
+          priceImpactPct: "0.0014",
+          routePlan: [{ swapInfo: { label: "Raydium" }, percent: 100 }],
+        };
+        return Effect.succeed({
+          tokenMint,
+          inputMint: settleMint,
+          inputAmountRaw: inRaw,
+          usdcAmountUsd,
+          entryOutAmountRaw: "800000000",
+          exitUsdcAmountRaw: "996000000",
+          roundTripImpactBps: 40,
+          buyPriceImpactPct: 0.12,
+          sellPriceImpactPct: 0.14,
+          routeDexes: ["Orca", "Raydium"],
+          buyQuote,
+          sellQuote,
+        });
+      },
+    });
+
+    const rpcLayer = Layer.succeed(
+      SolanaRpcClient,
+      SolanaRpcClient.of({
+        getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000000" }),
+        getSolBalance: () => Effect.succeed({ lamports: 5_000_000_000n, sol: 5 }),
+        auditMints: (mints) =>
+          Effect.succeed(
+            new Map(
+              mints.map((m) =>
+                m === SECURITIZE_FROZEN_MINT
+                  ? [
+                      m,
+                      makeAudit({
+                        mint: SECURITIZE_FROZEN_MINT,
+                        tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+                        tokenProgramLabel: "Token-2022",
+                        extensionKinds: ["DefaultAccountState"],
+                        defaultAccountStateFrozen: true,
+                      }),
+                    ]
+                  : [m, makeAudit({ mint: m })],
+              ),
+            ),
+          ),
+        findFirstSolFunder: (w) =>
+          Effect.succeed({
+            walletAddress: w,
+            funderAddress: null,
+            rootFunderAddress: null,
+            hopChain: [],
+            fundingSignature: null,
+            fundingBlockTime: null,
+            fundingLamports: null,
+            historyTruncated: true,
+            signaturesScanned: 0,
+            method: "none",
+          }),
+        simulateSwapTransaction: (params) => {
+          simTxCalls.push(params);
+          return Effect.succeed({
+            destAta: "DestAta1111111111111111111111111111111111111",
+            destTokenProgram: params.outputTokenProgram,
+            err: null,
+            unitsConsumed: 115_000,
+            postTokenBalancesReturned: true,
+            destAtaDeltaRaw: 500_000_000n,
+            logsPreview: ["Program log: Instruction: Route"],
+          });
+        },
+      }),
+    );
+
+    const makeWebWithConfig = (cfgOverrides: Partial<AppConfigShape>) => {
+      const cfgLayer = Layer.succeed(AppConfig, {
+        host: "127.0.0.1",
+        port: 8787,
+        corsOrigin: "http://localhost:3000",
+        corsOrigins: ["http://localhost:3000"],
+        coingeckoApiKey: undefined,
+        solanaRpcUrl: "https://api.mainnet-beta.solana.com",
+        jupiterApiBaseUrl: "https://lite-api.jup.ag",
+        jupiterApiKey: undefined,
+        jupiterMinSpacingMs: 0,
+        dailyCoingeckoCreditBudget: 1000,
+        dailyDiagnoseCreditBudget: 100,
+        alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+        ...cfgOverrides,
+      });
+      const web = createWebHandler(["http://localhost:3000"], {
+        appConfig: cfgLayer,
+        jupiter: Layer.succeed(JupiterClient, JupiterClient.of(makeMockJupiter())),
+        solanaRpc: rpcLayer,
+        rateLimiter: RateLimiter.makeLayer({ generalMax: 50, expensiveMax: 50 }),
+      });
+      disposers.push(web.dispose);
+      return web;
+    };
+
+    // A) Active 35 bps fee with both USDC and SOL ATAs configured
+    const webBothAtas = makeWebWithConfig({
+      swapPlatformFeeBps: 35,
+      swapFeeAccountUsdc: FEE_ATA_USDC,
+      swapFeeAccountSol: FEE_ATA_SOL,
+    });
+
+    // A1. Buy with USDC -> uses swapFeeAccountUsdc & platformFeeBps=35
+    const rBuyUsdc = await webBothAtas.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          inputMint: USDC_MINT,
+          amountUsd: 1000,
+          side: "buy",
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rBuyUsdc.status).toBe(200);
+    const buyUsdcBody = (await rBuyUsdc.json()) as CopyGuardSimulateResponse;
+    expect(buyUsdcBody.side).toBe("buy");
+    expect(buyUsdcBody.executionFee).toEqual({
+      platformFeeBps: 35,
+      standardFeeBps: 35,
+      competitorBenchmarkBps: 100,
+      estimatedFeeUsd: 3.5,
+      estimatedSavingsVs100BpsUsd: 6.5,
+      feeMint: USDC_MINT,
+      feeAccountConfigured: true,
+      mode: "active_fee",
+    });
+    expect(buyUsdcBody.simulation).not.toBeNull();
+    expect(quoteCalls[0]).toMatchObject({
+      inputMint: USDC_MINT,
+      outputMint: VALID_MINT_CLEAN,
+      platformFeeBps: 35,
+      bypassCache: true,
+    });
+    expect(buildSwapCalls[0]!.feeAccount).toBe(FEE_ATA_USDC);
+    expect(simTxCalls[0]!.outputMint).toBe(VALID_MINT_CLEAN);
+
+    // A2. Sell to SOL with explicit tokenAmountRaw -> uses swapFeeAccountSol & sells tokenMint -> SOL
+    const rSellSol = await webBothAtas.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          inputMint: SOL_NATIVE_MINT,
+          amountUsd: 1000,
+          side: "sell",
+          tokenAmountRaw: "420000000",
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rSellSol.status).toBe(200);
+    const sellSolBody = (await rSellSol.json()) as CopyGuardSimulateResponse;
+    expect(sellSolBody.side).toBe("sell");
+    expect(sellSolBody.executionFee.platformFeeBps).toBe(35);
+    expect(sellSolBody.executionFee.feeMint).toBe(SOL_NATIVE_MINT);
+    expect(sellSolBody.executionFee.feeAccountConfigured).toBe(true);
+    expect(sellSolBody.executionFee.mode).toBe("active_fee");
+    expect(quoteCalls[1]).toMatchObject({
+      inputMint: VALID_MINT_CLEAN,
+      outputMint: SOL_NATIVE_MINT,
+      amountRaw: "420000000",
+      platformFeeBps: 35,
+      bypassCache: true,
+    });
+    expect(buildSwapCalls[1]!.feeAccount).toBe(FEE_ATA_SOL);
+    expect(simTxCalls[1]!.outputMint).toBe(SOL_NATIVE_MINT);
+    expect(simTxCalls[1]!.outputTokenProgram).toBe(SPL_TOKEN_PROGRAM_ADDRESS);
+
+    // A3. BLOCKED mint -> strictly refuses swap build and simulation
+    const buildCountBeforeBlocked = buildSwapCalls.length;
+    const simCountBeforeBlocked = simTxCalls.length;
+    const rBlocked = await webBothAtas.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: SECURITIZE_FROZEN_MINT,
+          inputMint: USDC_MINT,
+          amountUsd: 1000,
+          side: "buy",
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rBlocked.status).toBe(200);
+    const blockedBody = (await rBlocked.json()) as CopyGuardSimulateResponse;
+    expect(blockedBody.copyGuard.verdict).toBe("BLOCKED");
+    expect(blockedBody.simulation).toBeNull();
+    expect(buildSwapCalls.length).toBe(buildCountBeforeBlocked);
+    expect(simTxCalls.length).toBe(simCountBeforeBlocked);
+
+    // A4. Invalid side and tokenAmountRaw rejected with 400
+    const rBadSide = await webBothAtas.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          amountUsd: 1000,
+          side: "short",
+        }),
+      }),
+    );
+    expect(rBadSide.status).toBe(400);
+
+    const rBadAmt = await webBothAtas.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          amountUsd: 1000,
+          side: "sell",
+          tokenAmountRaw: "0",
+        }),
+      }),
+    );
+    expect(rBadAmt.status).toBe(400);
+
+    // B) Fail-closed to 0 bps when settlement ATA is missing (only USDC ATA configured, requesting SOL)
+    const webOnlyUsdcAta = makeWebWithConfig({
+      swapPlatformFeeBps: 35,
+      swapFeeAccountUsdc: FEE_ATA_USDC,
+      swapFeeAccountSol: undefined,
+    });
+
+    const quoteCallsBeforeFailClosed = quoteCalls.length;
+    const rSolMissingAta = await webOnlyUsdcAta.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          inputMint: SOL_NATIVE_MINT,
+          amountUsd: 1000,
+          side: "buy",
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rSolMissingAta.status).toBe(200);
+    const solMissingAtaBody = (await rSolMissingAta.json()) as CopyGuardSimulateResponse;
+    expect(solMissingAtaBody.executionFee).toEqual({
+      platformFeeBps: 0,
+      standardFeeBps: 35,
+      competitorBenchmarkBps: 100,
+      estimatedFeeUsd: 0,
+      estimatedSavingsVs100BpsUsd: 6.5,
+      feeMint: null,
+      feeAccountConfigured: false,
+      mode: "hackathon_preview_0bps",
+    });
+    expect(solMissingAtaBody.simulation).not.toBeNull();
+    // Should reuse rtQuote.buyQuote (no extra fee quote call) and omit feeAccount
+    expect(quoteCalls.length).toBe(quoteCallsBeforeFailClosed);
+    expect(buildSwapCalls[buildSwapCalls.length - 1]!.feeAccount).toBeUndefined();
+  });
+
+  it("POST /v1/copyguard/audit enforces zero CoinGecko calls, classifies PASS_SAFE / BLOCK_FROZEN_DEFAULT / BLOCK_NO_ROUTE, and GET /v1/copyguard/schema returns valid agent schema", async () => {
+    let coingeckoCalls = 0;
+    const failOnCoinGecko = () => {
+      coingeckoCalls += 1;
+      throw new Error("CoinGecko MUST NEVER be called by /v1/copyguard/audit");
+    };
+
+    const strictZeroCg: CoinGeckoClientShape = {
+      getMegafilterPools: () => Effect.sync(failOnCoinGecko),
+      getTokenTopTraders: () => Effect.sync(failOnCoinGecko),
+      getWalletPnl: () => Effect.sync(failOnCoinGecko),
+      getWalletTrades: () => Effect.sync(failOnCoinGecko),
+      getWalletBalances: () => Effect.sync(failOnCoinGecko),
+      getTokenTrades: () => Effect.sync(failOnCoinGecko),
+      getTokenTopHolders: () => Effect.sync(failOnCoinGecko),
+      getTokensMulti: () => Effect.sync(failOnCoinGecko),
+      getTokenInfo: () => Effect.sync(failOnCoinGecko),
+      getPoolOhlcv: () => Effect.sync(failOnCoinGecko),
+      getWalletTransfers: () => Effect.sync(failOnCoinGecko),
+      getCoinsMarkets: () => Effect.sync(failOnCoinGecko),
+    };
+
+    const UNROUTABLE_CLEAN_MINT = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+
+    const mockJupiter: JupiterClientShape = {
+      quote: () =>
+        Effect.fail(
+          new JupiterRequestError({
+            endpoint: "/swap/v1/quote",
+            message: "Not used directly in audit",
+          }),
+        ),
+      buildSwap: () =>
+        Effect.fail(
+          new JupiterRequestError({
+            endpoint: "/swap/v1/swap",
+            message: "Not used in audit",
+          }),
+        ),
+      quoteRoundTripImpact: ({ tokenMint, usdcAmountUsd, inputMint, inputAmountRaw }) => {
+        if (tokenMint === SECURITIZE_FROZEN_MINT || tokenMint === UNROUTABLE_CLEAN_MINT) {
+          return Effect.fail(
+            new JupiterNoRoutesError({
+              inputMint: inputMint ?? USDC_MINT,
+              outputMint: tokenMint,
+              amountRaw: String(inputAmountRaw ?? "2000000000"),
+              status: 400,
+              message: "COULD_NOT_FIND_ANY_ROUTE",
+            }),
+          );
+        }
+        const settleMint = inputMint ?? USDC_MINT;
+        const buyQuote: JupiterQuoteResponse = {
+          inputMint: settleMint,
+          inAmount: "2000000000",
+          outputMint: tokenMint,
+          outAmount: "1600000000",
+          priceImpactPct: "0.001",
+          routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+        };
+        const sellQuote: JupiterQuoteResponse = {
+          inputMint: tokenMint,
+          inAmount: "1600000000",
+          outputMint: settleMint,
+          outAmount: "1994000000",
+          priceImpactPct: "0.001",
+          routePlan: [{ swapInfo: { label: "Raydium" }, percent: 100 }],
+        };
+        return Effect.succeed({
+          tokenMint,
+          inputMint: settleMint,
+          inputAmountRaw: "2000000000",
+          usdcAmountUsd,
+          entryOutAmountRaw: "1600000000",
+          exitUsdcAmountRaw: "1994000000",
+          roundTripImpactBps: 30,
+          buyPriceImpactPct: 0.1,
+          sellPriceImpactPct: 0.1,
+          routeDexes: ["Orca", "Raydium"],
+          buyQuote,
+          sellQuote,
+        });
+      },
+    };
+
+    const mockRpc = Layer.succeed(
+      SolanaRpcClient,
+      SolanaRpcClient.of({
+        getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000000" }),
+        getSolBalance: () => Effect.succeed({ lamports: 1_000_000_000n, sol: 1 }),
+        auditMints: (mints) =>
+          Effect.succeed(
+            new Map(
+              mints.map((m) =>
+                m === SECURITIZE_FROZEN_MINT
+                  ? [
+                      m,
+                      makeAudit({
+                        mint: SECURITIZE_FROZEN_MINT,
+                        tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+                        tokenProgramLabel: "Token-2022",
+                        extensionKinds: ["DefaultAccountState"],
+                        defaultAccountStateFrozen: true,
+                      }),
+                    ]
+                  : [m, makeAudit({ mint: m })],
+              ),
+            ),
+          ),
+        findFirstSolFunder: (w) =>
+          Effect.succeed({
+            walletAddress: w,
+            funderAddress: null,
+            rootFunderAddress: null,
+            hopChain: [],
+            fundingSignature: null,
+            fundingBlockTime: null,
+            fundingLamports: null,
+            historyTruncated: true,
+            signaturesScanned: 0,
+            method: "none",
+          }),
+        simulateSwapTransaction: () =>
+          Effect.fail(
+            new SolanaRpcError({
+              method: "simulateSwapTransaction",
+              message: "Not called by /audit",
+            }),
+          ),
+      }),
+    );
+
+    const web = createWebHandler(["http://localhost:3000"], {
+      appConfig: Layer.succeed(AppConfig, {
+        host: "127.0.0.1",
+        port: 8787,
+        corsOrigin: "http://localhost:3000",
+        corsOrigins: ["http://localhost:3000"],
+        coingeckoApiKey: undefined,
+        solanaRpcUrl: "https://api.mainnet-beta.solana.com",
+        jupiterApiBaseUrl: "https://lite-api.jup.ag",
+        jupiterApiKey: undefined,
+        jupiterMinSpacingMs: 0,
+        dailyCoingeckoCreditBudget: 1000,
+        dailyDiagnoseCreditBudget: 100,
+        alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+      }),
+      coinGecko: Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(strictZeroCg)),
+      jupiter: Layer.succeed(JupiterClient, JupiterClient.of(mockJupiter)),
+      solanaRpc: mockRpc,
+      rateLimiter: RateLimiter.makeLayer({ generalMax: 50, expensiveMax: 50 }),
+    });
+    disposers.push(web.dispose);
+
+    // 1. Clean SPL mint -> PASS_SAFE, canExecute: true, coingeckoCreditsUsed: 0
+    const rSafe = await web.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: VALID_MINT_CLEAN }),
+      }),
+    );
+    expect(rSafe.status).toBe(200);
+    expect(rSafe.headers.get("cache-control")).toBe("no-store");
+    const safeBody = (await rSafe.json()) as CopyGuardAuditResponse;
+    expect(safeBody.verdict).toBe("SAFE");
+    expect(safeBody.canExecute).toBe(true);
+    expect(safeBody.machineCode).toBe("PASS_SAFE");
+    expect(safeBody.metering.coingeckoCreditsUsed).toBe(0);
+    expect(safeBody.metering.protocol).toBe("x402-ready / usage-metered");
+    expect(safeBody.metering.plannedUnitPriceUsd).toBe(0.005);
+    expect(safeBody.quote?.roundTripImpactBps).toBe(30);
+    expect(typeof safeBody.auditedAt).toBe("string");
+    expect(safeBody.latencyMs).toBeGreaterThanOrEqual(0);
+
+    // 2. Frozen Securitize Token-2022 mint -> BLOCK_FROZEN_DEFAULT, canExecute: false, coingeckoCreditsUsed: 0
+    const rFrozen = await web.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: SECURITIZE_FROZEN_MINT, tradeSizeUsd: 5000 }),
+      }),
+    );
+    expect(rFrozen.status).toBe(200);
+    const frozenBody = (await rFrozen.json()) as CopyGuardAuditResponse;
+    expect(frozenBody.verdict).toBe("BLOCKED");
+    expect(frozenBody.canExecute).toBe(false);
+    expect(frozenBody.machineCode).toBe("BLOCK_FROZEN_DEFAULT");
+    expect(frozenBody.metering.coingeckoCreditsUsed).toBe(0);
+    expect(frozenBody.quote).toBeNull();
+
+    // 3. Unroutable clean SPL mint -> BLOCK_NO_ROUTE, canExecute: false, coingeckoCreditsUsed: 0
+    const rNoRoute = await web.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: UNROUTABLE_CLEAN_MINT }),
+      }),
+    );
+    expect(rNoRoute.status).toBe(200);
+    const noRouteBody = (await rNoRoute.json()) as CopyGuardAuditResponse;
+    expect(noRouteBody.verdict).toBe("BLOCKED");
+    expect(noRouteBody.canExecute).toBe(false);
+    expect(noRouteBody.machineCode).toBe("BLOCK_NO_ROUTE");
+    expect(noRouteBody.metering.coingeckoCreditsUsed).toBe(0);
+
+    // 4. Invalid request body rejected with 400
+    const rBad = await web.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: "bad-mint" }),
+      }),
+    );
+    expect(rBad.status).toBe(400);
+
+    // Confirm ZERO CoinGecko calls across all audit calls
+    expect(coingeckoCalls).toBe(0);
+
+    // 5. GET /v1/copyguard/schema returns 200 valid self-describing JSON schema
+    const rSchema = await web.handler(new Request("http://localhost/v1/copyguard/schema"));
+    expect(rSchema.status).toBe(200);
+    expect(rSchema.headers.get("cache-control")).toBe("public, max-age=300");
+    const schemaBody = (await rSchema.json()) as {
+      service: string;
+      formalGuarantees: { dafnyObligationsProved: number };
+      metering: { protocol: string; auditPlannedUnitPriceUsd: number; auditCoingeckoCreditsUsed: number };
+      endpoints: { audit: { path: string }; simulate: { path: string } };
+    };
+    expect(schemaBody.service).toBe("solaswarm-copyguard");
+    expect(schemaBody.formalGuarantees.dafnyObligationsProved).toBe(130);
+    expect(schemaBody.metering.protocol).toBe("x402-ready / usage-metered");
+    expect(schemaBody.metering.auditPlannedUnitPriceUsd).toBe(0.005);
+    expect(schemaBody.metering.auditCoingeckoCreditsUsed).toBe(0);
+    expect(schemaBody.endpoints.audit.path).toBe("/v1/copyguard/audit");
+    expect(schemaBody.endpoints.simulate.path).toBe("/v1/copyguard/simulate");
   });
 });

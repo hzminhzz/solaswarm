@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CopyGuardBadge } from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
 import {
@@ -10,6 +10,7 @@ import {
   formatCompactUsd,
   formatMultiplier,
   formatUsd,
+  getApiBaseUrl,
   sanitizeReasonText,
   shortAddress,
 } from "@/lib/api";
@@ -26,6 +27,7 @@ const CATEGORY_TABS: ReadonlyArray<{ readonly id: RwaCategoryFilter; readonly la
 ];
 
 const FROZEN_BLOCK_REASON = "DefaultAccountState=Frozen: non-KYC wallets blocked";
+const SECURITIZE_NVDA_MINT = "6yqHep7MGiy3tTkQv54BkjiATGdVszWZCp36j1VPCsF3";
 
 interface IssuerControlSummary {
   /** De-duplicated issuer controls / restrictions (one line each). */
@@ -151,6 +153,18 @@ export default function RwasPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [category, setCategory] = useState<RwaCategoryFilter>("all");
+  const [apiBase, setApiBase] = useState<string>(getApiBaseUrl);
+  const [copiedCurl, setCopiedCurl] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setApiBase(getApiBaseUrl());
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -415,6 +429,120 @@ export default function RwasPage() {
             </article>
           );
         })}
+      </section>
+
+      {/* Compact Agent CopyGuard Audit Disclosure */}
+      <section className="card" style={{ paddingBlock: 12 }}>
+        <details
+          className="issuer-disclosure"
+          style={{ flex: "0 0 auto", width: "100%" }}
+        >
+          <summary style={{ justifyContent: "space-between" }}>
+            <span style={{ color: "var(--ink)", fontWeight: 500 }}>
+              Automate Token-2022 RWA checks via{" "}
+              <span className="mono">POST /v1/copyguard/audit</span>
+            </span>
+            <span className="issuer-inspect">
+              Agent API
+              <span className="issuer-chevron" aria-hidden="true">
+                ▾
+              </span>
+            </span>
+          </summary>
+
+          <div className="issuer-body">
+            {(() => {
+              const targetMint = negativeControl?.mint ?? SECURITIZE_NVDA_MINT;
+              const auditEndpoint = `${apiBase}/v1/copyguard/audit`;
+              const schemaEndpoint = `${apiBase}/v1/copyguard/schema`;
+              const curlCmd = [
+                `curl -sS -X POST ${auditEndpoint} \\`,
+                `  -H "Content-Type: application/json" \\`,
+                `  -d '{"tokenMint":"${targetMint}","tradeSizeUsd":2000}'`,
+              ].join("\n");
+
+              const handleCopy = async () => {
+                try {
+                  await navigator.clipboard.writeText(curlCmd);
+                  setCopiedCurl(true);
+                  if (copyTimerRef.current) {
+                    clearTimeout(copyTimerRef.current);
+                  }
+                  copyTimerRef.current = setTimeout(() => setCopiedCurl(false), 2000);
+                } catch {
+                  // Ignore clipboard errors in restricted contexts.
+                }
+              };
+
+              return (
+                <>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <span className="caption">
+                      Sample target: Securitize NVDA (
+                      <span className="mono">{shortAddress(targetMint)}</span>)
+                    </span>
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="wallet-drawer-copy-btn"
+                        onClick={() => void handleCopy()}
+                      >
+                        {copiedCurl ? "Copied" : "Copy curl"}
+                      </button>
+                      <a
+                        href={schemaEndpoint}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-link mono"
+                      >
+                        GET /v1/copyguard/schema ↗
+                      </a>
+                    </div>
+                  </div>
+
+                  <pre
+                    className="mono"
+                    style={{
+                      margin: 0,
+                      padding: 10,
+                      borderRadius: 6,
+                      backgroundColor: "var(--bg-canvas)",
+                      border: "1px solid var(--border)",
+                      fontSize: "var(--text-sm)",
+                      color: "var(--ink-muted)",
+                      overflowX: "auto",
+                      maxWidth: "100%",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    {curlCmd}
+                  </pre>
+
+                  <div className="meta-strip">
+                    <span>0 CoinGecko credits</span>
+                    <span>Solana Mainnet RPC + Jupiter</span>
+                    <span>x402-ready ($0.005/call planned)</span>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </details>
       </section>
 
       <ProvenanceFooter provenance={data.provenance} />

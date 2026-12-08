@@ -86,6 +86,86 @@
         "367b26bd3d03"
       ]
     },
+    "spec/copyGuardExec/index.md": {
+      "@document": [
+        "22df3540a6a8"
+      ],
+      "## Domain": [
+        "e3b0c44298fc"
+      ],
+      "Domain / Execution verdict, trade side, settlement asset, and state records": [
+        "ffa653c25316",
+        "0c1b26fe2100"
+      ],
+      "Domain / Execution fee and liquidity risk constants": [
+        "9adc10fc88f6",
+        "5df8b9049760"
+      ],
+      "Domain / Fee configuration validation predicate": [
+        "20b33e3c1284",
+        "237e0372a347",
+        "372a2afa1687"
+      ],
+      "Domain / Inductive safety invariants": [
+        "405fa6f6ee23",
+        "f6e4137d5e45",
+        "b816e2fbe8cd"
+      ],
+      "Domain / Monotonic audit, refusal, and execution counter step law": [
+        "f24506158b35",
+        "e43b398afc42",
+        "bb9de4ccbc01"
+      ],
+      "## Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing": [
+        "19dd2724dd0a"
+      ],
+      "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / CopyGuard execution starts Safe with zero fee, no built transaction, and zero counters": [
+        "e3b0c44298fc",
+        "7c289ba5ce03",
+        "bb9de4ccbc01"
+      ],
+      "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configuring execution fees enforces the 0..100 bps cap and fee account match": [
+        "e3b0c44298fc",
+        "075a2b42e7e5",
+        "bc27b12251cf"
+      ],
+      "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Recording a B2B audit requires zero CoinGecko credits and updates verdict and counters": [
+        "e3b0c44298fc",
+        "8ab7d7fc3e1d",
+        "bb9de4ccbc01"
+      ],
+      "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configured commercial fees and zero-credit B2B audits are both reachable": [
+        "e3b0c44298fc",
+        "fefa809408da",
+        "b816e2fbe8cd"
+      ],
+      "## Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal": [
+        "2aba12907079"
+      ],
+      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Preparing a gated swap requires a non-Blocked verdict and valid bounded fee": [
+        "e3b0c44298fc",
+        "8d62ccaa9304",
+        "bc27b12251cf"
+      ],
+      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Refusing a blocked swap requires a Blocked verdict, disables execution, and increments refusals": [
+        "e3b0c44298fc",
+        "283c01d5ba6f",
+        "bb9de4ccbc01"
+      ],
+      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, and Caution SOL sells are reachable": [
+        "e3b0c44298fc",
+        "d416f853f289",
+        "bb9de4ccbc01"
+      ],
+      "## Domain: Simulation Bounds and Witnesses": [
+        "e3b0c44298fc"
+      ],
+      "Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses": [
+        "24da1535c3d2",
+        "86aef30b2269",
+        "bb9de4ccbc01"
+      ]
+    },
     "spec/index.md": {
       "@document": [
         "33cd1e2acd83"

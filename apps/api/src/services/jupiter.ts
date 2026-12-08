@@ -80,6 +80,7 @@ export interface JupiterQuoteParams {
   readonly outputMint: string;
   readonly amountRaw: bigint | string;
   readonly slippageBps?: number;
+  readonly platformFeeBps?: number;
   readonly bypassCache?: boolean;
   readonly maxRetries?: number;
 }
@@ -87,6 +88,7 @@ export interface JupiterQuoteParams {
 export interface JupiterBuildSwapParams {
   readonly quoteResponse: JupiterQuoteResponse;
   readonly userPublicKey: string;
+  readonly feeAccount?: string;
 }
 
 export interface JupiterSwapResult {
@@ -319,15 +321,22 @@ export class JupiterClient extends Context.Service<JupiterClient, JupiterClientS
         outputMint: string,
         amountRaw: string,
         slippageBps: number,
+        platformFeeBps: number = 0,
         maxRetries?: number,
       ): Effect.Effect<JupiterQuoteResponse, JupiterError> =>
         Effect.gen(function* () {
+          const feeBps = Number.isFinite(platformFeeBps)
+            ? Math.min(100, Math.max(0, Math.trunc(platformFeeBps)))
+            : 0;
           const qs = new URLSearchParams({
             inputMint,
             outputMint,
             amount: amountRaw,
             slippageBps: String(slippageBps),
           });
+          if (feeBps > 0) {
+            qs.set("platformFeeBps", String(feeBps));
+          }
           const endpoint = `/swap/v1/quote?${qs.toString()}`;
           const url = `${baseUrl}${endpoint}`;
 
@@ -395,12 +404,13 @@ export class JupiterClient extends Context.Service<JupiterClient, JupiterClientS
 
       const quoteCache = yield* Cache.makeWith(
         (key: string) => {
-          const [inputMint, outputMint, amountRaw, slippageStr] = key.split("|");
+          const [inputMint, outputMint, amountRaw, slippageStr, feeBpsStr] = key.split("|");
           return fetchQuoteUncached(
             inputMint ?? "",
             outputMint ?? "",
             amountRaw ?? "0",
             Number(slippageStr ?? DEFAULT_SLIPPAGE_BPS),
+            Number(feeBpsStr ?? 0),
           );
         },
         {
@@ -431,16 +441,21 @@ export class JupiterClient extends Context.Service<JupiterClient, JupiterClientS
           );
         }
         const slippageBps = Math.max(0, Math.trunc(params.slippageBps ?? DEFAULT_SLIPPAGE_BPS));
+        const feeBps =
+          params.platformFeeBps !== undefined && Number.isFinite(params.platformFeeBps)
+            ? Math.min(100, Math.max(0, Math.trunc(params.platformFeeBps)))
+            : 0;
         if (params.bypassCache === true) {
           return fetchQuoteUncached(
             inputMint,
             outputMint,
             amountStr,
             slippageBps,
+            feeBps,
             params.maxRetries,
           );
         }
-        const cacheKey = `${inputMint}|${outputMint}|${amountStr}|${slippageBps}`;
+        const cacheKey = `${inputMint}|${outputMint}|${amountStr}|${slippageBps}|${feeBps}`;
         if (params.maxRetries === undefined) {
           return Cache.get(quoteCache, cacheKey);
         }
@@ -454,6 +469,7 @@ export class JupiterClient extends Context.Service<JupiterClient, JupiterClientS
             outputMint,
             amountStr,
             slippageBps,
+            feeBps,
             params.maxRetries,
           );
           yield* Cache.set(quoteCache, cacheKey, fetched);
@@ -461,7 +477,11 @@ export class JupiterClient extends Context.Service<JupiterClient, JupiterClientS
         });
       };
 
-      const buildSwap: JupiterClientShape["buildSwap"] = ({ quoteResponse, userPublicKey }) =>
+      const buildSwap: JupiterClientShape["buildSwap"] = ({
+        quoteResponse,
+        userPublicKey,
+        feeAccount,
+      }) =>
         Effect.gen(function* () {
           const validUserKey = userPublicKey.trim();
           if (!isAddress(validUserKey)) {
@@ -473,6 +493,14 @@ export class JupiterClient extends Context.Service<JupiterClient, JupiterClientS
             );
           }
 
+          const trimmedFeeAccount = feeAccount?.trim();
+          const validFeeAccount =
+            trimmedFeeAccount !== undefined &&
+            trimmedFeeAccount.length > 0 &&
+            isAddress(trimmedFeeAccount)
+              ? trimmedFeeAccount
+              : undefined;
+
           const endpoint = "/swap/v1/swap";
           const url = `${baseUrl}${endpoint}`;
           const payload = {
@@ -480,6 +508,7 @@ export class JupiterClient extends Context.Service<JupiterClient, JupiterClientS
             userPublicKey: validUserKey,
             wrapAndUnwrapSol: true,
             dynamicComputeUnitLimit: true,
+            ...(validFeeAccount !== undefined ? { feeAccount: validFeeAccount } : {}),
           };
 
           const { status, text } = yield* executePaced(endpoint, () =>

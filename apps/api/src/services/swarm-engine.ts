@@ -5,11 +5,17 @@ import {
   COHORT_WINDOW_SECONDS,
   computeDeterministicHash,
   computeFreshnessStatus,
+  copyGuardExecApply,
+  copyGuardExecEnabled,
+  copyGuardExecInitial,
+  copyGuardExecStep,
   defaultWindowSec,
   isWithinRecencyWindow,
   maxHash,
   maxOutcomeReturnBps,
+  maxPlatformFeeBps,
   maxRoundTripImpactBps,
+  maxTransferFeeBps,
   maxWindowSec,
   minClusters,
   minDecidedTokens,
@@ -19,8 +25,13 @@ import {
   minReserveCents,
   minWindowSec,
   SwarmFormationStore,
+  type CopyGuardExecEvent,
+  type CopyGuardExecState,
+  type ExecVerdict,
+  type SettlementAsset,
   type SwarmDirection,
   type SwarmFormation,
+  type TradeSide,
 } from "@solaswarm/swarm-machine";
 import { Context, Data, Effect, Exit, Layer, Ref } from "effect";
 import { AppConfig } from "../config.ts";
@@ -39,8 +50,12 @@ import {
   type CohortSummaryCard,
   type CohortWindowKey,
   type CopyGuardAssessment,
+  type CopyGuardAuditMachineCode,
+  type CopyGuardAuditRequest,
+  type CopyGuardAuditResponse,
   type CopyGuardSimulateRequest,
   type CopyGuardSimulateResponse,
+  type CopyGuardTradeSide,
   type CopyGuardVerdict,
   type DataOrigin,
   type DiagnosticResponse,
@@ -105,7 +120,12 @@ import {
   type OnchainTradeRow,
   type OnchainTradesPage,
 } from "./coingecko.ts";
-import { JupiterClient, USDC_MINT, type JupiterError } from "./jupiter.ts";
+import {
+  JupiterClient,
+  USDC_MINT,
+  type JupiterError,
+  type JupiterRoundTripImpactResult,
+} from "./jupiter.ts";
 import {
   SolanaRpcClient,
   SPL_TOKEN_PROGRAM_ADDRESS,
@@ -168,6 +188,9 @@ export interface SwarmEngineShape {
   readonly simulateCopyGuard: (
     req: CopyGuardSimulateRequest,
   ) => Effect.Effect<CopyGuardSimulateResponse, SwarmEngineError>;
+  readonly auditCopyGuard: (
+    req: CopyGuardAuditRequest,
+  ) => Effect.Effect<CopyGuardAuditResponse, SwarmEngineError>;
   readonly runAlarmTick: (opts?: {
     readonly nextAlarmAt?: string;
   }) => Effect.Effect<AlarmTickSummary>;
@@ -1037,6 +1060,55 @@ function buildSeedRehydrationPayload(
   };
 }
 
+function toExecVerdict(verdict: CopyGuardVerdict): ExecVerdict {
+  switch (verdict) {
+    case "SAFE":
+      return "Safe";
+    case "CAUTION":
+      return "Caution";
+    case "BLOCKED":
+      return "Blocked";
+  }
+}
+
+function toTradeSide(side: CopyGuardTradeSide): TradeSide {
+  return side === "sell" ? "Sell" : "Buy";
+}
+
+function toSettlementAsset(inputMint: string): SettlementAsset {
+  return inputMint === SOL_NATIVE_MINT ? "Sol" : "Usdc";
+}
+
+function classifyCopyGuardAuditMachineCode(
+  copyGuard: CopyGuardAssessment,
+  hasRoute: boolean,
+): CopyGuardAuditMachineCode {
+  if (copyGuard.verdict === "SAFE") {
+    return "PASS_SAFE";
+  }
+  if (copyGuard.verdict === "CAUTION") {
+    return copyGuard.curatedRwaAllowlisted
+      ? "PASS_CAUTION_ALLOWLISTED_RWA"
+      : "PASS_CAUTION_WARN";
+  }
+  if (copyGuard.defaultAccountStateFrozen) {
+    return "BLOCK_FROZEN_DEFAULT";
+  }
+  if (copyGuard.paused || copyGuard.nonTransferable) {
+    return "BLOCK_PAUSED_OR_NON_TRANSFERABLE";
+  }
+  if (Math.max(copyGuard.transferFeeBps, copyGuard.maxTransferFeeBps) > maxTransferFeeBps) {
+    return "BLOCK_TRANSFER_FEE_EXCEEDED";
+  }
+  if (copyGuard.blockingToken2022Flags !== 0) {
+    return "BLOCK_UNALLOWLISTED_AUTHORITY";
+  }
+  if (!hasRoute) {
+    return "BLOCK_NO_ROUTE";
+  }
+  return "BLOCK_LIQUIDITY_OR_SLIPPAGE";
+}
+
 function buildProofWallSummary(
   entries: ReadonlyArray<ProofWallRow>,
 ): ProofWallResponse["summary"] {
@@ -1064,7 +1136,7 @@ function buildProofWallSummary(
     medianReturnBps: computeMedianNullable(returnsForMedian),
     formalGuarantee: {
       engine: "Vibestack 0.4.0 (Quint + Dafny)",
-      dafnyObligationsProved: 108,
+      dafnyObligationsProved: 130,
       mutantsKilledPct: 100,
       writeOnceSqlTriggers: true,
     },
@@ -1097,6 +1169,17 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
         const store = yield* SwarmFormationStore;
         const persistence = yield* SwarmPersistence;
         const singleFlight = yield* SingleFlight;
+        const copyGuardExecStateRef = yield* Ref.make<CopyGuardExecState>(copyGuardExecInitial);
+
+        const applyCopyGuardExecEvent = <E extends CopyGuardExecEvent>(event: E) =>
+          Effect.gen(function* () {
+            const current = yield* Ref.get(copyGuardExecStateRef);
+            const proven = yield* copyGuardExecApply(current, event);
+            yield* Ref.update(copyGuardExecStateRef, (latest) =>
+              copyGuardExecEnabled(latest, event) ? copyGuardExecStep(latest, event) : latest,
+            );
+            return proven;
+          });
 
         const seed: SolaSwarmSeedSnapshot =
           seedOverride ?? (seedSnapshotJson as unknown as SolaSwarmSeedSnapshot);
@@ -3329,6 +3412,30 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               );
             }
 
+            const side: CopyGuardTradeSide = req.side ?? "buy";
+            if (side !== "buy" && side !== "sell") {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "side",
+                  message: "side must be buy or sell.",
+                }),
+              );
+            }
+
+            let tokenAmountRaw: string | undefined;
+            if (req.tokenAmountRaw !== undefined) {
+              const trimmedAmt = req.tokenAmountRaw.trim();
+              if (!/^\d+$/.test(trimmedAmt) || BigInt(trimmedAmt) <= 0n) {
+                return yield* Effect.fail(
+                  new SwarmEngineBadRequestError({
+                    field: "tokenAmountRaw",
+                    message: "tokenAmountRaw must be a positive integer string.",
+                  }),
+                );
+              }
+              tokenAmountRaw = trimmedAmt;
+            }
+
             if (
               !Number.isFinite(req.amountUsd) ||
               req.amountUsd < 10 ||
@@ -3358,6 +3465,25 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               2500,
               Math.max(1, Math.trunc(req.slippageBps ?? 100)),
             );
+
+            const rawFeeAccount =
+              inputMint === USDC_MINT
+                ? cfg.swapFeeAccountUsdc
+                : inputMint === SOL_NATIVE_MINT
+                  ? cfg.swapFeeAccountSol
+                  : undefined;
+            const trimmedFeeAccount = rawFeeAccount?.trim();
+            const feeAccount =
+              trimmedFeeAccount !== undefined &&
+              trimmedFeeAccount.length > 0 &&
+              isAddress(trimmedFeeAccount)
+                ? trimmedFeeAccount
+                : undefined;
+            const feeAccountMatched = feeAccount !== undefined;
+            const effectiveFeeBps =
+              (cfg.swapPlatformFeeBps ?? 0) > 0 && feeAccountMatched
+                ? Math.min(maxPlatformFeeBps, Math.trunc(cfg.swapPlatformFeeBps!))
+                : 0;
 
             const auditMap = yield* solanaRpc
               .auditMints([tokenMint], { curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS })
@@ -3393,15 +3519,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               }),
             );
 
-            let rtQuote: {
-              readonly inputAmountRaw: string;
-              readonly entryOutAmountRaw: string;
-              readonly exitUsdcAmountRaw: string;
-              readonly roundTripImpactBps: number;
-              readonly buyPriceImpactPct: number | null;
-              readonly routeDexes: ReadonlyArray<string>;
-              readonly buyQuote: Parameters<typeof jupiter.buildSwap>[0]["quoteResponse"];
-            } | null = null;
+            let rtQuote: JupiterRoundTripImpactResult | null = null;
 
             if (quoteRes._tag === "Success") {
               rtQuote = quoteRes.success;
@@ -3432,46 +3550,109 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               tradeSizeUsd: req.amountUsd,
             });
 
+            const execVerdict = toExecVerdict(copyGuard.verdict);
+            const execSide = toTradeSide(side);
+            const execSettlement = toSettlementAsset(inputMint);
+
             let simulation: CopyGuardSimulateResponse["simulation"] = null;
-            if (
-              userPublicKey !== undefined &&
-              copyGuard.verdict !== "BLOCKED" &&
-              rtQuote !== null
-            ) {
-              const builtSwap = yield* jupiter
-                .buildSwap({
-                  quoteResponse: rtQuote.buyQuote,
-                  userPublicKey,
-                })
-                .pipe(Effect.mapError(mapJupiterError));
+            if (copyGuard.verdict === "BLOCKED") {
+              yield* Effect.result(
+                applyCopyGuardExecEvent({
+                  type: "refuseBlockedSwap",
+                  side: execSide,
+                  settlement: execSettlement,
+                  verdict: execVerdict,
+                }),
+              );
+            } else if (userPublicKey !== undefined && rtQuote !== null) {
+              const execGate = yield* Effect.result(
+                applyCopyGuardExecEvent({
+                  type: "prepareGatedSwap",
+                  side: execSide,
+                  settlement: execSettlement,
+                  verdict: execVerdict,
+                  feeBps: effectiveFeeBps,
+                  feeAccountMatched,
+                }),
+              );
 
-              const sim = yield* solanaRpc
-                .simulateSwapTransaction({
-                  swapTransactionBase64: builtSwap.swapTransaction,
-                  walletAddress: userPublicKey,
-                  outputMint: tokenMint,
-                  outputTokenProgram: mintAudit.tokenProgram,
-                })
-                .pipe(Effect.mapError(mapSolanaError));
+              if (execGate._tag === "Success") {
+                const execInMint = side === "buy" ? inputMint : tokenMint;
+                const execOutMint = side === "buy" ? tokenMint : inputMint;
+                const execAmtRaw =
+                  side === "buy"
+                    ? rtQuote.inputAmountRaw || inputAmountRaw
+                    : tokenAmountRaw ?? rtQuote.entryOutAmountRaw;
 
-              simulation = {
-                destAta: sim.destAta,
-                destTokenProgram: sim.destTokenProgram,
-                err: sim.err,
-                unitsConsumed: sim.unitsConsumed,
-                destAtaDeltaRaw: sim.destAtaDeltaRaw.toString(),
-                logsPreview: sim.logsPreview,
-                unsignedSwapTransaction: builtSwap.swapTransaction,
-                lastValidBlockHeight: builtSwap.lastValidBlockHeight,
-              };
+                const execQuote =
+                  effectiveFeeBps > 0 || (side === "sell" && tokenAmountRaw !== undefined)
+                    ? yield* jupiter
+                        .quote({
+                          inputMint: execInMint,
+                          outputMint: execOutMint,
+                          amountRaw: execAmtRaw,
+                          slippageBps,
+                          bypassCache: true,
+                          ...(effectiveFeeBps > 0 ? { platformFeeBps: effectiveFeeBps } : {}),
+                        })
+                        .pipe(Effect.mapError(mapJupiterError))
+                    : side === "buy"
+                      ? rtQuote.buyQuote
+                      : rtQuote.sellQuote;
+
+                const builtSwap = yield* jupiter
+                  .buildSwap({
+                    quoteResponse: execQuote,
+                    userPublicKey,
+                    ...(effectiveFeeBps > 0 && feeAccount !== undefined ? { feeAccount } : {}),
+                  })
+                  .pipe(Effect.mapError(mapJupiterError));
+
+                const sim = yield* solanaRpc
+                  .simulateSwapTransaction({
+                    swapTransactionBase64: builtSwap.swapTransaction,
+                    walletAddress: userPublicKey,
+                    outputMint: side === "buy" ? tokenMint : inputMint,
+                    outputTokenProgram:
+                      side === "buy" ? mintAudit.tokenProgram : SPL_TOKEN_PROGRAM_ADDRESS,
+                  })
+                  .pipe(Effect.mapError(mapSolanaError));
+
+                simulation = {
+                  destAta: sim.destAta,
+                  destTokenProgram: sim.destTokenProgram,
+                  err: sim.err,
+                  unitsConsumed: sim.unitsConsumed,
+                  destAtaDeltaRaw: sim.destAtaDeltaRaw.toString(),
+                  logsPreview: sim.logsPreview,
+                  unsignedSwapTransaction: builtSwap.swapTransaction,
+                  lastValidBlockHeight: builtSwap.lastValidBlockHeight,
+                };
+              }
             }
+
+            const executionFee: CopyGuardSimulateResponse["executionFee"] = {
+              platformFeeBps: effectiveFeeBps,
+              standardFeeBps: 35,
+              competitorBenchmarkBps: 100,
+              estimatedFeeUsd: roundUsd2((req.amountUsd * effectiveFeeBps) / 10_000),
+              estimatedSavingsVs100BpsUsd: roundUsd2(
+                (req.amountUsd * Math.max(0, 100 - (effectiveFeeBps > 0 ? effectiveFeeBps : 35))) /
+                  10_000,
+              ),
+              feeMint: effectiveFeeBps > 0 ? inputMint : null,
+              feeAccountConfigured: feeAccountMatched,
+              mode: effectiveFeeBps > 0 ? "active_fee" : "hackathon_preview_0bps",
+            };
 
             return {
               tokenMint,
               inputMint,
+              side,
               amountUsd: req.amountUsd,
               slippageBps,
               copyGuard,
+              executionFee,
               quote:
                 rtQuote !== null
                   ? {
@@ -3486,6 +3667,179 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               simulation,
               disclaimer: SOLASWARM_DISCLAIMER,
               attribution: COINGECKO_ATTRIBUTION,
+            };
+          });
+
+        const auditCopyGuard: SwarmEngineShape["auditCopyGuard"] = (req) =>
+          Effect.gen(function* () {
+            const startedAtMs = Date.now();
+            const tokenMint = req.tokenMint.trim();
+            if (!isAddress(tokenMint)) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "tokenMint",
+                  message: "Invalid Solana tokenMint address",
+                }),
+              );
+            }
+
+            const inputMint = (req.inputMint ?? USDC_MINT).trim();
+            if (!isAddress(inputMint)) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "inputMint",
+                  message: "Invalid Solana inputMint address",
+                }),
+              );
+            }
+            if (inputMint !== USDC_MINT && inputMint !== SOL_NATIVE_MINT) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "inputMint",
+                  message: "Unsupported inputMint. Only USDC and native SOL are supported.",
+                }),
+              );
+            }
+
+            const tradeSizeUsd = req.tradeSizeUsd ?? 2000;
+            if (!Number.isFinite(tradeSizeUsd) || tradeSizeUsd < 10 || tradeSizeUsd > 100_000) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "tradeSizeUsd",
+                  message: "tradeSizeUsd must be a finite number between 10 and 100000",
+                }),
+              );
+            }
+
+            const slippageBps = Math.min(
+              2500,
+              Math.max(1, Math.trunc(req.slippageBps ?? 100)),
+            );
+
+            // ZERO CoinGecko calls: only Solana RPC mint audit + Jupiter round-trip impact quote
+            const auditMap = yield* solanaRpc
+              .auditMints([tokenMint], { curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS })
+              .pipe(Effect.mapError(mapSolanaError));
+            const mintAudit = auditMap.get(tokenMint);
+            if (!mintAudit) {
+              return yield* Effect.fail(
+                new SwarmEngineUpstreamError({
+                  service: "solana-rpc",
+                  status: 404,
+                  message: `Mint account audit unavailable for ${tokenMint}`,
+                }),
+              );
+            }
+
+            const state = yield* Ref.get(stateRef);
+            const solPriceUsd =
+              state.pulse.solPriceUsd !== null && state.pulse.solPriceUsd > 0
+                ? state.pulse.solPriceUsd
+                : 65;
+            const inputAmountRaw =
+              inputMint === SOL_NATIVE_MINT
+                ? String(Math.max(1, Math.round((tradeSizeUsd / solPriceUsd) * 1_000_000_000)))
+                : String(Math.round(tradeSizeUsd * 1_000_000));
+
+            const quoteRes = yield* Effect.result(
+              jupiter.quoteRoundTripImpact({
+                tokenMint,
+                usdcAmountUsd: tradeSizeUsd,
+                inputMint,
+                inputAmountRaw,
+                slippageBps,
+              }),
+            );
+
+            let rtQuote: JupiterRoundTripImpactResult | null = null;
+            if (quoteRes._tag === "Success") {
+              rtQuote = quoteRes.success;
+            } else if (quoteRes.failure._tag === "JupiterRateLimitError") {
+              return yield* Effect.fail(mapJupiterError(quoteRes.failure));
+            } else if (quoteRes.failure._tag === "JupiterRequestError") {
+              return yield* Effect.fail(mapJupiterError(quoteRes.failure));
+            }
+
+            const rwaMeta = state.rwasByMint.get(tokenMint);
+            const tokenMeta = state.tokenMetaByMint.get(tokenMint);
+            const rwaDef = CURATED_RWA_BY_MINT.get(tokenMint);
+            const poolReserveUsd =
+              rwaMeta?.reserveInUsd ??
+              (tokenMeta && tokenMeta.reserveInUsd > 0 ? tokenMeta.reserveInUsd : null);
+            const gtScore = rwaMeta?.copyGuard.gtScore ?? tokenMeta?.gtScore ?? null;
+            const symbol = rwaDef?.symbol ?? rwaMeta?.symbol ?? tokenMeta?.symbol ?? null;
+
+            const baseCopyGuard = evaluateCopyGuard({
+              mintAudit,
+              symbol,
+              poolReserveUsd,
+              roundTripImpactBps: rtQuote?.roundTripImpactBps ?? null,
+              routeDexes: rtQuote?.routeDexes ?? [],
+              gtScore,
+              top10HolderPct: null,
+              tradeSizeUsd,
+            });
+
+            const copyGuard: CopyGuardAssessment =
+              rtQuote === null && baseCopyGuard.verdict !== "BLOCKED"
+                ? {
+                    ...baseCopyGuard,
+                    verdict: "BLOCKED",
+                    reasons: [
+                      ...baseCopyGuard.reasons,
+                      "No tradable Jupiter swap route available for this mint",
+                    ],
+                  }
+                : baseCopyGuard;
+
+            const execProven = yield* applyCopyGuardExecEvent({
+              type: "recordB2bAudit",
+              verdict: toExecVerdict(copyGuard.verdict),
+              cgCreditsUsed: 0,
+            }).pipe(
+              Effect.mapError(
+                () =>
+                  new SwarmEngineUpstreamError({
+                    service: "copyguard-exec",
+                    status: 500,
+                    message: "Formal CopyGuard execution guard rejected B2B audit transition",
+                  }),
+              ),
+            );
+
+            const machineCode = classifyCopyGuardAuditMachineCode(copyGuard, rtQuote !== null);
+            const auditedAt = new Date().toISOString();
+            const latencyMs = Math.max(0, Date.now() - startedAtMs);
+
+            return {
+              tokenMint,
+              symbol,
+              verdict: copyGuard.verdict,
+              canExecute: execProven.canExecute,
+              machineCode,
+              copyGuard,
+              quote:
+                rtQuote !== null
+                  ? {
+                      inputMint,
+                      tradeSizeUsd,
+                      roundTripImpactBps: rtQuote.roundTripImpactBps,
+                      routeDexes: rtQuote.routeDexes,
+                    }
+                  : null,
+              metering: {
+                protocol: "x402-ready / usage-metered",
+                tier: "hackathon_preview_free",
+                plannedUnitPriceUsd: 0.005,
+                coingeckoCreditsUsed: 0,
+                dataSources: [
+                  "Solana RPC (getMultipleAccounts)",
+                  "Jupiter Swap API v1 (round-trip quote)",
+                ],
+              },
+              auditedAt,
+              latencyMs,
+              disclaimer: SOLASWARM_DISCLAIMER,
             };
           });
 
@@ -5161,6 +5515,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           getWalletProfile,
           diagnoseWallet,
           simulateCopyGuard,
+          auditCopyGuard,
           runAlarmTick,
         });
       }),

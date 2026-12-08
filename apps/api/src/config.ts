@@ -1,3 +1,4 @@
+import { isAddress } from "@solana/kit";
 import { Config, ConfigProvider, Context, Effect, Layer, Redacted } from "effect";
 
 export const DEFAULT_ALARM_INTERVAL_MS = 60_000;
@@ -17,6 +18,24 @@ export interface AppConfigShape {
   readonly dailyCoingeckoCreditBudget: number;
   readonly dailyDiagnoseCreditBudget: number;
   readonly alarmIntervalMs: number;
+  readonly swapPlatformFeeBps?: number;
+  readonly swapFeeAccountUsdc?: string;
+  readonly swapFeeAccountSol?: string;
+}
+
+export function parseSwapPlatformFeeBps(raw: string | undefined): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return 0;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.min(100, Math.max(0, Math.trunc(parsed)));
+}
+
+export function parseOptionalSolanaAddress(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && isAddress(trimmed) ? trimmed : undefined;
 }
 
 export function parseCorsOrigins(raw: string): ReadonlyArray<string> {
@@ -100,6 +119,9 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
       const rawAlarmIntervalMs = yield* Config.Int("ALARM_INTERVAL_MS").pipe(
         Config.withDefault(DEFAULT_ALARM_INTERVAL_MS),
       );
+      const rawSwapPlatformFeeBps = yield* Config.option(Config.String("SWAP_PLATFORM_FEE_BPS"));
+      const rawSwapFeeAccountUsdc = yield* Config.option(Config.String("SWAP_FEE_ACCOUNT_USDC"));
+      const rawSwapFeeAccountSol = yield* Config.option(Config.String("SWAP_FEE_ACCOUNT_SOL"));
 
       return AppConfig.of({
         host,
@@ -114,6 +136,15 @@ export class AppConfig extends Context.Service<AppConfig, AppConfigShape>()(
         dailyCoingeckoCreditBudget: Math.max(1, rawDailyCoingeckoCreditBudget),
         dailyDiagnoseCreditBudget: Math.max(1, rawDailyDiagnoseCreditBudget),
         alarmIntervalMs: Math.max(10_000, rawAlarmIntervalMs),
+        swapPlatformFeeBps: parseSwapPlatformFeeBps(
+          rawSwapPlatformFeeBps._tag === "Some" ? rawSwapPlatformFeeBps.value : undefined,
+        ),
+        swapFeeAccountUsdc: parseOptionalSolanaAddress(
+          rawSwapFeeAccountUsdc._tag === "Some" ? rawSwapFeeAccountUsdc.value : undefined,
+        ),
+        swapFeeAccountSol: parseOptionalSolanaAddress(
+          rawSwapFeeAccountSol._tag === "Some" ? rawSwapFeeAccountSol.value : undefined,
+        ),
       });
     }),
   );
