@@ -27,7 +27,8 @@ import {
   solscanTokenUrl,
   solscanTxUrl,
 } from "@/lib/api";
-import type { TokenDetailResponse } from "@/lib/types";
+import type { TapeTradeRow, TokenDetailResponse } from "@/lib/types";
+import { useTradeStream } from "@/lib/use-trade-stream";
 
 const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -123,6 +124,13 @@ function TokenDetailClient() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const stream = useTradeStream({
+    enabled: Boolean(mintParam && BASE58_RE.test(mintParam) && data),
+    mint: mintParam || null,
+    poolAddress: data?.poolAddress ?? data?.smartMoneyConcentration.activeSwarm?.poolAddress ?? null,
+    maxLiveTrades: 40,
+  });
+
   useEffect(() => {
     setInputMint(mintParam);
   }, [mintParam]);
@@ -180,6 +188,25 @@ function TokenDetailClient() {
     () => (data ? data.ohlcv.map((bar) => bar.close).filter((v) => Number.isFinite(v)) : []),
     [data],
   );
+
+  const liveTokenPrice = mintParam ? stream.livePrices[mintParam] ?? null : null;
+  const effectivePriceUsd = liveTokenPrice?.priceUsd ?? data?.priceUsd ?? null;
+
+  const mergedTokenTrades = useMemo<ReadonlyArray<TapeTradeRow>>(() => {
+    const base = data?.smartMoneyConcentration.recentSmartTrades ?? [];
+    const liveForMint = stream.liveTrades.filter((t) => t.tokenMint === mintParam);
+    if (liveForMint.length === 0) return base;
+    const seen = new Set<string>();
+    const out: TapeTradeRow[] = [];
+    for (const row of [...liveForMint, ...base]) {
+      const key = `${row.txHash}:${row.kind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(row);
+      if (out.length >= 30) break;
+    }
+    return out;
+  }, [data, stream.liveTrades, mintParam]);
 
   if (!mintParam) {
     return (
@@ -395,8 +422,28 @@ function TokenDetailClient() {
                 }}
               >
                 <div style={{ textAlign: "right" }}>
-                  <div className="kpi-value">{formatUsd(data.priceUsd)}</div>
-                  {ohlcvDeltaPct !== null ? (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    {stream.status === "live" ? (
+                      <span
+                        className="stream-live-pill stream-live-pill-live"
+                        title="Real-time CoinGecko OnchainSimpleTokenPrice WebSocket"
+                      >
+                        <span className="stream-live-dot" aria-hidden="true" />
+                        LIVE
+                      </span>
+                    ) : null}
+                    <div className="kpi-value">{formatUsd(effectivePriceUsd)}</div>
+                  </div>
+                  {liveTokenPrice?.priceChangePct24h !== null &&
+                  liveTokenPrice?.priceChangePct24h !== undefined ? (
+                    <div
+                      className={`mono num ${liveTokenPrice.priceChangePct24h >= 0 ? "text-long" : "text-short"}`}
+                      style={{ fontSize: "var(--text-sm)" }}
+                    >
+                      {liveTokenPrice.priceChangePct24h >= 0 ? "+" : ""}
+                      {liveTokenPrice.priceChangePct24h.toFixed(2)}% (24h live)
+                    </div>
+                  ) : ohlcvDeltaPct !== null ? (
                     <div
                       className={`mono num ${ohlcvDeltaPct >= 0 ? "text-long" : "text-short"}`}
                       style={{ fontSize: "var(--text-sm)" }}
@@ -511,7 +558,7 @@ function TokenDetailClient() {
               </div>
             )}
 
-            {smartMoneyConcentration.recentSmartTrades.length === 0 ? (
+            {mergedTokenTrades.length === 0 ? (
               <div className="empty-state">No recent tracked smart-money fills for this token.</div>
             ) : (
               <div className="data-table-wrap">
@@ -527,7 +574,7 @@ function TokenDetailClient() {
                     </tr>
                   </thead>
                   <tbody>
-                    {smartMoneyConcentration.recentSmartTrades.map((t) => (
+                    {mergedTokenTrades.map((t) => (
                       <tr key={t.id}>
                         <td>
                           <DirectionBadge direction={t.kind} />
@@ -657,7 +704,7 @@ function TokenDetailClient() {
             key={data.mint}
             tokenMint={data.mint}
             symbol={data.symbol}
-            priceUsd={data.priceUsd}
+            priceUsd={effectivePriceUsd}
             initialAssessment={copyGuard}
             showAgentDisclosure
           />

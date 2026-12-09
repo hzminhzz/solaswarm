@@ -1,45 +1,21 @@
 /// <reference types="@cloudflare/workers-types" />
-import { SwarmFormationStore } from "@solaswarm/swarm-machine";
-import { Effect, Layer, ManagedRuntime } from "effect";
-import { HttpRouter, HttpServer } from "effect/http";
-import { makeAppLayer } from "./app.ts";
-import { AppConfig } from "./config.ts";
+import { Effect } from "effect";
 import {
   buildWorkerConfig,
   SolaSwarmCoordinatorDO,
   type WorkerEnv,
 } from "./coordinator-do.ts";
-import { makeNeonHttpSqlClient } from "./neon-sql.ts";
 import {
-  acquireNeonWorkerLock,
-  makeCoinGeckoCreditGateLayer,
-  makeNeonPersistenceRuntime,
-  releaseNeonWorkerLock,
-} from "./persistence.ts";
-import { makeSharedRateLimiter, RateLimiter } from "./rate-limit.ts";
-import { CoinGeckoClient } from "./services/coingecko.ts";
-import { JupiterClient } from "./services/jupiter.ts";
-import { SolanaRpcClient } from "./services/solana-rpc.ts";
+  buildNeonWorkerRuntimeFromConfig,
+  ISOLATE_RATE_LIMITER,
+  type NeonWorkerRuntime,
+} from "./neon-runtime.ts";
+import { makeNeonHttpSqlClient, type NeonSqlClient } from "./neon-sql.ts";
+import { acquireNeonWorkerLock, releaseNeonWorkerLock } from "./persistence.ts";
+import { extractClientIp } from "./rate-limit.ts";
 import { SwarmEngine } from "./services/swarm-engine.ts";
-import { makeSharedSingleFlight, SingleFlight } from "./single-flight.ts";
 
 export { SolaSwarmCoordinatorDO };
-
-// Module-level Worker isolate singletons so 15s Neon read-cache refreshes do NOT wipe rate-limit or single-flight state
-const ISOLATE_RATE_LIMITER_LAYER = Layer.succeed(RateLimiter, makeSharedRateLimiter());
-const ISOLATE_SINGLE_FLIGHT_LAYER = Layer.succeed(SingleFlight, makeSharedSingleFlight());
-
-type NeonSqlClient = ReturnType<typeof makeNeonHttpSqlClient>;
-
-interface NeonWorkerRuntime {
-  readonly handler: (request: Request) => Promise<Response>;
-  readonly engineRuntime: ManagedRuntime.ManagedRuntime<SwarmEngine, never>;
-  readonly flushPendingCredits: () => Effect.Effect<void>;
-  readonly flushPendingWrites: () => Effect.Effect<void>;
-  readonly sqlClient: NeonSqlClient;
-  readonly alarmIntervalMs: number;
-  readonly dispose: () => Promise<void>;
-}
 
 const READ_CACHE_TTL_MS = 15_000;
 const CRON_LOCK_NAME = "cron_tick";
@@ -79,75 +55,48 @@ function buildNeonWorkerRuntime(
   existingSqlClient?: NeonSqlClient,
 ): NeonWorkerRuntime {
   const cfg = buildWorkerConfig(env);
-  const sqlClient = existingSqlClient ?? makeNeonHttpSqlClient(env.NEON_DATABASE_URL!.trim());
-  const neonPersistence = makeNeonPersistenceRuntime(sqlClient, {
+  return buildNeonWorkerRuntimeFromConfig(
+    cfg,
+    env.NEON_DATABASE_URL!.trim(),
     flushCreditsImmediately,
-  });
-
-  const configLayer = Layer.succeed(AppConfig, cfg);
-  const persistenceLayer = neonPersistence.layer;
-  const creditGateLayer = makeCoinGeckoCreditGateLayer().pipe(
-    Layer.provide(Layer.mergeAll(persistenceLayer, configLayer)),
+    existingSqlClient,
   );
-  const coinGeckoLayer = CoinGeckoClient.layer.pipe(
-    Layer.provide(Layer.mergeAll(configLayer, creditGateLayer)),
-  );
-  const jupiterLayer = JupiterClient.layer.pipe(Layer.provide(configLayer));
-  const solanaRpcLayer = SolanaRpcClient.layer.pipe(Layer.provide(configLayer));
-
-  const swarmEngineLayer = SwarmEngine.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        configLayer,
-        coinGeckoLayer,
-        jupiterLayer,
-        solanaRpcLayer,
-        SwarmFormationStore.layer,
-        persistenceLayer,
-        ISOLATE_SINGLE_FLIGHT_LAYER,
-      ),
-    ),
-  );
-
-  const memoMap = Layer.makeMemoMapUnsafe();
-  const engineRuntime = ManagedRuntime.make(swarmEngineLayer, { memoMap });
-
-  const appLayer = makeAppLayer(cfg.corsOrigins, {
-    appConfig: configLayer,
-    persistence: persistenceLayer,
-    swarmEngine: swarmEngineLayer,
-    rateLimiter: ISOLATE_RATE_LIMITER_LAYER,
-    singleFlight: ISOLATE_SINGLE_FLIGHT_LAYER,
-    coinGecko: coinGeckoLayer,
-    jupiter: jupiterLayer,
-    solanaRpc: solanaRpcLayer,
-  }).pipe(Layer.provide(HttpServer.layerServices));
-
-  const { handler: rawHandler, dispose: disposeWebHandler } = HttpRouter.toWebHandler(appLayer, {
-    memoMap,
-    disableLogger: true,
-  });
-
-  const handler = (request: Request): Promise<Response> =>
-    rawHandler(request as unknown as globalThis.Request) as unknown as Promise<Response>;
-
-  const dispose = async (): Promise<void> => {
-    await Promise.allSettled([disposeWebHandler(), engineRuntime.dispose()]);
-  };
-
-  return {
-    handler,
-    engineRuntime,
-    flushPendingCredits: neonPersistence.flushPendingCredits,
-    flushPendingWrites: neonPersistence.flushPendingWrites,
-    sqlClient,
-    alarmIntervalMs: cfg.alarmIntervalMs,
-    dispose,
-  };
 }
 
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/v1/stream/trades" || url.pathname === "/v1/stream/status") {
+      if (request.method !== "OPTIONS") {
+        const headersObj: Record<string, string | undefined> = {};
+        request.headers.forEach((value, key) => {
+          headersObj[key] = value;
+        });
+        const clientIp = extractClientIp(headersObj);
+        const rlExit = await Effect.runPromiseExit(ISOLATE_RATE_LIMITER.check("general", clientIp));
+        if (rlExit._tag === "Failure") {
+          return new Response(
+            JSON.stringify({
+              error: "rate_limit_exceeded",
+              message: "Rate limit exceeded on live stream endpoint.",
+              retryAfterSeconds: 60,
+            }),
+            {
+              status: 429,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+                "Retry-After": "60",
+              },
+            },
+          );
+        }
+      }
+      const id = env.COORDINATOR.idFromName("global");
+      const stub = env.COORDINATOR.get(id);
+      return stub.fetch(request);
+    }
+
     if (!env.NEON_DATABASE_URL || env.NEON_DATABASE_URL.trim().length === 0) {
       const id = env.COORDINATOR.idFromName("global");
       const stub = env.COORDINATOR.get(id);

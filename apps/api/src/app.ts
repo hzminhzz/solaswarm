@@ -1254,6 +1254,65 @@ const SolaSwarmRoutes = HttpRouter.addAll([
       }),
     ),
   ),
+
+  // 20. GET /v1/search
+  HttpRouter.route("GET", "/v1/search", (request) =>
+    handleRoute(
+      Effect.gen(function* () {
+        yield* enforceRateLimit(request, "general");
+        const params = parseSearchParams(request);
+        const rawQ = (params.get("q") ?? "").trim();
+        if (rawQ.length === 0 || rawQ.length > 64) {
+          return yield* Effect.fail(
+            new HttpBadRequestError({
+              message: "q query parameter must be between 1 and 64 characters.",
+            }),
+          );
+        }
+        let limit = 10;
+        const rawLimit = params.get("limit");
+        if (rawLimit !== null && rawLimit.trim().length > 0) {
+          const parsed = Number(rawLimit);
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 20) {
+            return yield* Effect.fail(
+              new HttpBadRequestError({
+                message: "limit query parameter must be an integer between 1 and 20.",
+              }),
+            );
+          }
+          limit = parsed;
+        }
+        const engine = yield* SwarmEngine;
+        const body = yield* engine.search(rawQ, limit);
+        return HttpServerResponse.jsonUnsafe(body, {
+          status: 200,
+          headers: { "Cache-Control": "public, max-age=15" },
+        });
+      }),
+    ),
+  ),
+
+  // 21. GET /v1/stream/trades (non-WebSocket fallback; Cloudflare Worker routes WS upgrades to SolaSwarmCoordinatorDO)
+  HttpRouter.route("GET", "/v1/stream/trades", (request) =>
+    handleRoute(
+      Effect.gen(function* () {
+        yield* enforceRateLimit(request, "general");
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: "upgrade_required",
+            message: "WebSocket upgrade required on /v1/stream/trades.",
+          },
+          {
+            status: 426,
+            headers: {
+              "Cache-Control": "no-store",
+              Upgrade: "websocket",
+            },
+          },
+        );
+      }),
+    ),
+  ),
 ]);
 
 // ---------------------------------------------------------------------------

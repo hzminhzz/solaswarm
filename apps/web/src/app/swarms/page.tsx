@@ -22,6 +22,7 @@ import {
 } from "@/lib/api";
 import type { SwarmFormationRow, SwarmsResponse } from "@/lib/types";
 import { useFreshness } from "@/lib/use-freshness";
+import { useTradeStream } from "@/lib/use-trade-stream";
 
 type SwarmFilter = "all" | "active" | "confirmed" | "resolved";
 
@@ -32,6 +33,7 @@ function formatEntryMicroUsd(microUsd: number): string {
 
 export default function SwarmsPage() {
   const { snapshotSeq } = useFreshness();
+  const stream = useTradeStream({ enabled: true, maxLiveTrades: 30 });
   const [data, setData] = useState<SwarmsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -52,17 +54,33 @@ export default function SwarmsPage() {
 
   useEffect(() => {
     void load();
-  }, [load, snapshotSeq]);
+  }, [load, snapshotSeq, stream.swarmUpdateSeq]);
 
   const allSwarms = useMemo<ReadonlyArray<SwarmFormationRow>>(() => {
     if (!data) return [];
     const byKey = new Map<string, SwarmFormationRow>();
-    for (const s of data.active) byKey.set(s.formationKey, s);
+    const enrich = (s: SwarmFormationRow): SwarmFormationRow => {
+      const liveTick = stream.livePrices[s.tokenMint];
+      const liveSwarm = stream.swarmUpdates[s.formationKey];
+      if (!liveTick && !liveSwarm) return s;
+      return {
+        ...s,
+        ...(liveSwarm
+          ? {
+              phase: liveSwarm.phase,
+              independentClusters: liveSwarm.independentClusters,
+              updatedAt: liveSwarm.updatedAt,
+            }
+          : {}),
+        currentPriceUsd: liveTick?.priceUsd ?? liveSwarm?.currentPriceUsd ?? s.currentPriceUsd,
+      };
+    };
+    for (const s of data.active) byKey.set(s.formationKey, enrich(s));
     for (const s of data.recent) {
-      if (!byKey.has(s.formationKey)) byKey.set(s.formationKey, s);
+      if (!byKey.has(s.formationKey)) byKey.set(s.formationKey, enrich(s));
     }
     return Array.from(byKey.values());
-  }, [data]);
+  }, [data, stream.livePrices, stream.swarmUpdates]);
 
   const filteredSwarms = useMemo(() => {
     switch (filter) {
@@ -130,9 +148,24 @@ export default function SwarmsPage() {
               round-trip impact, and clean Token-2022 extensions.
             </p>
           </div>
-          <Link href="/proof-wall" className="text-link">
-            Proof Wall receipts →
-          </Link>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span
+              className={`stream-live-pill ${
+                stream.status === "live"
+                  ? "stream-live-pill-live"
+                  : stream.status === "reconnecting" || stream.status === "connecting"
+                    ? "stream-live-pill-reconnecting"
+                    : "stream-live-pill-offline"
+              }`}
+              title="Real-time price & swarm convergence stream"
+            >
+              <span className="stream-live-dot" aria-hidden="true" />
+              {stream.status === "live" ? "LIVE WS" : "Connecting WS…"}
+            </span>
+            <Link href="/proof-wall" className="text-link">
+              Proof Wall receipts →
+            </Link>
+          </div>
         </div>
 
         <div className="tab-strip" role="group" aria-label="Swarm phase filter">

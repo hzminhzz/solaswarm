@@ -400,6 +400,7 @@ export interface TokenDetailResponse {
   readonly mint: string;
   readonly symbol: string;
   readonly name: string | null;
+  readonly poolAddress?: string | null;
   readonly imageUrl: string | null;
   readonly coingeckoCoinId: string | null;
   readonly priceUsd: number | null;
@@ -890,6 +891,54 @@ export type SeedWalletSnapshotRow = Omit<
   readonly unpricedHeldCostUsd?: number;
   readonly measuredHoldSec?: number | null;
 };
+
+export interface SearchTokenHit {
+  readonly mint: string;
+  readonly symbol: string;
+  readonly name: string | null;
+  readonly assetClass: AssetClass;
+  readonly priceUsd: number | null;
+  readonly reserveInUsd: number | null;
+  readonly volume24hUsd: number | null;
+  readonly poolAddress: string | null;
+  readonly dexId: string | null;
+  readonly copyGuardVerdict: CopyGuardVerdict | null;
+  readonly source: "local" | "coingecko";
+}
+
+export interface SearchWalletHit {
+  readonly walletAddress: string;
+  readonly label: string | null;
+  readonly tier: WalletTier;
+  readonly proven: boolean;
+  readonly epistemicVerdict: ApiEpistemicVerdict;
+  readonly skillScore: number;
+  readonly realizedPnlUsd: number;
+  readonly ledgerCoverageBps: number;
+  readonly sourceTokenSymbol: string | null;
+  readonly origin: DataOrigin;
+}
+
+export interface SearchResponse {
+  readonly query: string;
+  readonly exactAddressKind: "token" | "wallet" | "unknown" | null;
+  readonly tokens: ReadonlyArray<SearchTokenHit>;
+  readonly wallets: ReadonlyArray<SearchWalletHit>;
+  readonly usedCoinGeckoFallback: boolean;
+  readonly provenance: ProvenanceMeta;
+}
+
+export interface StreamPriceTick {
+  readonly mint: string;
+  readonly symbol: string | null;
+  readonly priceUsd: number;
+  readonly priceChangePct24h: number | null;
+  readonly marketCapUsd: number | null;
+  readonly volume24hUsd: number | null;
+  readonly reserveInUsd: number | null;
+  readonly poolAddress: string | null;
+  readonly ts: number;
+}
 
 export interface SolaSwarmSeedSnapshot {
   readonly generatedAt: string;

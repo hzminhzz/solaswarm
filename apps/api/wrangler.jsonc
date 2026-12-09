@@ -19,12 +19,12 @@
     }
   ],
   "triggers": {
-    "crons": ["*/15 * * * *"]
+    "crons": ["*/3 * * * *"]
   },
   "vars": {
     "JUPITER_API_BASE_URL": "https://lite-api.jup.ag",
     "JUPITER_MIN_SPACING_MS": "1150",
-    "ALARM_INTERVAL_MS": "900000",
+    "ALARM_INTERVAL_MS": "180000",
     "CORS_ORIGIN": "https://solaswarm.minhvh-coding.workers.dev,http://localhost:3000,http://127.0.0.1:3000"
   }
 }

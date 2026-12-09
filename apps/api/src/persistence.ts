@@ -1,4 +1,5 @@
 import type {
+  CopyGuardExecState,
   HorizonStatus,
   SwarmDirection,
   SwarmFormation,
@@ -7,6 +8,7 @@ import type {
 import { Context, Data, Effect, Layer, Ref } from "effect";
 import { AppConfig } from "./config.ts";
 import type {
+  ApiEpistemicVerdict,
   CopyGuardVerdict,
   DataOrigin,
   LeaderboardWalletRow,
@@ -81,6 +83,257 @@ export interface PersistedWalletRecord {
   readonly origin: DataOrigin;
   readonly discoveredAt: string;
   readonly updatedAt: string;
+}
+
+export const NEON_BOOTSTRAP_WALLET_LIMIT = 400;
+export const NEON_BOOTSTRAP_FUNDER_LIMIT = 400;
+export const COPYGUARD_EXEC_META_KEY = "copyguard_exec_state";
+
+export interface WalletAggregateStats {
+  readonly total: number;
+  readonly liveTotal: number;
+  readonly liveProven: number;
+  readonly seedTotal: number;
+  readonly seedProven: number;
+  readonly provenTotal: number;
+  readonly provenTierA: number;
+  readonly provenTierB: number;
+  readonly botsRejected: number;
+  readonly insufficientSampleRejected: number;
+  readonly negativePnlRejected: number;
+  readonly byVerdict: Readonly<Record<ApiEpistemicVerdict, number>>;
+  readonly hydratedCapped: boolean;
+}
+
+export interface CopyGuardExecTransitionInput {
+  readonly nextState: CopyGuardExecState;
+  readonly auditDelta: number;
+  readonly refusalDelta: number;
+  readonly simDelta: number;
+  readonly updatedAt?: string;
+}
+
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function normalizeVerdictForStats(raw: unknown, proven: boolean): ApiEpistemicVerdict {
+  if (
+    raw === "ACTIVE_VERIFIED" ||
+    raw === "PARTIAL_OFF_DEX" ||
+    raw === "UNMEASURED" ||
+    raw === "BOT_OR_ARB" ||
+    raw === "FAIL"
+  ) {
+    return raw === "ACTIVE_VERIFIED" && !proven ? "UNMEASURED" : raw;
+  }
+  return proven ? "ACTIVE_VERIFIED" : "UNMEASURED";
+}
+
+function isBotClassification(
+  verdict: ApiEpistemicVerdict,
+  isMarketMakerOrArb: boolean,
+  leakArchetype: string,
+): boolean {
+  if (verdict === "ACTIVE_VERIFIED" || verdict === "PARTIAL_OFF_DEX") {
+    return false;
+  }
+  return (
+    verdict === "BOT_OR_ARB" ||
+    isMarketMakerOrArb ||
+    leakArchetype === "market_maker_or_arb_bot" ||
+    leakArchetype === "mev_or_anomalous_flow"
+  );
+}
+
+function makeEmptyWalletAggregateStats(hydratedCapped: boolean): WalletAggregateStats {
+  return {
+    total: 0,
+    liveTotal: 0,
+    liveProven: 0,
+    seedTotal: 0,
+    seedProven: 0,
+    provenTotal: 0,
+    provenTierA: 0,
+    provenTierB: 0,
+    botsRejected: 0,
+    insufficientSampleRejected: 0,
+    negativePnlRejected: 0,
+    byVerdict: {
+      ACTIVE_VERIFIED: 0,
+      PARTIAL_OFF_DEX: 0,
+      UNMEASURED: 0,
+      BOT_OR_ARB: 0,
+      FAIL: 0,
+    },
+    hydratedCapped,
+  };
+}
+
+function applyStatsBucketDelta(
+  stats: WalletAggregateStats,
+  bucket: {
+    readonly origin: DataOrigin;
+    readonly verdict: ApiEpistemicVerdict;
+    readonly proven: boolean;
+    readonly tier: string;
+    readonly isMarketMakerOrArb: boolean;
+    readonly leakArchetype: string;
+  },
+  delta: number,
+): WalletAggregateStats {
+  const isProven = bucket.verdict === "ACTIVE_VERIFIED" && bucket.proven;
+  const isBot =
+    !isProven &&
+    isBotClassification(bucket.verdict, bucket.isMarketMakerOrArb, bucket.leakArchetype);
+  const isInsuff =
+    !isProven &&
+    !isBot &&
+    (bucket.verdict === "PARTIAL_OFF_DEX" ||
+      bucket.verdict === "UNMEASURED" ||
+      bucket.leakArchetype === "insufficient_sample");
+  const isNeg = !isProven && !isBot && !isInsuff;
+  const clamp = (n: number) => Math.max(0, n);
+  return {
+    total: clamp(stats.total + delta),
+    liveTotal: clamp(stats.liveTotal + (bucket.origin === "live" ? delta : 0)),
+    liveProven: clamp(stats.liveProven + (bucket.origin === "live" && isProven ? delta : 0)),
+    seedTotal: clamp(stats.seedTotal + (bucket.origin === "seed" ? delta : 0)),
+    seedProven: clamp(stats.seedProven + (bucket.origin === "seed" && isProven ? delta : 0)),
+    provenTotal: clamp(stats.provenTotal + (isProven ? delta : 0)),
+    provenTierA: clamp(stats.provenTierA + (isProven && bucket.tier === "A" ? delta : 0)),
+    provenTierB: clamp(stats.provenTierB + (isProven && bucket.tier === "B" ? delta : 0)),
+    botsRejected: clamp(stats.botsRejected + (isBot ? delta : 0)),
+    insufficientSampleRejected: clamp(stats.insufficientSampleRejected + (isInsuff ? delta : 0)),
+    negativePnlRejected: clamp(stats.negativePnlRejected + (isNeg ? delta : 0)),
+    byVerdict: {
+      ...stats.byVerdict,
+      [bucket.verdict]: clamp(stats.byVerdict[bucket.verdict] + delta),
+    },
+    hydratedCapped: stats.hydratedCapped,
+  };
+}
+
+function recordToStatsBucket(record: PersistedWalletRecord) {
+  const w = record.wallet;
+  const verdict = normalizeVerdictForStats(w.epistemicVerdict, Boolean(w.proven));
+  const proven = verdict === "ACTIVE_VERIFIED" && Boolean(w.proven);
+  return {
+    origin: record.origin,
+    verdict,
+    proven,
+    tier: w.tier ?? "C",
+    isMarketMakerOrArb: Boolean(w.isMarketMakerOrArb),
+    leakArchetype: w.leakArchetype ?? "",
+  };
+}
+
+function computeWalletStatsFromRecords(
+  records: Iterable<PersistedWalletRecord>,
+  hydratedCapped: boolean,
+): WalletAggregateStats {
+  let acc = makeEmptyWalletAggregateStats(hydratedCapped);
+  for (const record of records) {
+    acc = applyStatsBucketDelta(acc, recordToStatsBucket(record), 1);
+  }
+  return acc;
+}
+
+function matchWalletRecordQuery(record: PersistedWalletRecord, qLower: string): boolean {
+  const w = record.wallet;
+  if (w.walletAddress.toLowerCase().includes(qLower)) return true;
+  if (typeof w.label === "string" && w.label.toLowerCase().includes(qLower)) return true;
+  if (
+    typeof w.sourceTokenSymbol === "string" &&
+    w.sourceTokenSymbol.toLowerCase().includes(qLower)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sortWalletSearchMatches(
+  records: ReadonlyArray<PersistedWalletRecord>,
+  exactQuery: string,
+  limit: number,
+): ReadonlyArray<PersistedWalletRecord> {
+  return [...records]
+    .sort((a, b) => {
+      const exactA = a.wallet.walletAddress === exactQuery ? 1 : 0;
+      const exactB = b.wallet.walletAddress === exactQuery ? 1 : 0;
+      if (exactB !== exactA) return exactB - exactA;
+      const provA = a.wallet.proven ? 1 : 0;
+      const provB = b.wallet.proven ? 1 : 0;
+      if (provB !== provA) return provB - provA;
+      if (b.wallet.skillScore !== a.wallet.skillScore) {
+        return b.wallet.skillScore - a.wallet.skillScore;
+      }
+      if (b.wallet.realizedPnlUsd !== a.wallet.realizedPnlUsd) {
+        return b.wallet.realizedPnlUsd - a.wallet.realizedPnlUsd;
+      }
+      return a.wallet.walletAddress.localeCompare(b.wallet.walletAddress);
+    })
+    .slice(0, limit);
+}
+
+function mergeMonotonicCopyGuardExecState(
+  prev: Partial<CopyGuardExecState> | null | undefined,
+  input: CopyGuardExecTransitionInput,
+): CopyGuardExecState {
+  const prevAudit =
+    typeof prev?.auditCount === "number" && Number.isFinite(prev.auditCount) && prev.auditCount >= 0
+      ? Math.trunc(prev.auditCount)
+      : 0;
+  const prevRefusal =
+    typeof prev?.blockedRefusalCount === "number" &&
+    Number.isFinite(prev.blockedRefusalCount) &&
+    prev.blockedRefusalCount >= 0
+      ? Math.trunc(prev.blockedRefusalCount)
+      : 0;
+  const prevSim =
+    typeof prev?.simExecutionCount === "number" &&
+    Number.isFinite(prev.simExecutionCount) &&
+    prev.simExecutionCount >= 0
+      ? Math.trunc(prev.simExecutionCount)
+      : 0;
+
+  return {
+    verdict: input.nextState.verdict,
+    sellBlocked: input.nextState.sellBlocked,
+    lastSide: input.nextState.lastSide,
+    lastSettlement: input.nextState.lastSettlement,
+    platformFeeBps: input.nextState.platformFeeBps,
+    feeAccountMatched: input.nextState.feeAccountMatched,
+    canExecute: input.nextState.canExecute,
+    txBuilt: input.nextState.txBuilt,
+    auditCount: Math.max(
+      prevAudit + Math.max(0, Math.trunc(input.auditDelta)),
+      input.nextState.auditCount,
+    ),
+    b2bAuditCoingeckoCredits: 0,
+    blockedRefusalCount: Math.max(
+      prevRefusal + Math.max(0, Math.trunc(input.refusalDelta)),
+      input.nextState.blockedRefusalCount,
+    ),
+    simExecutionCount: Math.max(
+      prevSim + Math.max(0, Math.trunc(input.simDelta)),
+      input.nextState.simExecutionCount,
+    ),
+  };
+}
+
+function parseNeonWalletRow(raw: Record<string, unknown>): PersistedWalletRecord | null {
+  const parsedWallet = parseJsonObjectColumn<LeaderboardWalletRow>(raw.payload_json);
+  if (!parsedWallet) return null;
+  const address = asString(raw.wallet_address) || parsedWallet.walletAddress;
+  if (!address) return null;
+  const origin: DataOrigin = asString(raw.origin, "seed") === "live" ? "live" : "seed";
+  return {
+    wallet: { ...parsedWallet, walletAddress: address, origin },
+    origin,
+    discoveredAt: asString(raw.discovered_at),
+    updatedAt: asString(raw.updated_at),
+  };
 }
 
 export type TokenFlowBucket = "proven" | "bot";
@@ -245,8 +498,23 @@ export interface SwarmPersistenceShape {
   readonly getCreditUsage: (dayUtc?: string) => Effect.Effect<CreditUsageSummary>;
   readonly upsertWallets: (rows: ReadonlyArray<PersistedWalletRecord>) => Effect.Effect<void>;
   readonly listWallets: () => Effect.Effect<ReadonlyArray<PersistedWalletRecord>>;
+  readonly getWalletStats?: () => Effect.Effect<WalletAggregateStats | null>;
+  readonly getWalletByAddress?: (
+    walletAddress: string,
+  ) => Effect.Effect<PersistedWalletRecord | null>;
+  readonly getWalletsByAddresses?: (
+    addresses: ReadonlyArray<string>,
+  ) => Effect.Effect<ReadonlyMap<string, PersistedWalletRecord>>;
+  readonly searchWallets?: (
+    query: string,
+    limit?: number,
+  ) => Effect.Effect<ReadonlyArray<PersistedWalletRecord>>;
   readonly getMeta: <T>(key: string) => Effect.Effect<T | null>;
   readonly setMeta: (key: string, value: unknown, updatedAt?: string) => Effect.Effect<void>;
+  readonly refreshMeta?: <T>(key: string) => Effect.Effect<T | null>;
+  readonly persistCopyGuardExecTransition?: (
+    input: CopyGuardExecTransitionInput,
+  ) => Effect.Effect<CopyGuardExecState>;
   readonly recordTokenFlows: (
     rows: ReadonlyArray<PersistedTokenFlowRow>,
     maxRows?: number,
@@ -1388,6 +1656,70 @@ export class SwarmPersistence extends Context.Service<
             );
           });
 
+      const getWalletStats: NonNullable<SwarmPersistenceShape["getWalletStats"]> = () =>
+        Ref.get(walletsRef).pipe(
+          Effect.map((m) => computeWalletStatsFromRecords(m.values(), false)),
+        );
+
+      const getWalletByAddress: NonNullable<SwarmPersistenceShape["getWalletByAddress"]> = (
+        walletAddress,
+      ) =>
+        Ref.get(walletsRef).pipe(
+          Effect.map((m) => {
+            const rec = m.get(walletAddress);
+            return rec ? { ...rec, wallet: { ...rec.wallet, origin: rec.origin } } : null;
+          }),
+        );
+
+      const getWalletsByAddresses: NonNullable<SwarmPersistenceShape["getWalletsByAddresses"]> = (
+        addresses,
+      ) =>
+        Ref.get(walletsRef).pipe(
+          Effect.map((m) => {
+            const out = new Map<string, PersistedWalletRecord>();
+            for (const addr of addresses) {
+              const rec = m.get(addr);
+              if (rec) {
+                out.set(addr, { ...rec, wallet: { ...rec.wallet, origin: rec.origin } });
+              }
+            }
+            return out;
+          }),
+        );
+
+      const searchWallets: NonNullable<SwarmPersistenceShape["searchWallets"]> = (
+        query,
+        limit = 10,
+      ) =>
+        Ref.get(walletsRef).pipe(
+          Effect.map((m) => {
+            const cleaned = query.trim();
+            if (cleaned.length === 0) return [];
+            const qLower = cleaned.toLowerCase();
+            const clamped = Math.min(50, Math.max(1, Math.trunc(limit)));
+            const matches: PersistedWalletRecord[] = [];
+            for (const rec of m.values()) {
+              if (matchWalletRecordQuery(rec, qLower)) {
+                matches.push({ ...rec, wallet: { ...rec.wallet, origin: rec.origin } });
+              }
+            }
+            return sortWalletSearchMatches(matches, cleaned, clamped);
+          }),
+        );
+
+      const refreshMeta: NonNullable<SwarmPersistenceShape["refreshMeta"]> = <T>(key: string) =>
+        getMeta<T>(key);
+
+      const persistCopyGuardExecTransition: NonNullable<
+        SwarmPersistenceShape["persistCopyGuardExecTransition"]
+      > = (input) =>
+        Effect.gen(function* () {
+          const prev = yield* getMeta<Partial<CopyGuardExecState>>(COPYGUARD_EXEC_META_KEY);
+          const merged = mergeMonotonicCopyGuardExecState(prev, input);
+          yield* setMeta(COPYGUARD_EXEC_META_KEY, merged, input.updatedAt);
+          return merged;
+        });
+
       return SwarmPersistence.of({
         listProofWall,
         insertProofWallEntry,
@@ -1405,8 +1737,14 @@ export class SwarmPersistence extends Context.Service<
         getCreditUsage,
         upsertWallets,
         listWallets,
+        getWalletStats,
+        getWalletByAddress,
+        getWalletsByAddresses,
+        searchWallets,
         getMeta,
         setMeta,
+        refreshMeta,
+        persistCopyGuardExecTransition,
         recordTokenFlows,
         listTokenFlows,
         listPitCrucibleObservations,
@@ -2288,6 +2626,84 @@ export class SwarmPersistence extends Context.Service<
               }),
           });
 
+      const getWalletStatsSqlite: NonNullable<SwarmPersistenceShape["getWalletStats"]> = () =>
+        listWallets().pipe(Effect.map((rows) => computeWalletStatsFromRecords(rows, false)));
+
+      const getWalletByAddressSqlite: NonNullable<SwarmPersistenceShape["getWalletByAddress"]> = (
+        walletAddress,
+      ) =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec("SELECT * FROM wallets WHERE wallet_address = ? LIMIT 1", walletAddress)
+            .toArray();
+          if (rows.length === 0) return null;
+          const raw = rows[0]!;
+          const parsedWallet = safeJsonParse<LeaderboardWalletRow | null>(raw.payload_json, null);
+          if (!parsedWallet) return null;
+          const origin: DataOrigin = asString(raw.origin, "seed") === "live" ? "live" : "seed";
+          return {
+            wallet: { ...parsedWallet, origin },
+            origin,
+            discoveredAt: asString(raw.discovered_at),
+            updatedAt: asString(raw.updated_at),
+          };
+        });
+
+      const getWalletsByAddressesSqlite: NonNullable<
+        SwarmPersistenceShape["getWalletsByAddresses"]
+      > = (addresses) =>
+        Effect.sync(() => {
+          const out = new Map<string, PersistedWalletRecord>();
+          const unique = [...new Set(addresses.filter((a) => a.trim().length > 0))];
+          if (unique.length === 0) return out;
+          const placeholders = unique.map(() => "?").join(", ");
+          const rows = sql
+            .exec(`SELECT * FROM wallets WHERE wallet_address IN (${placeholders})`, ...unique)
+            .toArray();
+          for (const raw of rows) {
+            const parsedWallet = safeJsonParse<LeaderboardWalletRow | null>(raw.payload_json, null);
+            if (!parsedWallet) continue;
+            const addr = asString(raw.wallet_address) || parsedWallet.walletAddress;
+            const origin: DataOrigin = asString(raw.origin, "seed") === "live" ? "live" : "seed";
+            out.set(addr, {
+              wallet: { ...parsedWallet, walletAddress: addr, origin },
+              origin,
+              discoveredAt: asString(raw.discovered_at),
+              updatedAt: asString(raw.updated_at),
+            });
+          }
+          return out;
+        });
+
+      const searchWalletsSqlite: NonNullable<SwarmPersistenceShape["searchWallets"]> = (
+        query,
+        limit = 10,
+      ) =>
+        listWallets().pipe(
+          Effect.map((rows) => {
+            const cleaned = query.trim();
+            if (cleaned.length === 0) return [];
+            const qLower = cleaned.toLowerCase();
+            const clamped = Math.min(50, Math.max(1, Math.trunc(limit)));
+            const matches = rows.filter((rec) => matchWalletRecordQuery(rec, qLower));
+            return sortWalletSearchMatches(matches, cleaned, clamped);
+          }),
+        );
+
+      const refreshMetaSqlite: NonNullable<SwarmPersistenceShape["refreshMeta"]> = <T>(
+        key: string,
+      ) => getMeta<T>(key);
+
+      const persistCopyGuardExecTransitionSqlite: NonNullable<
+        SwarmPersistenceShape["persistCopyGuardExecTransition"]
+      > = (input) =>
+        Effect.gen(function* () {
+          const prev = yield* getMeta<Partial<CopyGuardExecState>>(COPYGUARD_EXEC_META_KEY);
+          const merged = mergeMonotonicCopyGuardExecState(prev, input);
+          yield* setMeta(COPYGUARD_EXEC_META_KEY, merged, input.updatedAt);
+          return merged;
+        });
+
       return SwarmPersistence.of({
         listProofWall,
         insertProofWallEntry,
@@ -2305,8 +2721,14 @@ export class SwarmPersistence extends Context.Service<
         getCreditUsage,
         upsertWallets,
         listWallets,
+        getWalletStats: getWalletStatsSqlite,
+        getWalletByAddress: getWalletByAddressSqlite,
+        getWalletsByAddresses: getWalletsByAddressesSqlite,
+        searchWallets: searchWalletsSqlite,
         getMeta,
         setMeta,
+        refreshMeta: refreshMetaSqlite,
+        persistCopyGuardExecTransition: persistCopyGuardExecTransitionSqlite,
         recordTokenFlows,
         listTokenFlows,
         listPitCrucibleObservations,
@@ -3206,8 +3628,81 @@ export function makeNeonPersistenceRuntime(
           { query: "SELECT formation_key, payload_json FROM swarm_formations ORDER BY updated_at DESC" },
           { query: "SELECT * FROM proof_wall_entries ORDER BY id ASC" },
           {
-            query:
-              "SELECT wallet_address, origin, payload_json, discovered_at, updated_at FROM wallets ORDER BY updated_at DESC",
+            query: `WITH active_rows AS (
+              SELECT wallet_address, origin, payload_json, discovered_at, updated_at
+              FROM wallets
+              WHERE epistemic_verdict = 'ACTIVE_VERIFIED' OR proven = TRUE OR origin = 'seed'
+            ),
+            other_rows AS (
+              SELECT wallet_address, origin, payload_json, discovered_at, updated_at
+              FROM wallets
+              WHERE NOT (epistemic_verdict = 'ACTIVE_VERIFIED' OR proven = TRUE OR origin = 'seed')
+              ORDER BY
+                CASE WHEN epistemic_verdict = 'PARTIAL_OFF_DEX' THEN 0 ELSE 1 END ASC,
+                updated_at DESC,
+                skill_score DESC
+              LIMIT GREATEST(0, ${NEON_BOOTSTRAP_WALLET_LIMIT} - (SELECT COUNT(*) FROM active_rows))
+            ),
+            hydrated AS (
+              SELECT
+                wallet_address,
+                origin,
+                payload_json,
+                discovered_at,
+                updated_at,
+                NULL::text AS agg_origin,
+                NULL::text AS agg_verdict,
+                NULL::boolean AS agg_proven,
+                NULL::text AS agg_tier,
+                NULL::boolean AS agg_is_mm,
+                NULL::text AS agg_leak,
+                NULL::bigint AS agg_count,
+                0 AS is_agg
+              FROM active_rows
+              UNION ALL
+              SELECT
+                wallet_address,
+                origin,
+                payload_json,
+                discovered_at,
+                updated_at,
+                NULL::text AS agg_origin,
+                NULL::text AS agg_verdict,
+                NULL::boolean AS agg_proven,
+                NULL::text AS agg_tier,
+                NULL::boolean AS agg_is_mm,
+                NULL::text AS agg_leak,
+                NULL::bigint AS agg_count,
+                0 AS is_agg
+              FROM other_rows
+            ),
+            agg AS (
+              SELECT
+                NULL::text AS wallet_address,
+                NULL::text AS origin,
+                NULL::jsonb AS payload_json,
+                NULL::text AS discovered_at,
+                NULL::text AS updated_at,
+                origin AS agg_origin,
+                epistemic_verdict AS agg_verdict,
+                proven AS agg_proven,
+                tier AS agg_tier,
+                CASE WHEN LOWER(COALESCE(payload_json->>'isMarketMakerOrArb', '')) = 'true' THEN TRUE ELSE FALSE END AS agg_is_mm,
+                COALESCE(payload_json->>'leakArchetype', '') AS agg_leak,
+                COUNT(*)::bigint AS agg_count,
+                1 AS is_agg
+              FROM wallets
+              GROUP BY
+                origin,
+                epistemic_verdict,
+                proven,
+                tier,
+                CASE WHEN LOWER(COALESCE(payload_json->>'isMarketMakerOrArb', '')) = 'true' THEN TRUE ELSE FALSE END,
+                COALESCE(payload_json->>'leakArchetype', '')
+            )
+            SELECT * FROM hydrated
+            UNION ALL
+            SELECT * FROM agg`,
           },
           { query: "SELECT meta_key, value_json FROM coordinator_meta" },
           {
@@ -3221,7 +3716,9 @@ export function makeNeonPersistenceRuntime(
               "SELECT day_utc, global_used, diagnose_used FROM coingecko_credit_usage WHERE day_utc = $1",
             params: [todayUtc],
           },
-          { query: "SELECT wallet_address, payload_json FROM funder_cache" },
+          {
+            query: `SELECT wallet_address, payload_json FROM funder_cache ORDER BY cached_at DESC LIMIT ${NEON_BOOTSTRAP_FUNDER_LIMIT}`,
+          },
           {
             query:
               "SELECT * FROM pit_crucible_observations ORDER BY t0_recorded_at DESC, observation_id ASC LIMIT 500",
@@ -3241,19 +3738,43 @@ export function makeNeonPersistenceRuntime(
       const initialProofWall: ProofWallRow[] = (bootstrapResults[1] ?? []).map(mapNeonProofWallRow);
 
       const initialWallets = new Map<string, PersistedWalletRecord>();
+      let sqlAggAcc = makeEmptyWalletAggregateStats(false);
+      let sawSqlAggRows = false;
       for (const raw of bootstrapResults[2] ?? []) {
-        const parsedWallet = parseJsonObjectColumn<LeaderboardWalletRow>(raw.payload_json);
-        if (!parsedWallet) continue;
-        const address = asString(raw.wallet_address) || parsedWallet.walletAddress;
-        if (!address) continue;
-        const origin: DataOrigin = asString(raw.origin, "seed") === "live" ? "live" : "seed";
-        initialWallets.set(address, {
-          wallet: { ...parsedWallet, walletAddress: address, origin },
-          origin,
-          discoveredAt: asString(raw.discovered_at),
-          updatedAt: asString(raw.updated_at),
-        });
+        if (Math.trunc(asNumber(raw.is_agg, 0)) === 1) {
+          sawSqlAggRows = true;
+          const cnt = Math.max(0, Math.trunc(asNumber(raw.agg_count, 0)));
+          if (cnt === 0) continue;
+          const aggOrigin: DataOrigin = asString(raw.agg_origin, "seed") === "live" ? "live" : "seed";
+          const aggProven =
+            raw.agg_proven === true || raw.agg_proven === "true" || raw.agg_proven === "t";
+          const aggVerdict = normalizeVerdictForStats(raw.agg_verdict, aggProven);
+          const aggTier = asString(raw.agg_tier, "C");
+          const aggIsMm =
+            raw.agg_is_mm === true || raw.agg_is_mm === "true" || raw.agg_is_mm === "t";
+          const aggLeak = asString(raw.agg_leak, "");
+          sqlAggAcc = applyStatsBucketDelta(
+            sqlAggAcc,
+            {
+              origin: aggOrigin,
+              verdict: aggVerdict,
+              proven: aggProven,
+              tier: aggTier,
+              isMarketMakerOrArb: aggIsMm,
+              leakArchetype: aggLeak,
+            },
+            cnt,
+          );
+          continue;
+        }
+        const rec = parseNeonWalletRow(raw);
+        if (!rec) continue;
+        initialWallets.set(rec.wallet.walletAddress, rec);
       }
+      const walletsHydratedCapped = sawSqlAggRows && sqlAggAcc.total > initialWallets.size;
+      const initialWalletStats: WalletAggregateStats | null = sawSqlAggRows
+        ? { ...sqlAggAcc, hydratedCapped: walletsHydratedCapped }
+        : null;
 
       const initialMeta = new Map<string, unknown>();
       for (const raw of bootstrapResults[3] ?? []) {
@@ -3294,13 +3815,15 @@ export function makeNeonPersistenceRuntime(
       }
 
       const initialFunderCache = new Map<string, FirstFunderResult>();
-      for (const raw of bootstrapResults[7] ?? []) {
+      const rawFunderRows = bootstrapResults[7] ?? [];
+      for (const raw of rawFunderRows) {
         const parsed = parseJsonObjectColumn<FirstFunderResult>(raw.payload_json);
         if (!parsed) continue;
         const address = asString(raw.wallet_address) || parsed.walletAddress;
         if (!address) continue;
         initialFunderCache.set(address, parsed);
       }
+      const funderCacheCapped = rawFunderRows.length >= NEON_BOOTSTRAP_FUNDER_LIMIT;
 
       const initialPitCrucible = new Map<string, PersistedPitCrucibleRow>();
       for (const raw of bootstrapResults[8] ?? []) {
@@ -3313,6 +3836,7 @@ export function makeNeonPersistenceRuntime(
       const formationsRef = yield* Ref.make(initialFormations);
       const proofWallRef = yield* Ref.make<ReadonlyArray<ProofWallRow>>(initialProofWall);
       const walletsRef = yield* Ref.make(initialWallets);
+      const walletStatsRef = yield* Ref.make<WalletAggregateStats | null>(initialWalletStats);
       const metaRef = yield* Ref.make(initialMeta);
       const provenFlowsRef = yield* Ref.make(initialProvenFlows);
       const botFlowsRef = yield* Ref.make(initialBotFlows);
@@ -3646,7 +4170,30 @@ export function makeNeonPersistenceRuntime(
         });
 
       const getFunderCache: SwarmPersistenceShape["getFunderCache"] = (walletAddress) =>
-        Ref.get(funderCacheRef).pipe(Effect.map((m) => m.get(walletAddress) ?? null));
+        Effect.gen(function* () {
+          const cached = (yield* Ref.get(funderCacheRef)).get(walletAddress);
+          if (cached !== undefined) {
+            return cached;
+          }
+          if (!funderCacheCapped) {
+            return null;
+          }
+          const rows = yield* Effect.promise(() =>
+            client.query(
+              "SELECT payload_json FROM funder_cache WHERE wallet_address = $1 LIMIT 1",
+              [walletAddress],
+            ),
+          );
+          if (rows.length === 0) return null;
+          const parsed = parseJsonObjectColumn<FirstFunderResult>(rows[0]!.payload_json);
+          if (!parsed) return null;
+          yield* Ref.update(funderCacheRef, (prev) => {
+            const next = new Map(prev);
+            next.set(walletAddress, parsed);
+            return next;
+          });
+          return parsed;
+        });
 
       const setFunderCache: SwarmPersistenceShape["setFunderCache"] = (result) =>
         Effect.gen(function* () {
@@ -3884,6 +4431,7 @@ export function makeNeonPersistenceRuntime(
             yield* Effect.promise(() => client.query(unnestQuery.query, unnestQuery.params));
           }
 
+          const prevWallets = yield* Ref.get(walletsRef);
           yield* Ref.update(walletsRef, (prev) => {
             const next = new Map(prev);
             for (const record of deduped) {
@@ -3900,6 +4448,23 @@ export function makeNeonPersistenceRuntime(
               });
             }
             return next;
+          });
+
+          yield* Ref.update(walletStatsRef, (prevStats) => {
+            if (prevStats === null) return null;
+            let nextStats = prevStats;
+            for (const record of deduped) {
+              const address = record.wallet.walletAddress;
+              const existing = prevWallets.get(address);
+              if (existing && existing.origin === "live" && record.origin === "seed") {
+                continue;
+              }
+              if (existing) {
+                nextStats = applyStatsBucketDelta(nextStats, recordToStatsBucket(existing), -1);
+              }
+              nextStats = applyStatsBucketDelta(nextStats, recordToStatsBucket(record), 1);
+            }
+            return nextStats;
           });
 
           if (batchWrites) {
@@ -4393,6 +4958,233 @@ export function makeNeonPersistenceRuntime(
           );
         };
 
+      const getWalletStatsNeon: NonNullable<SwarmPersistenceShape["getWalletStats"]> = () =>
+        Effect.gen(function* () {
+          const sqlStats = yield* Ref.get(walletStatsRef);
+          if (sqlStats !== null) {
+            return sqlStats;
+          }
+          const map = yield* Ref.get(walletsRef);
+          return computeWalletStatsFromRecords(map.values(), false);
+        });
+
+      const getWalletByAddressNeon: NonNullable<SwarmPersistenceShape["getWalletByAddress"]> = (
+        walletAddress,
+      ) =>
+        Effect.gen(function* () {
+          const cached = (yield* Ref.get(walletsRef)).get(walletAddress);
+          if (cached !== undefined) {
+            return { ...cached, wallet: { ...cached.wallet, origin: cached.origin } };
+          }
+          const sqlStats = yield* Ref.get(walletStatsRef);
+          if (!sqlStats?.hydratedCapped) {
+            return null;
+          }
+          const rows = yield* Effect.promise(() =>
+            client.query(
+              "SELECT wallet_address, origin, payload_json, discovered_at, updated_at FROM wallets WHERE wallet_address = $1 LIMIT 1",
+              [walletAddress],
+            ),
+          );
+          if (rows.length === 0) return null;
+          const rec = parseNeonWalletRow(rows[0]!);
+          if (!rec) return null;
+          yield* Ref.update(walletsRef, (prev) => {
+            const next = new Map(prev);
+            next.set(rec.wallet.walletAddress, rec);
+            return next;
+          });
+          return rec;
+        });
+
+      const getWalletsByAddressesNeon: NonNullable<
+        SwarmPersistenceShape["getWalletsByAddresses"]
+      > = (addresses) =>
+        Effect.gen(function* () {
+          const cachedMap = yield* Ref.get(walletsRef);
+          const out = new Map<string, PersistedWalletRecord>();
+          const missing: string[] = [];
+          const seen = new Set<string>();
+          for (const addr of addresses) {
+            const trimmed = addr.trim();
+            if (!trimmed || seen.has(trimmed)) continue;
+            seen.add(trimmed);
+            const cached = cachedMap.get(trimmed);
+            if (cached !== undefined) {
+              out.set(trimmed, { ...cached, wallet: { ...cached.wallet, origin: cached.origin } });
+            } else {
+              missing.push(trimmed);
+            }
+          }
+          const sqlStats = yield* Ref.get(walletStatsRef);
+          if (missing.length > 0 && sqlStats?.hydratedCapped) {
+            const rows = yield* Effect.promise(() =>
+              client.query(
+                "SELECT wallet_address, origin, payload_json, discovered_at, updated_at FROM wallets WHERE wallet_address = ANY($1::text[])",
+                [missing],
+              ),
+            );
+            for (const raw of rows) {
+              const rec = parseNeonWalletRow(raw);
+              if (rec) {
+                out.set(rec.wallet.walletAddress, rec);
+              }
+            }
+          }
+          return out;
+        });
+
+      const searchWalletsNeon: NonNullable<SwarmPersistenceShape["searchWallets"]> = (
+        query,
+        limit = 10,
+      ) =>
+        Effect.gen(function* () {
+          const cleaned = query.trim();
+          if (cleaned.length === 0) return [];
+          const clamped = Math.min(50, Math.max(1, Math.trunc(limit)));
+          const sqlStats = yield* Ref.get(walletStatsRef);
+          if (!sqlStats?.hydratedCapped) {
+            const map = yield* Ref.get(walletsRef);
+            const qLower = cleaned.toLowerCase();
+            const matches: PersistedWalletRecord[] = [];
+            for (const rec of map.values()) {
+              if (matchWalletRecordQuery(rec, qLower)) {
+                matches.push({ ...rec, wallet: { ...rec.wallet, origin: rec.origin } });
+              }
+            }
+            return sortWalletSearchMatches(matches, cleaned, clamped);
+          }
+
+          const likePattern = `%${escapeSqlLikePattern(cleaned)}%`;
+          const rows = yield* Effect.promise(() =>
+            client.query(
+              `SELECT wallet_address, origin, payload_json, discovered_at, updated_at
+               FROM wallets
+               WHERE wallet_address = $3
+                  OR wallet_address ILIKE $1 ESCAPE '\\'
+                  OR COALESCE(payload_json->>'label', '') ILIKE $1 ESCAPE '\\'
+                  OR COALESCE(payload_json->>'sourceTokenSymbol', '') ILIKE $1 ESCAPE '\\'
+               ORDER BY
+                 CASE WHEN wallet_address = $3 THEN 0 ELSE 1 END ASC,
+                 proven DESC,
+                 skill_score DESC,
+                 realized_pnl_usd DESC
+               LIMIT $2`,
+              [likePattern, clamped, cleaned],
+            ),
+          );
+          const out: PersistedWalletRecord[] = [];
+          for (const raw of rows) {
+            const rec = parseNeonWalletRow(raw);
+            if (rec) out.push(rec);
+          }
+          return out;
+        });
+
+      const refreshMetaNeon: NonNullable<SwarmPersistenceShape["refreshMeta"]> = <T>(
+        key: string,
+      ): Effect.Effect<T | null> =>
+        Effect.gen(function* () {
+          const rows = yield* Effect.promise(() =>
+            client.query("SELECT value_json FROM coordinator_meta WHERE meta_key = $1 LIMIT 1", [
+              key,
+            ]),
+          );
+          if (rows.length === 0) {
+            return null;
+          }
+          const parsed = parseJsonColumn<T>(rows[0]!.value_json);
+          if (parsed === undefined) {
+            return null;
+          }
+          yield* Ref.update(metaRef, (prev) => {
+            const next = new Map(prev);
+            next.set(key, parsed);
+            return next;
+          });
+          return parsed;
+        });
+
+      const persistCopyGuardExecTransitionNeon: NonNullable<
+        SwarmPersistenceShape["persistCopyGuardExecTransition"]
+      > = (input) =>
+        Effect.gen(function* () {
+          const updatedAt = input.updatedAt ?? new Date().toISOString();
+          const auditDelta = Math.max(0, Math.trunc(input.auditDelta));
+          const refusalDelta = Math.max(0, Math.trunc(input.refusalDelta));
+          const simDelta = Math.max(0, Math.trunc(input.simDelta));
+          const s = input.nextState;
+
+          if (batchWrites) {
+            const prev = yield* getMeta<Partial<CopyGuardExecState>>(COPYGUARD_EXEC_META_KEY);
+            const merged = mergeMonotonicCopyGuardExecState(prev, input);
+            yield* setMeta(COPYGUARD_EXEC_META_KEY, merged, updatedAt);
+            return merged;
+          }
+
+          const initialPayload: CopyGuardExecState = {
+            ...s,
+            b2bAuditCoingeckoCredits: 0,
+          };
+          const rows = yield* Effect.promise(() =>
+            client.query(
+              `INSERT INTO coordinator_meta (meta_key, value_json, updated_at)
+               VALUES ($1, $2::jsonb, $3)
+               ON CONFLICT (meta_key) DO UPDATE SET
+                 value_json = jsonb_build_object(
+                   'verdict', $4::text,
+                   'sellBlocked', $5::boolean,
+                   'lastSide', $6::text,
+                   'lastSettlement', $7::text,
+                   'platformFeeBps', $8::int,
+                   'feeAccountMatched', $9::boolean,
+                   'canExecute', $10::boolean,
+                   'txBuilt', $11::boolean,
+                   'auditCount', GREATEST(COALESCE((coordinator_meta.value_json->>'auditCount')::int, 0) + $12::int, $15::int),
+                   'b2bAuditCoingeckoCredits', 0,
+                   'blockedRefusalCount', GREATEST(COALESCE((coordinator_meta.value_json->>'blockedRefusalCount')::int, 0) + $13::int, $16::int),
+                   'simExecutionCount', GREATEST(COALESCE((coordinator_meta.value_json->>'simExecutionCount')::int, 0) + $14::int, $17::int)
+                 ),
+                 updated_at = EXCLUDED.updated_at
+               RETURNING value_json`,
+              [
+                COPYGUARD_EXEC_META_KEY,
+                JSON.stringify(initialPayload),
+                updatedAt,
+                s.verdict,
+                s.sellBlocked,
+                s.lastSide,
+                s.lastSettlement,
+                Math.trunc(s.platformFeeBps),
+                s.feeAccountMatched,
+                s.canExecute,
+                s.txBuilt,
+                auditDelta,
+                refusalDelta,
+                simDelta,
+                Math.trunc(s.auditCount),
+                Math.trunc(s.blockedRefusalCount),
+                Math.trunc(s.simExecutionCount),
+              ],
+            ),
+          );
+
+          const returned =
+            rows.length > 0
+              ? parseJsonObjectColumn<CopyGuardExecState>(rows[0]!.value_json)
+              : null;
+          const finalState: CopyGuardExecState = returned
+            ? { ...returned, b2bAuditCoingeckoCredits: 0 }
+            : initialPayload;
+
+          yield* Ref.update(metaRef, (prev) => {
+            const next = new Map(prev);
+            next.set(COPYGUARD_EXEC_META_KEY, finalState);
+            return next;
+          });
+          return finalState;
+        });
+
       return SwarmPersistence.of({
         listProofWall,
         insertProofWallEntry,
@@ -4410,8 +5202,14 @@ export function makeNeonPersistenceRuntime(
         getCreditUsage,
         upsertWallets,
         listWallets,
+        getWalletStats: getWalletStatsNeon,
+        getWalletByAddress: getWalletByAddressNeon,
+        getWalletsByAddresses: getWalletsByAddressesNeon,
+        searchWallets: searchWalletsNeon,
         getMeta,
         setMeta,
+        refreshMeta: refreshMetaNeon,
+        persistCopyGuardExecTransition: persistCopyGuardExecTransitionNeon,
         recordTokenFlows,
         listTokenFlows,
         listPitCrucibleObservations,

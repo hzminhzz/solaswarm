@@ -2386,6 +2386,222 @@ select {
 }
 
 /* =========================================================================
+   Global Search Bar & Command Palette (NavBar)
+   ========================================================================= */
+
+.global-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.global-search-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--ease-ui), color var(--ease-ui), background-color var(--ease-ui);
+}
+
+.global-search-trigger:hover {
+  border-color: var(--cyan);
+  color: var(--ink);
+  background-color: var(--bg-elevated);
+}
+
+.global-search-icon {
+  font-size: 14px;
+  line-height: 1;
+  color: var(--ink-dim);
+}
+
+.global-search-placeholder {
+  font-weight: 500;
+}
+
+.global-search-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.global-search-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(520px, calc(100vw - 24px));
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  z-index: 80;
+}
+
+.global-search-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background-color: var(--bg-elevated);
+}
+
+.global-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: var(--text-base);
+  outline: none;
+}
+
+.global-search-input::placeholder {
+  color: var(--ink-dim);
+}
+
+.global-search-body {
+  max-height: 400px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.global-search-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.global-search-section-label {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-dim);
+}
+
+.global-search-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--ease-ui), border-color var(--ease-ui);
+}
+
+.global-search-item:hover,
+.global-search-item-active {
+  background-color: var(--bg-tint);
+  border-color: var(--border-strong);
+}
+
+.global-search-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.global-search-truncate {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.global-search-item-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+}
+
+.global-search-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: var(--text-sm);
+}
+
+.stream-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.stream-live-pill-live {
+  border-color: var(--long-border);
+  background-color: var(--long-soft);
+  color: var(--long);
+}
+
+.stream-live-pill-reconnecting {
+  border-color: var(--amber-border);
+  background-color: var(--amber-soft);
+  color: var(--amber);
+}
+
+.stream-live-pill-offline {
+  border-color: var(--border-strong);
+  color: var(--ink-dim);
+}
+
+.stream-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: currentColor;
+  flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  .global-search-placeholder,
+  .global-search-kbd {
+    display: none;
+  }
+}
+
+/* =========================================================================
    Reduced Motion
    ========================================================================= */
 

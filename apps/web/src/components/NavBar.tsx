@@ -4,6 +4,7 @@ import { WalletUiDropdown } from "@wallet-ui/react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef } from "react";
+import { GlobalSearchBar } from "@/components/GlobalSearchBar";
 import { useFreshness } from "@/lib/use-freshness";
 
 const NAV_LINKS = [
@@ -90,6 +91,8 @@ export function NavBar() {
         </div>
 
         <div className="navbar-right">
+          <GlobalSearchBar />
+
           <button
             type="button"
             className="freshness-pill"

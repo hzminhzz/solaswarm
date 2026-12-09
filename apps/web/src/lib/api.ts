@@ -17,6 +17,7 @@ import type {
   PortfolioResponse,
   ProofWallResponse,
   RwasResponse,
+  SearchResponse,
   SwarmsResponse,
   TapeResponse,
   TokenDetailResponse,
@@ -42,6 +43,27 @@ export function getApiBaseUrl(): string {
 }
 
 export const API_BASE_URL = getApiBaseUrl();
+
+export function getStreamWsUrl(opts?: {
+  readonly mint?: string | null;
+  readonly poolAddress?: string | null;
+}): string {
+  const base = getApiBaseUrl();
+  const wsBase = base.startsWith("https://")
+    ? `wss://${base.slice("https://".length)}`
+    : base.startsWith("http://")
+      ? `ws://${base.slice("http://".length)}`
+      : base;
+  const params = new URLSearchParams();
+  if (opts?.mint && opts.mint.trim().length > 0) {
+    params.set("mint", opts.mint.trim());
+  }
+  if (opts?.poolAddress && opts.poolAddress.trim().length > 0) {
+    params.set("pool", opts.poolAddress.trim());
+  }
+  const qs = params.toString();
+  return `${wsBase}/v1/stream/trades${qs ? `?${qs}` : ""}`;
+}
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${getApiBaseUrl()}${path}`;
@@ -155,6 +177,20 @@ export function fetchHeatmap(): Promise<HeatmapResponse> {
 
 export function fetchFeed(): Promise<FeedResponse> {
   return requestJson<FeedResponse>("/v1/feed", { method: "GET" });
+}
+
+export function fetchSearch(
+  query: string,
+  opts?: { readonly limit?: number; readonly signal?: AbortSignal },
+): Promise<SearchResponse> {
+  const params = new URLSearchParams({ q: query.trim() });
+  if (opts?.limit !== undefined) {
+    params.set("limit", String(opts.limit));
+  }
+  return requestJson<SearchResponse>(`/v1/search?${params.toString()}`, {
+    method: "GET",
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
 }
 
 export function fetchTokenDetail(mint: string): Promise<TokenDetailResponse> {

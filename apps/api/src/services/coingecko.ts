@@ -73,6 +73,13 @@ export interface MegafilterPoolsOptions {
   readonly maxRetries?: number;
 }
 
+export interface SearchPoolsOptions {
+  readonly network?: string;
+  readonly include?: string;
+  readonly page?: number;
+  readonly maxRetries?: number;
+}
+
 export interface MegafilterPool {
   readonly id: string;
   readonly poolAddress: string;
@@ -405,6 +412,10 @@ export interface CoinGeckoClientShape {
   readonly getCoinsMarkets: (
     opts?: CoinsMarketsOptions,
   ) => Effect.Effect<ReadonlyArray<CoinMarketRow>, CoinGeckoError>;
+  readonly searchPools?: (
+    query: string,
+    opts?: SearchPoolsOptions,
+  ) => Effect.Effect<ReadonlyArray<MegafilterPool>, CoinGeckoError>;
 }
 
 const MAX_RETRIES = 3;
@@ -524,7 +535,8 @@ export function parseMegafilterPools(payload: unknown): ReadonlyArray<Megafilter
       if (!node || typeof node !== "object") return null;
       const data = (node as Record<string, unknown>).data;
       if (!data || typeof data !== "object") return null;
-      return asNonEmptyString((data as Record<string, unknown>).id);
+      const rec = data as Record<string, unknown>;
+      return asNonEmptyString(rec.id ?? rec.identifier);
     };
 
     const baseRelId = relId("base_token");
@@ -1424,6 +1436,20 @@ export class CoinGeckoClient extends Context.Service<CoinGeckoClient, CoinGeckoC
         },
       );
 
+      const searchPoolsCache = yield* Cache.makeWith(
+        (endpoint: string) => {
+          const maxRetries = pendingMaxRetriesByKey.get(endpoint);
+          pendingMaxRetriesByKey.delete(endpoint);
+          return getJson<unknown>(endpoint, "global", maxRetries).pipe(
+            Effect.map(parseMegafilterPools),
+          );
+        },
+        {
+          capacity: 128,
+          timeToLive: (exit) => (Exit.isFailure(exit) ? Duration.zero : Duration.seconds(60)),
+        },
+      );
+
       const getMegafilterPools: CoinGeckoClientShape["getMegafilterPools"] = (opts = {}) =>
         Effect.gen(function* () {
           const params = new URLSearchParams();
@@ -1769,6 +1795,32 @@ export class CoinGeckoClient extends Context.Service<CoinGeckoClient, CoinGeckoC
           return yield* Cache.get(coinsMarketsCache, endpoint);
         });
 
+      const searchPools: NonNullable<CoinGeckoClientShape["searchPools"]> = (query, opts = {}) =>
+        Effect.gen(function* () {
+          const cleaned = query.replace(/[\u0000-\u001F\u007F]/g, " ").trim();
+          if (cleaned.length === 0 || cleaned.length > 64) {
+            return yield* Effect.fail(
+              new CoinGeckoValidationError({
+                field: "query",
+                message: "Search query must be 1..64 characters",
+              }),
+            );
+          }
+          const params = new URLSearchParams();
+          params.set("query", cleaned);
+          params.set("network", opts.network ?? "solana");
+          params.set("include", opts.include ?? "base_token,quote_token,dex");
+          params.set("page", String(Math.max(1, Math.trunc(opts.page ?? 1))));
+          const endpoint = `/onchain/search/pools?${params.toString()}`;
+          if (opts.maxRetries !== undefined) {
+            pendingMaxRetriesByKey.set(endpoint, opts.maxRetries);
+            return yield* Cache.get(searchPoolsCache, endpoint).pipe(
+              Effect.ensuring(Effect.sync(() => pendingMaxRetriesByKey.delete(endpoint))),
+            );
+          }
+          return yield* Cache.get(searchPoolsCache, endpoint);
+        });
+
       return CoinGeckoClient.of({
         getMegafilterPools,
         getTokenTopTraders,
@@ -1782,6 +1834,7 @@ export class CoinGeckoClient extends Context.Service<CoinGeckoClient, CoinGeckoC
         getPoolOhlcv,
         getWalletTransfers,
         getCoinsMarkets,
+        searchPools,
       });
     }),
   );

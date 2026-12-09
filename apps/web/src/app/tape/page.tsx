@@ -21,6 +21,7 @@ import {
 } from "@/lib/api";
 import type { TapeResponse, TapeTradeRow } from "@/lib/types";
 import { useFreshness } from "@/lib/use-freshness";
+import { useTradeStream } from "@/lib/use-trade-stream";
 
 type SideFilter = "all" | "buy" | "sell";
 
@@ -60,6 +61,7 @@ function groupConsecutiveBursts(
 
 export default function TapePage() {
   const { snapshotSeq } = useFreshness();
+  const stream = useTradeStream({ enabled: true, maxLiveTrades: 80 });
   const [data, setData] = useState<TapeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -94,16 +96,30 @@ export default function TapePage() {
     };
   }, [reloadSeq, snapshotSeq]);
 
+  const mergedTrades = useMemo<ReadonlyArray<TapeTradeRow>>(() => {
+    const httpTrades = data?.trades ?? [];
+    if (stream.liveTrades.length === 0) return httpTrades;
+    const seen = new Set<string>();
+    const combined: TapeTradeRow[] = [];
+    for (const t of [...stream.liveTrades, ...httpTrades]) {
+      const key = `${t.txHash}:${t.tokenMint}:${t.kind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(t);
+      if (combined.length >= 140) break;
+    }
+    return combined;
+  }, [data, stream.liveTrades]);
+
   const cohortTrades = useMemo(() => {
-    if (!data) return [];
-    return provenOnly ? data.trades.filter((t) => t.walletProven) : data.trades;
-  }, [data, provenOnly]);
+    return provenOnly ? mergedTrades.filter((t) => t.walletProven) : mergedTrades;
+  }, [mergedTrades, provenOnly]);
 
   const flowSummary = useMemo(() => {
-    if (!data) {
+    if (!data && mergedTrades.length === 0) {
       return { buysCount: 0, sellsCount: 0, buyVolumeUsd: 0, sellVolumeUsd: 0, buySharePct: 50 };
     }
-    if (!provenOnly) {
+    if (!provenOnly && stream.liveTrades.length === 0 && data) {
       const totalVol = data.buyVolumeUsd + data.sellVolumeUsd;
       const buySharePct = totalVol > 0 ? (data.buyVolumeUsd / totalVol) * 100 : 50;
       return {
@@ -130,7 +146,7 @@ export default function TapePage() {
     const totalVol = buyVolumeUsd + sellVolumeUsd;
     const buySharePct = totalVol > 0 ? (buyVolumeUsd / totalVol) * 100 : 50;
     return { buysCount, sellsCount, buyVolumeUsd, sellVolumeUsd, buySharePct };
-  }, [data, provenOnly, cohortTrades]);
+  }, [data, provenOnly, cohortTrades, mergedTrades.length, stream.liveTrades.length]);
 
   const displayedRows = useMemo<ReadonlyArray<GroupedTapeRow>>(() => {
     const sideFiltered =
@@ -194,14 +210,35 @@ export default function TapePage() {
               with consecutive bursts grouped.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setReloadSeq((n) => n + 1)}
-            disabled={loading}
-          >
-            {loading ? "Refreshing..." : "Refresh tape"}
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span
+              className={`stream-live-pill ${
+                stream.status === "live"
+                  ? "stream-live-pill-live"
+                  : stream.status === "reconnecting" || stream.status === "connecting"
+                    ? "stream-live-pill-reconnecting"
+                    : "stream-live-pill-offline"
+              }`}
+              title={`CoinGecko OnchainTrade WS fan-out (${stream.upstreamState ?? stream.status})`}
+            >
+              <span className="stream-live-dot" aria-hidden="true" />
+              {stream.status === "live"
+                ? stream.tickCount > 0
+                  ? `LIVE WS · ${stream.tickCount}`
+                  : "LIVE WS"
+                : stream.status === "connecting" || stream.status === "reconnecting"
+                  ? "Connecting WS…"
+                  : "WS Offline"}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setReloadSeq((n) => n + 1)}
+              disabled={loading}
+            >
+              {loading ? "Refreshing..." : "Refresh tape"}
+            </button>
+          </div>
         </div>
 
         {/* Flow Summary Strip */}
