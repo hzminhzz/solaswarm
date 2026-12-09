@@ -256,8 +256,8 @@ export default function ResearchPage() {
             >
               Download raw 605-mint JSON ↓
             </a>
-            <Link href="/proof-wall" className="btn">
-              Proof Wall →
+            <Link href="/agents" className="btn">
+              CopyGuard API →
             </Link>
           </div>
         </div>

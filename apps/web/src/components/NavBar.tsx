@@ -10,17 +10,10 @@ import { useFreshness } from "@/lib/use-freshness";
 const NAV_LINKS = [
   { href: "/", label: "Overview" },
   { href: "/token", label: "Trade" },
-  { href: "/portfolio", label: "Portfolio" },
-  { href: "/heatmap", label: "Heatmap" },
-  { href: "/swarms", label: "Swarms" },
   { href: "/rwas", label: "RWAs" },
-  { href: "/agents", label: "Agents" },
-  { href: "/proof-wall", label: "Proof Wall" },
-  { href: "/research", label: "Research" },
-  { href: "/leaderboard", label: "Leaderboard" },
-  { href: "/feed", label: "Feed" },
-  { href: "/tape", label: "Tape" },
   { href: "/diagnose", label: "Diagnose" },
+  { href: "/research", label: "Research" },
+  { href: "/agents", label: "Agents" },
 ] as const;
 
 export function NavBar() {
@@ -106,6 +99,15 @@ export function NavBar() {
             />
             <span>{pillLabel}</span>
           </button>
+
+          <Link
+            href="/portfolio"
+            className={pathname === "/portfolio" ? "nav-link nav-link-active" : "nav-link"}
+            aria-current={pathname === "/portfolio" ? "page" : undefined}
+            title="Non-custodial SPL & Token-2022 portfolio with ExitGuard salvage sells"
+          >
+            Portfolio
+          </Link>
 
           <div className="wallet-slot">
             <WalletUiDropdown />

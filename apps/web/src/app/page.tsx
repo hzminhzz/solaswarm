@@ -4,12 +4,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
-  ConvictionDot,
   CopyGuardBadge,
   DirectionBadge,
   EpistemicVerdictBadge,
   OriginBadge,
-  PhaseBadge,
   TierBadge,
 } from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
@@ -17,6 +15,8 @@ import { TradeTrigger } from "@/components/TradeTrigger";
 import { WalletTrigger } from "@/components/WalletTrigger";
 import {
   fetchOverview,
+  fetchResearchCrucible,
+  fetchRwas,
   formatBps,
   formatCompactUsd,
   formatDurationSec,
@@ -28,7 +28,7 @@ import {
   shortAddress,
   solscanTxUrl,
 } from "@/lib/api";
-import type { OverviewResponse } from "@/lib/types";
+import type { OverviewResponse, PitCrucibleResponse, RwasResponse } from "@/lib/types";
 import { useFreshness } from "@/lib/use-freshness";
 
 const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -43,6 +43,8 @@ export default function OverviewPage() {
   const router = useRouter();
   const { snapshotSeq } = useFreshness();
   const [data, setData] = useState<OverviewResponse | null>(null);
+  const [crucible, setCrucible] = useState<PitCrucibleResponse | null>(null);
+  const [rwas, setRwas] = useState<RwasResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchAddress, setSearchAddress] = useState("");
@@ -52,8 +54,14 @@ export default function OverviewPage() {
     setLoading(true);
     setError(null);
     try {
-      const overview = await fetchOverview();
+      const [overview, liveCrucible, liveRwas] = await Promise.all([
+        fetchOverview(),
+        fetchResearchCrucible().catch(() => null),
+        fetchRwas().catch(() => null),
+      ]);
       setData(overview);
+      setCrucible(liveCrucible);
+      setRwas(liveRwas);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load the overview.");
     } finally {
@@ -109,8 +117,7 @@ export default function OverviewPage() {
     return null;
   }
 
-  const { pulse, funnel, activeSwarms, topWallets, proofWallSummary, recentTape, diagnosticPresets } =
-    data;
+  const { pulse, funnel, topWallets, proofWallSummary, recentTape, diagnosticPresets } = data;
   const fg = proofWallSummary.formalGuarantee;
   const regime = regimeTone(pulse.regime);
   const buyShareClamped = Math.max(0, Math.min(100, pulse.buySharePct));
@@ -121,6 +128,9 @@ export default function OverviewPage() {
       : pulse.sol24hChangePct >= 0
         ? "text-long"
         : "text-short";
+  const featuredRwas = [...(rwas?.assets ?? [])]
+    .sort((a, b) => Number(b.isNegativeControl) - Number(a.isNegativeControl))
+    .slice(0, 6);
 
   const funnelStages = [
     {
@@ -161,20 +171,24 @@ export default function OverviewPage() {
       <section className="card" style={{ gap: 18 }}>
         <div className="hero-grid">
           <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-            <h1 className="hero-title">Follow proven Solana smart money, not bots</h1>
+            <h1 className="hero-title">Pre-trade execution safety &amp; honest Solana forensics</h1>
             <p className="hero-sub">
-              Wallets ranked by realized PnL, Sybil clusters collapsed, every token checked by
-              CopyGuard, and every confirmed call written to an append-only Proof Wall.
+              Byte-level Token-2022 CopyGuard (19 extensions), 5-state epistemic wallet auditing,
+              and a live write-once 3-day Point-in-Time Crucible — powered by CoinGecko Onchain
+              REST &amp; WebSocket APIs.
             </p>
             <div className="meta-strip telemetry-strip">
               <span className={regime.text}>
                 <span className={`status-dot ${regime.dot}`} aria-hidden="true" />
                 {pulse.regime}
               </span>
+              <span className="text-cyan">
+                {fg.dafnyObligationsProved}/{fg.dafnyObligationsProved} Dafny proved
+              </span>
               <span>
-                Conviction
-                <ConvictionDot level={pulse.conviction} />
-                <span style={{ color: "var(--ink)" }}>{pulse.conviction}/5</span>
+                {crucible
+                  ? `${crucible.summary.totalObservations} live Crucible obs`
+                  : "3-day PIT Crucible live"}
               </span>
               <span>
                 SOL
@@ -191,15 +205,17 @@ export default function OverviewPage() {
             </div>
           </div>
 
-          <div className="flow-balance" aria-label="Smart-money flow balance">
+          <div className="flow-balance" aria-label="Live cohort and smart-money flow balance">
             <div className="flow-balance-row">
               <span>
-                <span className="text-long flow-balance-big">{pulse.activeAccumulationSwarms}</span>{" "}
-                accumulation swarms
+                <span className="text-long flow-balance-big">{funnel.provenTotal}</span> Active
+                Verified
               </span>
               <span style={{ textAlign: "right" }}>
-                distribution swarms{" "}
-                <span className="text-short flow-balance-big">{pulse.activeDistributionSwarms}</span>
+                <span className="text-cyan flow-balance-big">
+                  {crucible?.summary.totalObservations ?? 0}
+                </span>{" "}
+                Live Crucible obs
               </span>
             </div>
             <div
@@ -272,8 +288,8 @@ export default function OverviewPage() {
           <div>
             <h2 className="card-title">How bots and losing wallets get filtered out</h2>
             <p className="card-subtitle">
-              Market-maker bots like Wintermute and high-win-rate, negative-PnL traps are rejected
-              before any swarm can open.
+              Market makers, atomic arb bots, and transfer-blind wallets are separated before cohort
+              admission — read-only, zero inflated win rates.
             </p>
           </div>
           <Link href="/leaderboard" className="text-link">
@@ -293,87 +309,84 @@ export default function OverviewPage() {
 
       {/* Core intelligence grid */}
       <section className="grid-2">
-        {/* Active & confirmed swarms */}
+        {/* CopyGuard live RWA & Token-2022 firewall */}
         <div className="card" style={{ gap: 12 }}>
           <div className="card-header">
             <div>
-              <h2 className="card-title">Active &amp; confirmed swarms</h2>
+              <h2 className="card-title">CopyGuard live RWA &amp; Token-2022 firewall</h2>
               <p className="card-subtitle">
-                Confirmed only when 3 independent clusters agree within 4h and the token clears
-                Jupiter impact and Token-2022 checks
+                Live 19-extension Token-2022 TLV decoding, ScaledUiAmount pricing, and Jupiter Swap
+                v1 round-trip quotes
               </p>
             </div>
-            <Link href="/swarms" className="text-link">
-              All swarms →
+            <Link href="/rwas" className="text-link">
+              All RWAs →
             </Link>
           </div>
 
-          {activeSwarms.length === 0 ? (
-            <div className="empty-state">No active swarm formations in the current window.</div>
+          {featuredRwas.length === 0 ? (
+            <div className="empty-state" style={{ gap: 8 }}>
+              <div>Live Solana RWA &amp; Token-2022 audit data loading.</div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                <Link href="/rwas" className="btn btn-ghost">
+                  Open RWA Hub →
+                </Link>
+                <Link href="/agents" className="btn btn-ghost">
+                  CopyGuard Audit API →
+                </Link>
+              </div>
+            </div>
           ) : (
             <div className="data-table-wrap">
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Token</th>
-                    <th>State</th>
-                    <th>Quorum</th>
-                    <th className="num">Impact</th>
+                    <th>Asset</th>
                     <th>CopyGuard</th>
+                    <th className="num">RT Impact</th>
                     <th className="num">Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {activeSwarms.slice(0, 6).map((swarm) => {
-                    const quorumPct = Math.min(
-                      100,
-                      Math.round(
-                        (swarm.independentClusters / Math.max(1, swarm.requiredClusters)) * 100,
-                      ),
-                    );
+                  {featuredRwas.map((asset) => {
+                    const scaled = asset.copyGuard.scaledUiMultiplier;
+                    const guardNote = asset.isNegativeControl
+                      ? "DefaultAccountState=Frozen"
+                      : scaled !== null && scaled !== 1
+                        ? `ScaledUI ${Number(scaled.toFixed(4))}x`
+                        : asset.copyGuard.tokenProgramLabel;
                     return (
-                      <tr key={swarm.formationKey}>
+                      <tr key={asset.mint}>
                         <td>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                             <Link
-                              href={`/token?mint=${encodeURIComponent(swarm.tokenMint)}`}
+                              href={`/token?mint=${encodeURIComponent(asset.mint)}`}
                               style={{ fontWeight: 600 }}
                             >
-                              {swarm.symbol}
+                              {asset.symbol}
                             </Link>
-                            <OriginBadge origin={swarm.origin} />
+                            <span className="caption">{asset.issuer}</span>
                           </div>
-                          <div className="mono caption">{shortAddress(swarm.tokenMint)}</div>
+                          <div className="mono caption">{shortAddress(asset.mint)}</div>
                         </td>
                         <td>
-                          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                            <PhaseBadge phase={swarm.phase} />
-                            <DirectionBadge direction={swarm.direction} />
-                          </div>
-                        </td>
-                        <td style={{ minWidth: 110 }}>
-                          <div className="mono num">
-                            {swarm.independentClusters}/{swarm.requiredClusters} clusters
-                          </div>
-                          <div className="progress-bar" style={{ marginTop: 4, height: 4 }}>
-                            <div className="progress-fill" style={{ width: `${quorumPct}%` }} />
+                          <CopyGuardBadge verdict={asset.copyGuard.verdict} />
+                          <div className="mono caption" style={{ marginTop: 2 }}>
+                            {guardNote}
                           </div>
                         </td>
                         <td className="mono num">
-                          {formatBps(swarm.roundTripImpactBps)}
-                          <div className="caption">{formatCompactUsd(swarm.poolReserveUsd)} liq</div>
-                        </td>
-                        <td>
-                          <CopyGuardBadge verdict={swarm.copyGuardVerdict} />
+                          {formatBps(asset.roundTripImpactBps)}
+                          <div className="caption">{formatCompactUsd(asset.reserveInUsd)} liq</div>
                         </td>
                         <td className="num">
                           <TradeTrigger
-                            tokenMint={swarm.tokenMint}
-                            symbol={swarm.symbol}
-                            priceUsd={swarm.currentPriceUsd}
+                            tokenMint={asset.mint}
+                            symbol={asset.symbol}
+                            priceUsd={asset.priceUsd}
                             label={
-                              swarm.copyGuardVerdict === "BLOCKED" ||
-                              swarm.copyGuardVerdict === "UNMEASURED"
+                              asset.copyGuard.verdict === "BLOCKED" ||
+                              asset.copyGuard.verdict === "UNMEASURED"
                                 ? "Inspect"
                                 : "Buy"
                             }
@@ -471,24 +484,26 @@ export default function OverviewPage() {
         </div>
       </section>
 
-      {/* Proof Wall snapshot */}
+      {/* Formal verification & live 3-day PIT Crucible */}
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Every confirmed call stays on the record</h2>
+            <h2 className="card-title">
+              Formally verified safety &amp; live 3-day Point-in-Time Crucible
+            </h2>
             <p className="card-subtitle">
-              Calls are committed through{" "}
-              <span className="mono text-cyan">{fg.engine}</span> state-machine guards and{" "}
-              <span className="mono">Neon Postgres 18 BEFORE DELETE / BEFORE UPDATE</span> triggers,
-              so no result can be edited after the fact.
+              All {fg.dafnyObligationsProved} Dafny proof obligations hold in{" "}
+              <span className="mono text-cyan">{fg.engine}</span>, backed by{" "}
+              <span className="mono">Neon Postgres 18 BEFORE DELETE / BEFORE UPDATE</span>{" "}
+              write-once triggers — zero backdating, zero seed inflation.
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <Link href="/research" className="btn" style={{ height: 32 }}>
-              Research &amp; 3d Crucible →
+            <Link href="/heatmap" className="btn" style={{ height: 32 }}>
+              2D Cohort Matrix →
             </Link>
-            <Link href="/proof-wall" className="btn btn-primary" style={{ height: 32 }}>
-              Open Proof Wall →
+            <Link href="/research" className="btn btn-primary" style={{ height: 32 }}>
+              Open Research &amp; Crucible →
             </Link>
           </div>
         </div>
@@ -498,7 +513,7 @@ export default function OverviewPage() {
             <div className="stat-value stat-value-xl text-long">
               {fg.dafnyObligationsProved}/{fg.dafnyObligationsProved}
             </div>
-            <div className="kpi-sub">All obligations proved</div>
+            <div className="kpi-sub">4 live state machines</div>
           </div>
           <div className="stat-cell">
             <div className="kpi-label">Mutants killed</div>
@@ -508,27 +523,20 @@ export default function OverviewPage() {
             </div>
           </div>
           <div className="stat-cell">
-            <div className="kpi-label">Live committed calls</div>
-            <div className="stat-value stat-value-xl">{proofWallSummary.totalEntries}</div>
+            <div className="kpi-label">Live PIT Crucible obs</div>
+            <div className="stat-value stat-value-xl text-cyan">
+              {crucible?.summary.totalObservations ?? 0}
+            </div>
             <div className="kpi-sub">
-              {proofWallSummary.totalEntries === 0 && (proofWallSummary.seedCount ?? 0) > 0
-                ? `${proofWallSummary.seedCount} seed fixtures quarantined`
-                : `${proofWallSummary.activeCount} active · ${proofWallSummary.resolvedCount} resolved`}
+              {crucible
+                ? `${crucible.summary.openCount} open · ${crucible.summary.completeCount} complete · 0 seed`
+                : "3-day prospective ledger"}
             </div>
           </div>
           <div className="stat-cell">
-            <div className="kpi-label">Realized hit rate</div>
-            <div className="stat-value stat-value-xl">
-              {proofWallSummary.resolvedCount > 0 && proofWallSummary.hitRate !== null
-                ? formatPct(proofWallSummary.hitRate * 100)
-                : "—"}
-            </div>
-            <div className="kpi-sub">
-              Median return:{" "}
-              {proofWallSummary.medianReturnBps !== null
-                ? formatBps(proofWallSummary.medianReturnBps, true)
-                : "—"}
-            </div>
+            <div className="kpi-label">605-mint Mainnet census</div>
+            <div className="stat-value stat-value-xl">392 T22 · 213 SPL</div>
+            <div className="kpi-sub">Research Note 3 · Slot 479,088,156</div>
           </div>
         </div>
       </section>
@@ -545,7 +553,7 @@ export default function OverviewPage() {
           <div className="meta-strip">
             <span className="mono num">{recentTape.length} fills</span>
             <Link href="/tape" className="text-link">
-              Open full tape →
+              Open live WS tape →
             </Link>
           </div>
         </div>

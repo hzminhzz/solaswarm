@@ -16,7 +16,7 @@
 ## Terminal Preview
 
 ![SolaSwarm Overview Terminal](docs/screenshots/overview.png)
-*Live Terminal Overview (`/`) — Global search (`/`), Solana market regime pulse, anti-bot cohort funnel (`1,300+` live scanned wallets), formally verified swarm radar, and `ACTIVE_VERIFIED` leaderboard.*
+*Live Terminal Overview (`/`) — Focused 6-tab navigation (`Overview · Trade · RWAs · Diagnose · Research · Agents` + wallet-slot `Portfolio`), global search (`/`), `1,330+`-wallet epistemic anti-bot funnel, live CopyGuard RWA & Token-2022 firewall (`NVDA` frozen blocked, `NVDAx` `ScaledUI`), `ACTIVE_VERIFIED` whales, and 3-day PIT Crucible pulse.*
 
 ![Research Note 3 and 3-Day PIT Crucible](docs/screenshots/research-crucible.png)
 *Empirical Research & Crucible (`/research`) — Research Note 3 (live 605-mint Solana Token-2022 & RWA census at Epoch `1109`, Slot `479088156`, including killed/recalibrated pre-registered hypotheses) alongside the write-once live 3-day Point-in-Time Crucible.*

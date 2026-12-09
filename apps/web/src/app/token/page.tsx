@@ -517,8 +517,8 @@ function TokenDetailClient() {
                   Formal Swarm formation status and tracked human wallet fills on {data.symbol}
                 </p>
               </div>
-              <Link href="/swarms" className="btn btn-ghost">
-                All Swarms →
+              <Link href="/research" className="btn btn-ghost">
+                Research &amp; Crucible →
               </Link>
             </div>
 
