@@ -14,10 +14,10 @@ import {
   formatPct,
   getApiBaseUrl,
   postCopyGuardSimulate,
-  sanitizeReasonText,
   shortAddress,
   solscanTxUrl,
 } from "@/lib/api";
+import { humanizeReason } from "@/lib/copy";
 import type {
   CopyGuardAssessment,
   CopyGuardSimulateResponse,
@@ -293,8 +293,8 @@ function ConnectedTradeButton({
     if (isBlocked) {
       onError(
         side === "buy"
-          ? "Buy execution is blocked by CopyGuard BuyGuard invariants."
-          : "Sell execution is hard-blocked by CopyGuard ExitGuard invariants.",
+          ? "Buy execution is blocked by TradeGuard safety checks."
+          : "Sell execution is blocked because the issuer locked transfers on-chain.",
       );
       return;
     }
@@ -324,10 +324,10 @@ function ConnectedTradeButton({
       if (responseBlocked) {
         onError(
           res.copyGuard.reasons[0]
-            ? sanitizeReasonText(res.copyGuard.reasons[0])
+            ? humanizeReason(res.copyGuard.reasons[0])
             : side === "buy"
-              ? "Buy blocked by CopyGuard safety invariants."
-              : "Sell hard-blocked by CopyGuard ExitGuard invariants.",
+              ? "Buy blocked by TradeGuard safety checks."
+              : "Sell blocked because transfers are restricted on-chain.",
         );
         onPhaseChange("idle");
         return;
@@ -698,19 +698,19 @@ export function TradeTicket({
     scaledUiMultiplier !== null && Math.abs(scaledUiMultiplier - 1) > 1e-6;
   const blockReason = isBlocked
     ? activeAssessment?.reasons[0]
-      ? sanitizeReasonText(activeAssessment.reasons[0])
+      ? humanizeReason(activeAssessment.reasons[0])
       : activeAssessment?.issuerRestrictions[0]
-        ? sanitizeReasonText(activeAssessment.issuerRestrictions[0])
+        ? humanizeReason(activeAssessment.issuerRestrictions[0])
         : side === "buy"
-          ? "Blocked by CopyGuard BuyGuard Token-2022 or liquidity safety gate."
-          : "Hard-blocked by CopyGuard ExitGuard (frozen, paused, or non-transferable mint)."
+          ? "Blocked by TradeGuard due to on-chain mint restrictions or thin liquidity."
+          : "Sell disabled because the mint is frozen, paused, or non-transferable on-chain."
     : null;
   const salvageCautionReason = isSalvageSell
     ? activeAssessment?.reasons[0]
-      ? sanitizeReasonText(activeAssessment.reasons[0])
+      ? humanizeReason(activeAssessment.reasons[0])
       : activeAssessment?.issuerRestrictions[0]
-        ? sanitizeReasonText(activeAssessment.issuerRestrictions[0])
-        : "BuyGuard blocked new entries due to elevated slippage, thin liquidity, or authority risk."
+        ? humanizeReason(activeAssessment.issuerRestrictions[0])
+        : "New buys are blocked due to elevated slippage, thin liquidity, or issuer controls."
     : null;
 
   const displayError = execError ?? quoteError;
@@ -800,12 +800,12 @@ export function TradeTicket({
           </h2>
           {!compact ? (
             <p className="card-subtitle">
-              Live Jupiter quote &amp; CopyGuard Mainnet gated execution.
+              Live Jupiter route with TradeGuard pre-trade simulation.
             </p>
           ) : null}
         </div>
         {activeAssessment ? (
-          <CopyGuardBadge verdict={activeAssessment.verdict} />
+          <CopyGuardBadge verdict={activeAssessment.verdict} compact />
         ) : quoting ? (
           <span className="caption mono">Checking…</span>
         ) : null}
@@ -970,7 +970,7 @@ export function TradeTicket({
             <span>Est. receive</span>
             {side === "buy" && hasNonUnitScaledUi && scaledUiMultiplier !== null ? (
               <Pill tone="cyan">
-                ScaledUI {formatMultiplier(scaledUiMultiplier)}
+                Split adj {formatMultiplier(scaledUiMultiplier)}
               </Pill>
             ) : null}
           </span>
@@ -1006,21 +1006,20 @@ export function TradeTicket({
       {/* Salvage-sell / UNMEASURED caution banners */}
       {isSalvageSell ? (
         <div className="alert-callout alert-callout-warn" role="status">
-          <strong>Salvage sell active · BuyGuard blocked</strong>
+          <strong>Exit allowed · elevated slippage</strong>
           <span className="caption">
-            New buys are blocked by CopyGuard, but ExitGuard permits salvage exits (
-            <span className="mono">sellBlocked: false</span>). Expect elevated slippage or
-            issuer risk: {salvageCautionReason}
+            New buys are blocked by TradeGuard, but existing holders can still exit.{" "}
+            {salvageCautionReason}
           </span>
         </div>
       ) : null}
 
       {isUnmeasured ? (
         <div className="alert-callout" role="status">
-          <strong>CopyGuard UNMEASURED</strong>
+          <strong>Liquidity unmeasured</strong>
           <span className="caption">
-            Liquidity or round-trip impact was not measured during screening. Verify the
-            live quote and Mainnet simulation receipt before signing.
+            Pool depth could not be verified automatically. Review the live quote and
+            simulation receipt before signing.
           </span>
         </div>
       ) : null}
@@ -1036,11 +1035,11 @@ export function TradeTicket({
               style={{ width: "100%", height: 40 }}
               title={
                 side === "buy"
-                  ? "Buy execution disabled because CopyGuard verdict is BLOCKED"
-                  : "Sell execution disabled because ExitGuard sellBlocked is true"
+                  ? "Buy disabled by TradeGuard pre-trade safety check"
+                  : "Sell disabled because transfers are locked on-chain"
               }
             >
-              {side === "buy" ? "Buy blocked by CopyGuard" : "Sell blocked by ExitGuard"}
+              {side === "buy" ? "Buy blocked by TradeGuard" : "Sell blocked — transfers locked"}
             </button>
             {blockReason ? (
               <div className="issuer-block-reason">
@@ -1158,7 +1157,7 @@ export function TradeTicket({
             >
               {isActiveFee
                 ? `${activeFeeBps} bps (${formatUsdExact(estimatedFeeUsd)})`
-                : `0 bps preview (${standardFeeBps} bps target vs ${competitorBps} bps GMGN)`}
+                : `0 bps preview (${(standardFeeBps / 100).toFixed(2)}% standard vs ${(competitorBps / 100).toFixed(2)}% terminals)`}
             </span>
           </span>
           <span>
@@ -1312,7 +1311,7 @@ export function TradeTicket({
           >
             <summary style={{ justifyContent: "space-between" }}>
               <span style={{ color: "var(--ink)", fontWeight: 500 }}>
-                Agent &amp; B2B CopyGuard API
+                Automate via TradeGuard API
               </span>
               <span className="issuer-inspect">
                 <span className="mono">POST /v1/copyguard/audit</span>
@@ -1383,9 +1382,9 @@ export function TradeTicket({
               </pre>
 
               <div className="meta-strip">
-                <span>Pure Solana RPC + Jupiter Swap v1 (0 CoinGecko credits)</span>
-                <span>Dafny-verified copyGuardExec</span>
-                <span>x402-ready ($0.005/call planned)</span>
+                <span>Solana Mainnet RPC + Jupiter Swap v1</span>
+                <span>Formally verified pre-trade rules</span>
+                <span>0 data credits per check</span>
               </div>
             </div>
           </details>

@@ -93,7 +93,13 @@ export function TierBadge({ tier }: { tier: WalletTier }) {
   return <Pill tone={tone}>TIER {tier}</Pill>;
 }
 
-export function CopyGuardBadge({ verdict }: { verdict: CopyGuardVerdict }) {
+export function CopyGuardBadge({
+  verdict,
+  compact = false,
+}: {
+  verdict: CopyGuardVerdict;
+  compact?: boolean;
+}) {
   const tone: PillTone =
     verdict === "SAFE"
       ? "good"
@@ -102,7 +108,7 @@ export function CopyGuardBadge({ verdict }: { verdict: CopyGuardVerdict }) {
         : verdict === "UNMEASURED"
           ? "slate"
           : "bad";
-  return <Pill tone={tone}>CopyGuard {verdict}</Pill>;
+  return <Pill tone={tone}>{compact ? verdict : `TradeGuard ${verdict}`}</Pill>;
 }
 
 const EPISTEMIC_VERDICT_META: Record<
@@ -110,34 +116,29 @@ const EPISTEMIC_VERDICT_META: Record<
   { readonly label: string; readonly tone: PillTone; readonly title: string }
 > = {
   ACTIVE_VERIFIED: {
-    label: "Active Verified",
+    label: "Verified",
     tone: "good",
-    title:
-      "Cleared 14d currency, >=65% DEX ledger coverage, RPC held-bag MTM, concentration, and anti-bot gates.",
+    title: "Sustained on-chain profitability with verifiable history and open exposure.",
   },
   PARTIAL_OFF_DEX: {
-    label: "Partial Off-DEX",
+    label: "Partial history",
     tone: "cyan",
-    title:
-      "Transfer-blind off-DEX inventory present (<65% ledger coverage); held-bag basis partially unobservable.",
+    title: "Includes off-exchange deposits; cost basis is partially outside DEX history.",
   },
   UNMEASURED: {
-    label: "Unmeasured",
+    label: "Unverified",
     tone: "slate",
-    title:
-      "Insufficient live 14d sample or unmeasured RPC held-bag MTM — never promoted as verified edge.",
+    title: "Insufficient recent on-chain sample to verify trading edge.",
   },
   BOT_OR_ARB: {
-    label: "Bot / Arb",
+    label: "Bot / MM",
     tone: "warn",
-    title:
-      "Flagged as market maker, atomic arb, MEV, or hyper-frequency bot — excluded from human quorum.",
+    title: "Automated market maker, arbitrage, or high-frequency bot activity.",
   },
   FAIL: {
-    label: "Fail",
+    label: "No edge",
     tone: "bad",
-    title:
-      "Failed realized edge, concentration, drawdown, or currency gates.",
+    title: "Negative realized edge, excessive concentration, or stale activity.",
   },
 };
 

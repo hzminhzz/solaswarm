@@ -12,9 +12,13 @@ import {
   formatMultiplier,
   formatUsd,
   getApiBaseUrl,
-  sanitizeReasonText,
   shortAddress,
 } from "@/lib/api";
+import {
+  collectHumanControls,
+  humanizeReason,
+  humanizeTokenProgram,
+} from "@/lib/copy";
 import type { RwaAssetRow, RwasResponse } from "@/lib/types";
 
 type RwaCategoryFilter = "all" | RwaAssetRow["category"];
@@ -27,69 +31,22 @@ const CATEGORY_TABS: ReadonlyArray<{ readonly id: RwaCategoryFilter; readonly la
   { id: "treasury", label: "Treasuries" },
 ];
 
-const FROZEN_BLOCK_REASON = "DefaultAccountState=Frozen: non-KYC wallets blocked";
 const SECURITIZE_NVDA_MINT = "6yqHep7MGiy3tTkQv54BkjiATGdVszWZCp36j1VPCsF3";
-
-interface IssuerControlSummary {
-  /** De-duplicated issuer controls / restrictions (one line each). */
-  readonly controls: ReadonlyArray<string>;
-  /** Token-2022 extensions not already named by a control above. */
-  readonly extraExtensions: ReadonlyArray<string>;
-  /** Critical blocking reason surfaced even while collapsed (BLOCKED / negative control). */
-  readonly blockReason: string | null;
-}
-
-function summarizeIssuerControls(asset: RwaAssetRow): IssuerControlSummary {
-  const cg = asset.copyGuard;
-  const controls: string[] = [];
-  const seen = new Set<string>();
-  const add = (text: string) => {
-    const clean = sanitizeReasonText(text).trim();
-    const key = clean.toLowerCase();
-    if (!clean || seen.has(key)) return;
-    seen.add(key);
-    controls.push(clean);
-  };
-  const mentioned = (needle: string) =>
-    controls.some((c) => c.toLowerCase().includes(needle.toLowerCase()));
-
-  for (const restriction of cg.issuerRestrictions) add(restriction);
-  if (cg.defaultAccountStateFrozen && !mentioned("defaultaccountstate")) {
-    add("DefaultAccountState=Frozen");
-  }
-  if (cg.paused && !mentioned("paused")) add("Mint is currently paused");
-  if (cg.nonTransferable && !mentioned("nontransferable")) add("NonTransferable");
-  if (cg.transferFeeBps > 0 && !mentioned("transferfee")) {
-    add(`TransferFee ${formatBps(cg.transferFeeBps)}`);
-  }
-  if (cg.dormantHookAuthority && !mentioned("hook")) {
-    add(`DormantHookAuthority ${shortAddress(cg.dormantHookAuthority)}`);
-  }
-  if (cg.transferFeeConfigAuthority && !mentioned("feeconfig")) {
-    add(`TransferFeeConfigAuthority ${shortAddress(cg.transferFeeConfigAuthority)}`);
-  }
-
-  const extraExtensions = cg.extensionKinds.filter((ext) => !mentioned(ext));
-
-  const isBlocking = cg.verdict === "BLOCKED" || asset.isNegativeControl;
-  const firstReason = cg.reasons[0];
-  const blockReason = !isBlocking
-    ? null
-    : cg.defaultAccountStateFrozen
-      ? FROZEN_BLOCK_REASON
-      : firstReason !== undefined
-        ? sanitizeReasonText(firstReason)
-        : (controls[0] ?? "Blocked by CopyGuard");
-
-  return { controls, extraExtensions, blockReason };
-}
 
 function IssuerControls({ asset }: { asset: RwaAssetRow }) {
   const cg = asset.copyGuard;
-  const { controls, extraExtensions, blockReason } = summarizeIssuerControls(asset);
-  const hasDetail = controls.length > 0 || extraExtensions.length > 0;
+  const controls = collectHumanControls(cg);
+  const programLabel = humanizeTokenProgram(cg.tokenProgramLabel);
+  const isBlocking = cg.verdict === "BLOCKED" || asset.isNegativeControl;
+  const blockReason = !isBlocking
+    ? null
+    : cg.defaultAccountStateFrozen
+      ? "KYC-locked — non-verified wallets cannot receive or swap"
+      : cg.reasons[0]
+        ? humanizeReason(cg.reasons[0])
+        : (controls[0] ?? "Blocked by TradeGuard");
 
-  if (!hasDetail) {
+  if (controls.length === 0) {
     if (cg.verdict === "UNMEASURED") {
       return (
         <div className="meta-strip" style={{ flex: "1 1 260px" }}>
@@ -97,7 +54,7 @@ function IssuerControls({ asset }: { asset: RwaAssetRow }) {
             <span className="status-dot" aria-hidden="true" />
             Quote unmeasured — verify route before sizing
           </span>
-          <span>{cg.tokenProgramLabel}</span>
+          <span>{programLabel}</span>
         </div>
       );
     }
@@ -105,9 +62,9 @@ function IssuerControls({ asset }: { asset: RwaAssetRow }) {
       <div className="meta-strip" style={{ flex: "1 1 260px" }}>
         <span className="text-long">
           <span className="status-dot status-dot-good" aria-hidden="true" />
-          No issuer controls
+          No restrictive issuer controls
         </span>
-        <span>{cg.tokenProgramLabel}</span>
+        <span>{programLabel}</span>
       </div>
     );
   }
@@ -125,12 +82,7 @@ function IssuerControls({ asset }: { asset: RwaAssetRow }) {
         ) : null}
         <span className="meta-strip">
           <span>{countLabel}</span>
-          <span>{cg.tokenProgramLabel}</span>
-          {extraExtensions.length > 0 ? (
-            <span>
-              {extraExtensions.length} ext{extraExtensions.length === 1 ? "" : "s"}
-            </span>
-          ) : null}
+          <span>{programLabel}</span>
         </span>
         <span className="issuer-inspect">
           Inspect
@@ -140,20 +92,11 @@ function IssuerControls({ asset }: { asset: RwaAssetRow }) {
         </span>
       </summary>
       <div className="issuer-body">
-        {controls.length > 0 ? (
-          <ul className={`control-list ${blockReason ? "control-list-bad" : ""}`}>
-            {controls.map((c) => (
-              <li key={c}>{c}</li>
-            ))}
-          </ul>
-        ) : null}
-        {extraExtensions.length > 0 ? (
-          <div className="meta-strip ext-strip">
-            {extraExtensions.map((ext) => (
-              <span key={ext}>{ext}</span>
-            ))}
-          </div>
-        ) : null}
+        <ul className={`control-list ${blockReason ? "control-list-bad" : ""}`}>
+          {controls.map((c) => (
+            <li key={c}>{c}</li>
+          ))}
+        </ul>
       </div>
     </details>
   );
@@ -191,7 +134,7 @@ export default function RwasPage() {
       const res = await fetchRwas();
       setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load Solana RWA catalog.");
+      setError(err instanceof Error ? err.message : "Failed to load tokenized asset markets.");
     } finally {
       setLoading(false);
     }
@@ -229,7 +172,7 @@ export default function RwasPage() {
     return (
       <div className="card empty-state" style={{ gap: 12 }}>
         <div className="text-short" style={{ fontWeight: 600 }}>
-          RWA catalog unavailable
+          Tokenized markets unavailable
         </div>
         <p className="text-muted" style={{ margin: 0 }}>
           {error}
@@ -244,30 +187,43 @@ export default function RwasPage() {
   if (!data) return null;
 
   const isOpen = data.marketHoursStatus === "US Equities Open";
+  const blockedControls = negativeControl ? collectHumanControls(negativeControl.copyGuard) : [];
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      {/* Market-Hours Header */}
+      {/* Header */}
       <section className="card" style={{ gap: 14 }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
-          <h1 className="hero-title">Tokenized stocks and RWAs, checked before you trade</h1>
-          <p className="hero-sub">
-            Live liquidity, Jupiter round-trip impact, <span className="mono">ScaledUiAmount</span>{" "}
-            multipliers, and Token-2022 issuer controls such as{" "}
-            <span className="mono">DefaultAccountState</span>,{" "}
-            <span className="mono">PermanentDelegate</span> and{" "}
-            <span className="mono">TransferHook</span>. Spreads can widen after the NYSE/NASDAQ close.
-          </p>
-          <div className="meta-strip mono">
-            <span className={isOpen ? "text-long" : "text-amber"}>
-              <span
-                className={`status-dot ${isOpen ? "status-dot-good" : "status-dot-warn"}`}
-                aria-hidden="true"
-              />
-              {data.marketHoursStatus}
-            </span>
-            <span>24/7 Solana onchain liquidity</span>
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "flex-start",
+            gap: 14,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0, flex: "1 1 500px" }}>
+            <h1 className="hero-title">Tokenized stocks and real-world assets on Solana</h1>
+            <p className="hero-sub">
+              24/7 on-chain liquidity with live round-trip execution cost, automatic stock-split
+              adjustments, and issuer control checks before you trade. Spreads typically widen
+              outside US market hours.
+            </p>
+            <div className="meta-strip mono">
+              <span className={isOpen ? "text-long" : "text-amber"}>
+                <span
+                  className={`status-dot ${isOpen ? "status-dot-good" : "status-dot-warn"}`}
+                  aria-hidden="true"
+                />
+                {data.marketHoursStatus}
+              </span>
+              <span>24/7 Solana on-chain liquidity</span>
+            </div>
           </div>
+
+          <Link href="/token" className="btn btn-primary">
+            Open Trade Terminal →
+          </Link>
         </div>
 
         <div className="tab-strip" role="group" aria-label="Asset category filter">
@@ -294,7 +250,7 @@ export default function RwasPage() {
         </div>
       </section>
 
-      {/* Highlighted Negative Control Callout (Securitize NVDA) */}
+      {/* Live Safety Block Example (Securitize NVDA) */}
       {negativeControl ? (
         <section className="card callout-critical">
           <div
@@ -308,39 +264,57 @@ export default function RwasPage() {
           >
             <div style={{ display: "flex", flexDirection: "column", gap: 8, maxWidth: 820, minWidth: 0 }}>
               <h2 className="title-lg">
-                {negativeControl.symbol} · {negativeControl.name}{" "}
+                {negativeControl.symbol} · Securitize Tokenized NVDA{" "}
                 <span className="text-muted" style={{ fontWeight: 500 }}>
                   ({negativeControl.issuer})
                 </span>
               </h2>
               <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
                 <CopyGuardBadge verdict={negativeControl.copyGuard.verdict} />
-                <div className="meta-strip mono">
-                  <span className="text-short">Live negative control</span>
-                  {negativeControl.copyGuard.defaultAccountStateFrozen ? (
-                    <span className="text-short">DefaultAccountState=Frozen</span>
-                  ) : null}
-                  <span>{negativeControl.copyGuard.tokenProgramLabel}</span>
+                <div className="meta-strip">
+                  <span className="text-short">Live safety check</span>
+                  <span className="text-short">KYC-locked</span>
+                  <span>{humanizeTokenProgram(negativeControl.copyGuard.tokenProgramLabel)}</span>
                 </div>
               </div>
               <p className="text-muted" style={{ margin: 0, maxWidth: "65ch" }}>
-                CopyGuard reads real mainnet Token-2022 mint extensions instead of a hardcoded
-                allowlist. Non-KYC wallets cannot receive or swap frozen-default mints, so CopyGuard
-                blocks promotion and warns before execution.
+                TradeGuard reads live on-chain mint rules instead of relying on static allowlists.
+                Standard wallets cannot receive or swap KYC-locked tokens — the swap reverts
+                on-chain even when aggregators quote a tight spread. TradeGuard blocks buys
+                automatically before you sign.
               </p>
-              {negativeControl.copyGuard.reasons.length > 0 ? (
+              {blockedControls.length > 0 ? (
                 <ul className="control-list control-list-bad">
-                  {negativeControl.copyGuard.reasons.map((r) => (
-                    <li key={r}>{sanitizeReasonText(r)}</li>
+                  {blockedControls.map((r) => (
+                    <li key={r}>{r}</li>
                   ))}
                 </ul>
               ) : null}
+              <details className="issuer-disclosure" style={{ flex: "0 0 auto" }}>
+                <summary>
+                  <span className="issuer-inspect">
+                    View on-chain technical receipt
+                    <span className="issuer-chevron" aria-hidden="true">
+                      ▾
+                    </span>
+                  </span>
+                </summary>
+                <div className="issuer-body">
+                  <div className="meta-strip mono">
+                    <span>Program: {negativeControl.copyGuard.tokenProgramLabel}</span>
+                    <span>Mint: {negativeControl.mint}</span>
+                    {negativeControl.copyGuard.extensionKinds.length > 0 ? (
+                      <span>Extensions: {negativeControl.copyGuard.extensionKinds.join(", ")}</span>
+                    ) : null}
+                  </div>
+                </div>
+              </details>
             </div>
             <Link
               href={`/token?mint=${encodeURIComponent(negativeControl.mint)}`}
               className="text-link"
             >
-              Inspect frozen control →
+              Inspect in Terminal →
             </Link>
           </div>
         </section>
@@ -381,7 +355,7 @@ export default function RwasPage() {
                   </h2>
                   <div className="meta-strip">
                     {asset.isNegativeControl ? (
-                      <span className="text-short">Negative control</span>
+                      <span className="text-short">KYC-locked</span>
                     ) : null}
                     <span style={{ color: "var(--ink)" }}>{asset.issuer}</span>
                     <span>{asset.name}</span>
@@ -391,7 +365,7 @@ export default function RwasPage() {
                     </span>
                   </div>
                 </div>
-                <CopyGuardBadge verdict={cg.verdict} />
+                <CopyGuardBadge verdict={cg.verdict} compact />
               </div>
 
               <div className="stat-strip">
@@ -407,7 +381,7 @@ export default function RwasPage() {
                   </div>
                 </div>
                 <div className="stat-cell">
-                  <div className="kpi-label">Pool reserve</div>
+                  <div className="kpi-label">Liquidity</div>
                   <div className="stat-value">
                     {asset.reserveInUsd !== null ? formatCompactUsd(asset.reserveInUsd) : "—"}
                   </div>
@@ -416,18 +390,18 @@ export default function RwasPage() {
                   </div>
                 </div>
                 <div className="stat-cell">
-                  <div className="kpi-label">Round-trip impact</div>
+                  <div className="kpi-label">Round-trip cost</div>
                   <div className={`stat-value ${impactTone(asset.roundTripImpactBps)}`}>
                     {asset.roundTripImpactBps !== null ? formatBps(asset.roundTripImpactBps) : "—"}
                   </div>
                   <div className="kpi-sub">
                     {cg.depthClip10kImpactBps !== undefined && cg.depthClip10kImpactBps !== null
-                      ? `$10K clip: ${formatBps(cg.depthClip10kImpactBps)}`
-                      : "Jupiter quote"}
+                      ? `$10K size: ${formatBps(cg.depthClip10kImpactBps)}`
+                      : "Jupiter route"}
                   </div>
                 </div>
                 <div className="stat-cell">
-                  <div className="kpi-label">ScaledUI multiplier</div>
+                  <div className="kpi-label">Split multiplier</div>
                   <div className="stat-value">
                     {cg.scaledUiMultiplier !== null ? formatMultiplier(cg.scaledUiMultiplier) : "1x"}
                   </div>
@@ -441,7 +415,6 @@ export default function RwasPage() {
                 </div>
               </div>
 
-              {/* Issuer controls: one collapsible disclosure row */}
               <div className="rwa-card-foot">
                 <IssuerControls asset={asset} />
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
@@ -454,7 +427,7 @@ export default function RwasPage() {
                       asset.copyGuard.verdict === "BLOCKED"
                         ? "Inspect block"
                         : asset.copyGuard.verdict === "UNMEASURED"
-                          ? "Inspect / quote"
+                          ? "Check quote"
                           : `Buy ${asset.symbol}`
                     }
                     variant={
@@ -465,7 +438,7 @@ export default function RwasPage() {
                     }
                   />
                   <Link href={`/token?mint=${encodeURIComponent(asset.mint)}`} className="text-link">
-                    Details →
+                    Trade →
                   </Link>
                 </div>
               </div>
@@ -474,15 +447,12 @@ export default function RwasPage() {
         })}
       </section>
 
-      {/* Compact Agent CopyGuard Audit Disclosure */}
+      {/* Compact Agent API Disclosure */}
       <section className="card" style={{ paddingBlock: 12 }}>
-        <details
-          className="issuer-disclosure"
-          style={{ flex: "0 0 auto", width: "100%" }}
-        >
+        <details className="issuer-disclosure" style={{ flex: "0 0 auto", width: "100%" }}>
           <summary style={{ justifyContent: "space-between" }}>
             <span style={{ color: "var(--ink)", fontWeight: 500 }}>
-              Automate Token-2022 RWA checks via{" "}
+              Automate pre-trade asset checks via{" "}
               <span className="mono">POST /v1/copyguard/audit</span>
             </span>
             <span className="issuer-inspect">
@@ -577,9 +547,9 @@ export default function RwasPage() {
                   </pre>
 
                   <div className="meta-strip">
-                    <span>0 CoinGecko credits</span>
+                    <span>0 data credits per audit</span>
                     <span>Solana Mainnet RPC + Jupiter</span>
-                    <span>x402-ready ($0.005/call planned)</span>
+                    <span>Non-custodial</span>
                   </div>
                 </>
               );

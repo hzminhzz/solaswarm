@@ -396,6 +396,23 @@ export interface SwarmsResponse {
   readonly provenance: ProvenanceMeta;
 }
 
+export type TokenOhlcvTimeframe = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+
+export interface TokenOhlcvResponse {
+  readonly mint: string;
+  readonly poolAddress: string | null;
+  readonly timeframe: TokenOhlcvTimeframe;
+  readonly candles: ReadonlyArray<{
+    readonly ts: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+    readonly volume: number;
+  }>;
+  readonly updatedAt: string;
+}
+
 export interface TokenDetailResponse {
   readonly mint: string;
   readonly symbol: string;

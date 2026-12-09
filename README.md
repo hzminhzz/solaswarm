@@ -15,17 +15,20 @@
 
 ## Terminal Preview
 
-![SolaSwarm Overview Terminal](docs/screenshots/overview.png)
-*Live Terminal Overview (`/`) — Focused 6-tab navigation (`Overview · Trade · RWAs · Diagnose · Research · Agents` + wallet-slot `Portfolio`), global search (`/`), `1,330+`-wallet epistemic anti-bot funnel, live CopyGuard RWA & Token-2022 firewall (`NVDA` frozen blocked, `NVDAx` `ScaledUI`), `ACTIVE_VERIFIED` whales, and 3-day PIT Crucible pulse.*
+![SolaSwarm Pro Trade Terminal](docs/screenshots/trade-terminal.png)
+*Unified Pro Trade Terminal (`/token`) — Live multi-timeframe TradingView candlesticks (`1m / 5m / 15m / 1h / 4h / 1D`, EMA 20, Smart Flow markers), real-time CoinGecko WebSocket price ticks, unified Markets Watchlist (`Stocks & RWAs` + `Solana`), tabbed `Live Tape / Safety & Controls / Top Holders / Smart Flow` deck, and non-custodial `TradeGuard` execution ticket.*
 
-![Research Note 3 and 3-Day PIT Crucible](docs/screenshots/research-crucible.png)
-*Empirical Research & Crucible (`/research`) — Research Note 3 (live 605-mint Solana Token-2022 & RWA census at Epoch `1109`, Slot `479088156`, including killed/recalibrated pre-registered hypotheses) alongside the write-once live 3-day Point-in-Time Crucible.*
+![SolaSwarm Overview Terminal](docs/screenshots/overview.png)
+*Live Terminal Overview (`/`) — Focused 5-tab navigation (`Overview · Trade · Diagnose · Research · Agents` + wallet-slot `Portfolio`), global search (`/`), `1,390+`-wallet anti-bot funnel, live TradeGuard Tokenized Stocks & RWAs table (`NVDA` KYC-locked blocked, `NVDAx` split-adjusted), verified wallets, and Live Forward Audit pulse.*
+
+![SolaSwarm Research and Live Forward Audit](docs/screenshots/research-crucible.png)
+*Empirical Research & Live Forward Audit (`/research`) — Clean editorial findings from our 605-asset Mainnet audit (DEX quote traps & tokenized stock split pricing errors) alongside the live write-once Forward Audit comparing On-Chain Verified vs. Off-Exchange Funded cohorts.*
 
 ![Wallet Diagnostic Scorecard](docs/screenshots/diagnose-scorecard.png)
-*Read-Only Epistemic Wallet Forensics (`/diagnose`) — 5-state Epistemic Verdict (`ACTIVE_VERIFIED`, `PARTIAL_OFF_DEX`, `UNMEASURED`, `BOT_OR_ARB`, `FAIL`), `per_page=300` algebraic tail-loss correction, 14-day closed-lot currency (`G2`), top-1 concentration cap, and live Solana Mainnet RPC held-bag mark-to-market.*
+*Read-Only Wallet Forensics (`/diagnose`) — Plain-English edge scorecard, payoff skew leaks, drawdown curve, UTC activity cadence, and peer cohort comparison.*
 
-![RWA Hub & CopyGuard](docs/screenshots/rwas-copyguard.png)
-*Cross-Asset Solana RWA Hub & CopyGuard (`/rwas`) — Live Jupiter Swap v1 round-trip quotes, `ScaledUiAmount` multipliers, and disclosed issuer controls for curated RWAs (`xStocks`, `Ondo`, `Maple`) contrasted against the automatically blocked Securitize `NVDA` (`DefaultAccountState=Frozen`) live negative control.*
+![Tokenized Stocks & RWAs Screener](docs/screenshots/rwas-copyguard.png)
+*Tokenized Stocks & Real-World Assets (`/rwas`) — 24/7 Solana on-chain liquidity, round-trip execution cost, automatic stock-split adjustments, and live KYC-locked Securitize `NVDA` safety block routing straight into the Trade Terminal.*
 
 ---
 
@@ -97,7 +100,7 @@ SolaSwarm monetizes execution safety and machine-readable compliance rather than
 |---|---|---|
 | `@solaswarm/swarm-machine` | `pnpm check:machine` (`Vibestack 0.4.0` Quint + Dafny) | **`168/168` Dafny obligations proved** (`index`: 86, `cohortIntel`: 22, `copyGuardExec`: 34, `pitCrucible`: 26; all 4 wired live in `apps/api`, `0` unproved) |
 | `@solaswarm/swarm-machine` | `vibestack mutate` across critical specs | **`100%` mutants killed (`0` survived)**: `index` `114/114`, `pitCrucible` `38/38`, `copyGuardExec` `16/16` |
-| `@solaswarm/api` | `pnpm test:api` (`Vitest 5.1`) | **`6/6` test suites, `95/95` tests passing** (`api` 31, `option-a` 14, `neon` 16, `copyguard` 16, `scoring` 12, `coingecko` 6) across all **22** API/WebSocket endpoints, Neon PG 18 write-once triggers, `<=18` subrequests/tick CF Free-Plan budget, and DO WebSocket single-flight lifecycle |
+| `@solaswarm/api` | `pnpm test:api` (`Vitest 5.1`) | **`6/6` test suites, `96/96` tests passing** (`api` 31, `option-a` 14, `neon` 16, `copyguard` 16, `scoring` 12, `coingecko` 7) across all **23** API/WebSocket endpoints (including multi-timeframe `GET /v1/token/:mint/ohlcv`), Neon PG 18 write-once triggers, `<=18` subrequests/tick CF Free-Plan budget, and DO WebSocket single-flight lifecycle |
 | `@solaswarm/api` (Worker) | `pnpm typecheck:api`, `pnpm typecheck:worker`, `pnpm deploy:api:dry-run` | **0 TS errors**, Cloudflare Workers + `SolaSwarmCoordinatorDO` + Neon Serverless Postgres 18 (`*/3 * * * *` Cron Trigger, `LIMIT 400` SQL-guard hydration, `1–4 ms` warm CPU) |
 | `@solaswarm/web` | `pnpm typecheck:web` & `pnpm build:web` | **0 TS errors**, **`14` terminal routes + `/SKILL.md` (`16/16` static Next.js 16.5 export pages)** with `_redirects`, `_headers`, and `favicon.ico` |
 | Research Note 3 (Mainnet Census) | Live Solana Mainnet RPC + Jupiter v1 census (`/research`) | **605 live mints decoded** (`392` Token-2022, `213` SPL; Epoch `1109`, Slot `479088156`), including `130` `TransferHook` mints (`0` active / `130` dormant), `122` `ScaledUiAmount` mints (`7` deviating `>=5%`), `31/32` routable Token-2022 probes, and `15/15` pre-Phase-A canonical bluechip false-blocks eliminated |

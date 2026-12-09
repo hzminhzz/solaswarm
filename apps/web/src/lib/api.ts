@@ -21,6 +21,8 @@ import type {
   SwarmsResponse,
   TapeResponse,
   TokenDetailResponse,
+  TokenOhlcvResponse,
+  TokenOhlcvTimeframe,
   WalletProfileResponse,
 } from "./types";
 
@@ -197,6 +199,25 @@ export function fetchTokenDetail(mint: string): Promise<TokenDetailResponse> {
   return requestJson<TokenDetailResponse>(
     `/v1/token/${encodeURIComponent(mint.trim())}`,
     { method: "GET" },
+  );
+}
+
+export function fetchTokenOhlcv(
+  mint: string,
+  tf: TokenOhlcvTimeframe,
+  poolAddress?: string | null,
+  signal?: AbortSignal,
+): Promise<TokenOhlcvResponse> {
+  const params = new URLSearchParams({ tf });
+  if (poolAddress && poolAddress.trim().length > 0) {
+    params.set("pool", poolAddress.trim());
+  }
+  return requestJson<TokenOhlcvResponse>(
+    `/v1/token/${encodeURIComponent(mint.trim())}/ohlcv?${params.toString()}`,
+    {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    },
   );
 }
 

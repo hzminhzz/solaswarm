@@ -10,7 +10,6 @@ import { useFreshness } from "@/lib/use-freshness";
 const NAV_LINKS = [
   { href: "/", label: "Overview" },
   { href: "/token", label: "Trade" },
-  { href: "/rwas", label: "RWAs" },
   { href: "/diagnose", label: "Diagnose" },
   { href: "/research", label: "Research" },
   { href: "/agents", label: "Agents" },
@@ -67,7 +66,11 @@ export function NavBar() {
               const isActive =
                 item.href === "/"
                   ? pathname === "/"
-                  : pathname === item.href || pathname.startsWith(`${item.href}/`);
+                  : item.href === "/token"
+                    ? pathname === "/token" ||
+                      pathname.startsWith("/token/") ||
+                      pathname === "/rwas"
+                    : pathname === item.href || pathname.startsWith(`${item.href}/`);
               return (
                 <Link
                   key={item.href}
@@ -104,7 +107,7 @@ export function NavBar() {
             href="/portfolio"
             className={pathname === "/portfolio" ? "nav-link nav-link-active" : "nav-link"}
             aria-current={pathname === "/portfolio" ? "page" : undefined}
-            title="Non-custodial SPL & Token-2022 portfolio with ExitGuard salvage sells"
+            title="Non-custodial Solana portfolio with TradeGuard exit checks"
           >
             Portfolio
           </Link>

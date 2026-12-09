@@ -301,11 +301,10 @@ function DiagnoseClient() {
       {/* Top Search Bar + 3 Real Human Presets + Recent History */}
       <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div>
-          <h1 className="hero-title">Solana wallet trading diagnostic & edge scorecard</h1>
+          <h1 className="hero-title">See where any Solana wallet makes — or bleeds — money</h1>
           <p className="hero-sub" style={{ marginTop: 6 }}>
-            Audit any Solana wallet for realized edge, negative-skew high-WR leaks, market-maker /
-            arb bot fingerprints, equity curve drawdown, UTC activity rhythm, and peer benchmarks
-            against the proven Tier A/B cohort.
+            Paste any Solana address to uncover realized edge, payoff skew leaks, automated bot
+            fingerprints, drawdown curves, and trading cadence against verified peers.
           </p>
         </div>
 

@@ -7,18 +7,21 @@ import {
   CopyGuardBadge,
   DirectionBadge,
   EpistemicVerdictBadge,
-  PhaseBadge,
+  Pill,
   TierBadge,
 } from "@/components/Badges";
 import { CopyGuardPanel } from "@/components/CopyGuardPanel";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
-import { Sparkline } from "@/components/Sparkline";
+import { TokenCandleChart } from "@/components/TokenCandleChart";
 import { TradeTicket } from "@/components/TradeTicket";
-import { TradeTrigger } from "@/components/TradeTrigger";
+import { WalletTrigger } from "@/components/WalletTrigger";
 import {
+  fetchOverview,
+  fetchRwas,
   fetchTokenDetail,
   formatBps,
   formatCompactUsd,
+  formatMultiplier,
   formatRelativeTime,
   formatSignedUsd,
   formatUsd,
@@ -27,141 +30,210 @@ import {
   solscanTokenUrl,
   solscanTxUrl,
 } from "@/lib/api";
-import type { TapeTradeRow, TokenDetailResponse } from "@/lib/types";
+import {
+  collectHumanControls,
+  humanizeGuardNote,
+  humanizeReason,
+  humanizeTokenProgram,
+} from "@/lib/copy";
+import type {
+  CopyGuardVerdict,
+  RwaAssetRow,
+  TapeTradeRow,
+  TokenDetailResponse,
+} from "@/lib/types";
 import { useTradeStream } from "@/lib/use-trade-stream";
 
 const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const DEFAULT_TERMINAL_MINT = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"; // NVDAx live tokenized equity
 
-const HOT_TOKENS: ReadonlyArray<{
+type MarketTab = "all" | "rwa" | "spot";
+type TerminalDeckTab = "tape" | "safety" | "holders" | "flow";
+
+interface WatchlistMarket {
   readonly mint: string;
   readonly symbol: string;
-  readonly note: string;
-}> = [
-  {
-    mint: "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
-    symbol: "PUMP",
-    note: "Solana memecoin launchpad",
-  },
+  readonly name: string;
+  readonly group: "rwa" | "spot";
+  readonly tag: string;
+  readonly priceUsd: number | null;
+  readonly changePct24h: number | null;
+  readonly rtImpactBps: number | null;
+  readonly verdict: CopyGuardVerdict | null;
+  readonly isNegativeControl?: boolean;
+  readonly rwaAsset?: RwaAssetRow;
+}
+
+const CORE_SPOT_MARKETS: ReadonlyArray<WatchlistMarket> = [
   {
     mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
     symbol: "JUP",
-    note: "Jupiter governance",
+    name: "Jupiter",
+    group: "spot",
+    tag: "DEX Aggregator",
+    priceUsd: null,
+    changePct24h: null,
+    rtImpactBps: null,
+    verdict: "SAFE",
+  },
+  {
+    mint: "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+    symbol: "PUMP",
+    name: "Pump.fun",
+    group: "spot",
+    tag: "Launchpad",
+    priceUsd: null,
+    changePct24h: null,
+    rtImpactBps: null,
+    verdict: "CAUTION",
   },
   {
     mint: "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
     symbol: "RAY",
-    note: "Raydium DEX",
+    name: "Raydium",
+    group: "spot",
+    tag: "Solana AMM",
+    priceUsd: null,
+    changePct24h: null,
+    rtImpactBps: null,
+    verdict: "SAFE",
   },
   {
-    mint: "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
-    symbol: "NVDAx",
-    note: "NVIDIA xStock (Token-2022)",
+    mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    symbol: "BONK",
+    name: "Bonk",
+    group: "spot",
+    tag: "Solana Spot",
+    priceUsd: null,
+    changePct24h: null,
+    rtImpactBps: null,
+    verdict: "SAFE",
   },
   {
-    mint: "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB",
-    symbol: "TSLAx",
-    note: "Tesla xStock (Token-2022)",
-  },
-  {
-    mint: "6yqHep7MGiy3tTkQv54BkjiATGdVszWZCp36j1VPCsF3",
-    symbol: "NVDA (Securitize)",
-    note: "Frozen negative control",
+    mint: "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump",
+    symbol: "Fartcoin",
+    name: "Fartcoin",
+    group: "spot",
+    tag: "Solana Spot",
+    priceUsd: null,
+    changePct24h: null,
+    rtImpactBps: null,
+    verdict: "SAFE",
   },
 ];
 
-function safeExternalUrl(raw: string): string | null {
-  try {
-    const u = new URL(raw);
-    return u.protocol === "https:" ? u.toString() : null;
-  } catch {
-    return null;
+function categoryShortLabel(category: RwaAssetRow["category"]): string {
+  switch (category) {
+    case "tokenized-equity":
+      return "Equity";
+    case "tokenized-etf":
+      return "ETF";
+    case "commodity":
+      return "Commodity";
+    case "treasury":
+      return "Treasury";
   }
 }
 
-function dedupeWebsites(
-  websites: ReadonlyArray<string>,
-): ReadonlyArray<{ readonly href: string; readonly label: string }> {
-  const seen = new Set<string>();
-  const unique: Array<{ href: string; host: string; path: string }> = [];
-
-  for (const raw of websites) {
-    const safe = safeExternalUrl(raw);
-    if (!safe) continue;
-    try {
-      const parsed = new URL(safe);
-      const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
-      const cleanPath = parsed.pathname.replace(/\/+$/, "");
-      const normKey = `${host}${cleanPath}${parsed.search}`;
-      if (seen.has(normKey)) continue;
-      seen.add(normKey);
-      unique.push({ href: safe, host, path: cleanPath });
-      if (unique.length >= 2) break;
-    } catch {
-      continue;
-    }
-  }
-
-  const usedLabels = new Set<string>();
-  return unique.map((item, idx) => {
-    let label = idx === 0 ? "Website" : item.host;
-    if (usedLabels.has(label)) {
-      label = item.path ? `${item.host}${item.path}` : item.host;
-    }
-    usedLabels.add(label);
-    return { href: item.href, label };
-  });
+function verdictDotClass(verdict: CopyGuardVerdict | null): string {
+  if (verdict === "SAFE") return "status-dot-good";
+  if (verdict === "CAUTION") return "status-dot-warn";
+  if (verdict === "BLOCKED") return "status-dot-bad";
+  return "";
 }
 
-function TokenDetailClient() {
+function TokenTerminalClient() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const mintParam = (searchParams.get("mint") ?? "").trim();
+  const rawMintParam = (searchParams.get("mint") ?? "").trim();
+  const effectiveMint = rawMintParam.length > 0 ? rawMintParam : DEFAULT_TERMINAL_MINT;
 
-  const [inputMint, setInputMint] = useState(mintParam);
-  const [inputError, setInputError] = useState<string | null>(null);
+  const [marketTab, setMarketTab] = useState<MarketTab>("all");
+  const [marketFilter, setMarketFilter] = useState("");
+  const [deckTab, setDeckTab] = useState<TerminalDeckTab>("tape");
+  const [copiedMint, setCopiedMint] = useState(false);
+
+  const [rwaAssets, setRwaAssets] = useState<ReadonlyArray<RwaAssetRow>>([]);
+  const [marketHoursStatus, setMarketHoursStatus] = useState<string | null>(null);
+  const [tapeSpotTokens, setTapeSpotTokens] = useState<ReadonlyArray<WatchlistMarket>>([]);
+
   const [reloadSeq, setReloadSeq] = useState(0);
   const [data, setData] = useState<TokenDetailResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const currentData = data && data.mint === mintParam ? data : null;
+  // Load live unified Markets Watchlist (all 10 RWAs + active Solana spot markets)
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      fetchRwas().catch(() => null),
+      fetchOverview().catch(() => null),
+    ]).then(([rwasRes, overviewRes]) => {
+      if (cancelled) return;
+      if (rwasRes) {
+        setRwaAssets(rwasRes.assets);
+        setMarketHoursStatus(rwasRes.marketHoursStatus);
+      }
+      if (overviewRes) {
+        const seen = new Set<string>(CORE_SPOT_MARKETS.map((m) => m.mint));
+        const extra: WatchlistMarket[] = [];
+        for (const t of overviewRes.recentTape) {
+          if (!t.tokenMint || seen.has(t.tokenMint)) continue;
+          seen.add(t.tokenMint);
+          extra.push({
+            mint: t.tokenMint,
+            symbol: t.tokenSymbol,
+            name: t.tokenSymbol,
+            group: "spot",
+            tag: "Active Flow",
+            priceUsd: t.priceUsd,
+            changePct24h: null,
+            rtImpactBps: null,
+            verdict: null,
+          });
+          if (extra.length >= 6) break;
+        }
+        setTapeSpotTokens(extra);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const currentData = data && data.mint === effectiveMint ? data : null;
+  const matchedRwa = useMemo(
+    () => rwaAssets.find((a) => a.mint === effectiveMint) ?? null,
+    [rwaAssets, effectiveMint],
+  );
+
   const resolvedPoolAddress =
-    currentData?.poolAddress && currentData.poolAddress !== mintParam
+    currentData?.poolAddress && currentData.poolAddress !== effectiveMint
       ? currentData.poolAddress
       : currentData?.smartMoneyConcentration.activeSwarm?.poolAddress &&
-          currentData.smartMoneyConcentration.activeSwarm.poolAddress !== mintParam
+          currentData.smartMoneyConcentration.activeSwarm.poolAddress !== effectiveMint
         ? currentData.smartMoneyConcentration.activeSwarm.poolAddress
         : null;
 
   const stream = useTradeStream({
-    enabled: Boolean(mintParam && BASE58_RE.test(mintParam) && currentData),
-    mint: mintParam || null,
+    enabled: Boolean(BASE58_RE.test(effectiveMint) && currentData),
+    mint: effectiveMint,
     poolAddress: resolvedPoolAddress,
     maxLiveTrades: 40,
   });
 
+  // Fetch token intelligence whenever effectiveMint changes
   useEffect(() => {
-    setInputMint(mintParam);
-  }, [mintParam]);
-
-  useEffect(() => {
-    if (!mintParam) {
-      setData(null);
-      setError(null);
-      setLoading(false);
-      return;
-    }
-    if (!BASE58_RE.test(mintParam)) {
+    if (!BASE58_RE.test(effectiveMint)) {
       setData(null);
       setError("Invalid Solana token mint address (expected base58, 32–44 characters).");
       setLoading(false);
       return;
     }
     let cancelled = false;
-    setData((prev) => (prev && prev.mint === mintParam ? prev : null));
     setLoading(true);
     setError(null);
-    void fetchTokenDetail(mintParam)
+    void fetchTokenDetail(effectiveMint)
       .then((detail) => {
         if (!cancelled) {
           setData(detail);
@@ -169,8 +241,7 @@ function TokenDetailClient() {
       })
       .catch((err: unknown) => {
         if (!cancelled) {
-          setData(null);
-          setError(err instanceof Error ? err.message : "Failed to load token intelligence.");
+          setError(err instanceof Error ? err.message : "Failed to load token terminal data.");
         }
       })
       .finally(() => {
@@ -181,30 +252,83 @@ function TokenDetailClient() {
     return () => {
       cancelled = true;
     };
-  }, [mintParam, reloadSeq]);
+  }, [effectiveMint, reloadSeq]);
 
-  const handleSearch = (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const trimmed = inputMint.trim();
-    if (!BASE58_RE.test(trimmed)) {
-      setInputError("Enter a valid Solana mint address (base58, 32–44 characters).");
-      return;
+  const allMarkets = useMemo<ReadonlyArray<WatchlistMarket>>(() => {
+    const rwaRows: WatchlistMarket[] = rwaAssets.map((a) => ({
+      mint: a.mint,
+      symbol: a.symbol,
+      name: a.name,
+      group: "rwa",
+      tag: a.isNegativeControl ? "KYC-Locked" : `${a.issuer} · ${categoryShortLabel(a.category)}`,
+      priceUsd: a.priceUsd,
+      changePct24h: a.priceChangePct24h,
+      rtImpactBps: a.roundTripImpactBps,
+      verdict: a.copyGuard.verdict,
+      isNegativeControl: a.isNegativeControl,
+      rwaAsset: a,
+    }));
+
+    const seen = new Set<string>(rwaRows.map((r) => r.mint));
+    const spotRows: WatchlistMarket[] = [];
+    for (const row of [...CORE_SPOT_MARKETS, ...tapeSpotTokens]) {
+      if (seen.has(row.mint)) continue;
+      seen.add(row.mint);
+      spotRows.push(row);
     }
-    setInputError(null);
-    router.push(`/token?mint=${encodeURIComponent(trimmed)}`);
+
+    return [...rwaRows, ...spotRows];
+  }, [rwaAssets, tapeSpotTokens]);
+
+  const filteredMarkets = useMemo(() => {
+    const q = marketFilter.trim().toLowerCase();
+    return allMarkets.filter((item) => {
+      if (marketTab !== "all" && item.group !== marketTab) return false;
+      if (!q) return true;
+      return (
+        item.symbol.toLowerCase().includes(q) ||
+        item.name.toLowerCase().includes(q) ||
+        item.tag.toLowerCase().includes(q) ||
+        item.mint.toLowerCase().includes(q)
+      );
+    });
+  }, [allMarkets, marketTab, marketFilter]);
+
+  const selectMint = (mint: string) => {
+    router.push(`/token?mint=${encodeURIComponent(mint)}`);
   };
 
-  const closePrices = useMemo(
-    () => (currentData ? currentData.ohlcv.map((bar) => bar.close).filter((v) => Number.isFinite(v)) : []),
-    [currentData],
-  );
+  const handleMarketFilterSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = marketFilter.trim();
+    if (BASE58_RE.test(trimmed)) {
+      selectMint(trimmed);
+      setMarketFilter("");
+      return;
+    }
+    const first = filteredMarkets[0];
+    if (first) {
+      selectMint(first.mint);
+    }
+  };
 
-  const liveTokenPrice = mintParam ? stream.livePrices[mintParam] ?? null : null;
-  const effectivePriceUsd = liveTokenPrice?.priceUsd ?? currentData?.priceUsd ?? null;
+  const handleCopyMint = async (mint: string) => {
+    try {
+      await navigator.clipboard.writeText(mint);
+      setCopiedMint(true);
+      window.setTimeout(() => setCopiedMint(false), 1800);
+    } catch {
+      // Ignore clipboard errors in restricted contexts
+    }
+  };
+
+  const liveTokenPrice = stream.livePrices[effectiveMint] ?? null;
+  const effectivePriceUsd =
+    liveTokenPrice?.priceUsd ?? currentData?.priceUsd ?? matchedRwa?.priceUsd ?? null;
 
   const mergedTokenTrades = useMemo<ReadonlyArray<TapeTradeRow>>(() => {
     const base = currentData?.smartMoneyConcentration.recentSmartTrades ?? [];
-    const liveForMint = stream.liveTrades.filter((t) => t.tokenMint === mintParam);
+    const liveForMint = stream.liveTrades.filter((t) => t.tokenMint === effectiveMint);
     if (liveForMint.length === 0) return base;
     const seen = new Set<string>();
     const out: TapeTradeRow[] = [];
@@ -216,521 +340,608 @@ function TokenDetailClient() {
       if (out.length >= 30) break;
     }
     return out;
-  }, [currentData, stream.liveTrades, mintParam]);
+  }, [currentData, stream.liveTrades, effectiveMint]);
 
-  if (!mintParam) {
-    return (
-      <section className="card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-        <div>
-          <h1 className="hero-title">Trade &amp; inspect any Solana token with CopyGuard</h1>
-          <p className="card-subtitle">
-            Inspect any SPL or Token-2022 mint for issuer extensions, Jupiter round-trip impact,
-            Mainnet swap simulation, smart-money concentration, and CoinGecko top holders.
-          </p>
+  const ohlcvDeltaPct = useMemo(() => {
+    const bars = currentData?.ohlcv ?? [];
+    if (bars.length < 2) return null;
+    const first = bars[0]?.close;
+    const last = bars[bars.length - 1]?.close;
+    if (!first || !last || first <= 0) return null;
+    return ((last - first) / first) * 100;
+  }, [currentData]);
+
+  const effectiveChangePct =
+    liveTokenPrice?.priceChangePct24h ?? matchedRwa?.priceChangePct24h ?? ohlcvDeltaPct;
+
+  const humanControls = useMemo(
+    () => (currentData ? collectHumanControls(currentData.copyGuard) : []),
+    [currentData],
+  );
+
+  const smartFlowSummary = useMemo(() => {
+    let buyUsd = 0;
+    let sellUsd = 0;
+    let buyCount = 0;
+    let sellCount = 0;
+    const wallets = new Set<string>();
+    for (const t of mergedTokenTrades) {
+      wallets.add(t.walletAddress);
+      if (t.kind === "buy") {
+        buyUsd += t.volumeInUsd;
+        buyCount += 1;
+      } else {
+        sellUsd += t.volumeInUsd;
+        sellCount += 1;
+      }
+    }
+    return {
+      buyUsd,
+      sellUsd,
+      netUsd: buyUsd - sellUsd,
+      buyCount,
+      sellCount,
+      uniqueWallets: wallets.size,
+    };
+  }, [mergedTokenTrades]);
+
+  const isUsOpen = marketHoursStatus === "US Equities Open";
+  const scaledMultiplier = currentData?.copyGuard.scaledUiMultiplier ?? null;
+  const hasSplitMultiplier =
+    scaledMultiplier !== null && Math.abs(scaledMultiplier - 1) > 1e-6;
+
+  return (
+    <div className="pro-terminal-shell">
+      {/* Compact Mobile/Tablet Quick Market Strip (visible < 1280px) */}
+      <div className="terminal-mobile-markets" aria-label="Quick market switch">
+        <div className="terminal-mobile-markets-row">
+          {allMarkets.slice(0, 12).map((m) => (
+            <button
+              key={m.mint}
+              type="button"
+              className={`terminal-chip-btn ${m.mint === effectiveMint ? "terminal-chip-btn-active" : ""}`}
+              onClick={() => selectMint(m.mint)}
+            >
+              <span className={`status-dot ${verdictDotClass(m.verdict)}`} aria-hidden="true" />
+              <span className="mono">{m.symbol}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Top Compact Terminal Ticker Bar */}
+      <section className="card terminal-ticker-bar">
+        <div className="terminal-ticker-identity">
+          <div className="terminal-ticker-title-row">
+            <h1 className="terminal-ticker-symbol">
+              {currentData?.symbol ?? matchedRwa?.symbol ?? shortAddress(effectiveMint, 5, 4)}
+            </h1>
+            {currentData?.name || matchedRwa?.name ? (
+              <span className="text-muted terminal-ticker-name">
+                {currentData?.name ?? matchedRwa?.name}
+              </span>
+            ) : null}
+            {currentData ? (
+              <CopyGuardBadge verdict={currentData.copyGuard.verdict} compact />
+            ) : null}
+            {matchedRwa ? (
+              <Pill tone="cyan">{categoryShortLabel(matchedRwa.category)}</Pill>
+            ) : (
+              <Pill tone="neutral">Solana Spot</Pill>
+            )}
+            {matchedRwa && marketHoursStatus ? (
+              <span className={`caption mono ${isUsOpen ? "text-long" : "text-amber"}`}>
+                <span
+                  className={`status-dot ${isUsOpen ? "status-dot-good" : "status-dot-warn"}`}
+                  style={{ display: "inline-block", marginRight: 6 }}
+                  aria-hidden="true"
+                />
+                {marketHoursStatus}
+              </span>
+            ) : null}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: "var(--text-sm)", color: "var(--ink-muted)" }}>
+            <span className="mono">{shortAddress(effectiveMint, 6, 6)}</span>
+            <button
+              type="button"
+              className="wallet-drawer-copy-btn"
+              onClick={() => void handleCopyMint(effectiveMint)}
+            >
+              {copiedMint ? "Copied" : "Copy mint"}
+            </button>
+            <a
+              href={solscanTokenUrl(effectiveMint)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-link"
+            >
+              Solscan ↗
+            </a>
+            {currentData ? (
+              <span>· {humanizeTokenProgram(currentData.copyGuard.tokenProgramLabel)}</span>
+            ) : null}
+          </div>
         </div>
 
-        <form onSubmit={handleSearch} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <input
-            type="text"
-            className="input mono"
-            value={inputMint}
-            onChange={(e) => {
-              setInputMint(e.target.value);
-              if (inputError) setInputError(null);
-            }}
-            placeholder="Paste a Solana SPL or Token-2022 mint address..."
-            aria-label="Solana token mint address"
-            style={{ flex: "1 1 320px" }}
-          />
-          <button type="submit" className="btn btn-primary">
-            Inspect token
-          </button>
-        </form>
-        {inputError ? (
-          <div className="text-short" style={{ fontSize: "var(--text-sm)" }}>
-            {inputError}
-          </div>
-        ) : null}
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div className="kpi-label">Hot tokens &amp; RWA controls</div>
-          <div
-            className="stat-strip"
-            style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(240px, 100%), 1fr))" }}
-          >
-            {HOT_TOKENS.map((t) => {
-              const isFrozenControl =
-                t.mint === "6yqHep7MGiy3tTkQv54BkjiATGdVszWZCp36j1VPCsF3";
-              return (
-                <div
-                  key={t.mint}
-                  className="stat-cell"
-                  style={{ justifyContent: "space-between", gap: 12 }}
+        <div className="terminal-ticker-metrics">
+          <div className="terminal-ticker-price-block">
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              {stream.status === "live" ? (
+                <span
+                  className="stream-live-pill stream-live-pill-live"
+                  title="Live CoinGecko WebSocket price stream"
                 >
-                  <Link
-                    href={`/token?mint=${encodeURIComponent(t.mint)}`}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                      textDecoration: "none",
-                      minWidth: 0,
-                    }}
-                  >
-                    <div className="title-lg">{t.symbol}</div>
-                    <div className="caption">{t.note}</div>
-                    <div className="mono caption">{shortAddress(t.mint, 6, 6)}</div>
-                  </Link>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <TradeTrigger
-                      tokenMint={t.mint}
-                      symbol={t.symbol}
-                      variant={isFrozenControl ? "inline" : "primary"}
-                      label={isFrozenControl ? "Inspect block" : `Buy ${t.symbol}`}
-                    />
-                    <Link
-                      href={`/token?mint=${encodeURIComponent(t.mint)}`}
-                      className="text-link"
-                    >
-                      Details →
-                    </Link>
-                  </div>
-                </div>
-              );
-            })}
+                  <span className="stream-live-dot" aria-hidden="true" />
+                  LIVE
+                </span>
+              ) : null}
+              <span className="terminal-price-val mono num">
+                {formatUsd(effectivePriceUsd)}
+              </span>
+            </div>
+            {effectiveChangePct !== null ? (
+              <span
+                className={`mono num ${effectiveChangePct >= 0 ? "text-long" : "text-short"}`}
+                style={{ fontSize: "var(--text-sm)", fontWeight: 600 }}
+              >
+                {effectiveChangePct >= 0 ? "+" : ""}
+                {effectiveChangePct.toFixed(2)}%
+              </span>
+            ) : null}
+          </div>
+
+          <div className="terminal-ticker-kv">
+            <span className="kpi-label">24h Vol</span>
+            <span className="mono num" style={{ fontWeight: 600 }}>
+              {formatCompactUsd(currentData?.volume24hUsd ?? matchedRwa?.volume24hUsd)}
+            </span>
+          </div>
+          <div className="terminal-ticker-kv">
+            <span className="kpi-label">Liquidity</span>
+            <span className="mono num" style={{ fontWeight: 600 }}>
+              {formatCompactUsd(currentData?.totalReserveInUsd ?? matchedRwa?.reserveInUsd)}
+            </span>
+          </div>
+          <div className="terminal-ticker-kv">
+            <span className="kpi-label">RT Cost</span>
+            <span className="mono num" style={{ fontWeight: 600 }}>
+              {formatBps(
+                currentData?.copyGuard.roundTripImpactBps ?? matchedRwa?.roundTripImpactBps ?? null,
+              )}
+            </span>
+          </div>
+          <div className="terminal-ticker-kv">
+            <span className="kpi-label">{hasSplitMultiplier ? "Split Adj" : "Top-10"}</span>
+            <span className="mono num text-cyan" style={{ fontWeight: 600 }}>
+              {hasSplitMultiplier && scaledMultiplier !== null
+                ? formatMultiplier(scaledMultiplier)
+                : currentData?.copyGuard.top10HolderPct !== null &&
+                    currentData?.copyGuard.top10HolderPct !== undefined
+                  ? `${currentData.copyGuard.top10HolderPct.toFixed(1)}%`
+                  : "—"}
+            </span>
           </div>
         </div>
       </section>
-    );
-  }
 
-  if ((loading || (!currentData && !error)) && !currentData) {
-    return (
-      <div className="token-terminal-grid">
-        <div style={{ display: "flex", flexDirection: "column", gap: 18, minWidth: 0 }}>
-          <div className="card skeleton" style={{ height: 180 }} />
-          <div className="card skeleton" style={{ height: 260 }} />
-          <div className="card skeleton" style={{ height: 220 }} />
-        </div>
-        <aside className="token-terminal-rail">
-          <div className="card skeleton" style={{ height: 340 }} />
-          <div className="card skeleton" style={{ height: 240 }} />
-        </aside>
-      </div>
-    );
-  }
+      {/* Main 3-Column Pro Trading Workspace */}
+      <div className="pro-terminal-grid">
+        {/* Left Markets Rail (Desktop >= 1280px) */}
+        <aside className="card market-rail" aria-label="Solana and RWA markets">
+          <div className="market-rail-head">
+            <span className="card-title">Markets</span>
+            <span className="caption mono">{filteredMarkets.length}</span>
+          </div>
 
-  if (error && !currentData) {
-    return (
-      <div className="card empty-state" style={{ gap: 12 }}>
-        <div className="text-short" style={{ fontWeight: 600 }}>
-          Token inspection failed
-        </div>
-        <p className="text-muted" style={{ margin: 0 }}>
-          {error}
-        </p>
-        <div style={{ display: "flex", gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setReloadSeq((n) => n + 1)}
-          >
-            Retry
-          </button>
-          <Link href="/token" className="btn btn-ghost">
-            Pick another token
-          </Link>
-        </div>
-      </div>
-    );
-  }
-
-  if (!currentData || !data) return null;
-
-  const { copyGuard, smartMoneyConcentration, topHolders } = currentData;
-  const activeSwarm = smartMoneyConcentration.activeSwarm;
-  const firstClose = closePrices[0] ?? null;
-  const lastClose = closePrices.length > 0 ? closePrices[closePrices.length - 1] : null;
-  const ohlcvDeltaPct =
-    firstClose && lastClose && firstClose > 0
-      ? ((lastClose - firstClose) / firstClose) * 100
-      : null;
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-      <div className="token-terminal-grid">
-        {/* Left Column: Token Header, Smart-Money Swarm & Trades, Top Holders */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 18, minWidth: 0 }}>
-          {/* Token Header + OHLCV Sparkline */}
-          <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "flex-start",
-                gap: 16,
-                flexWrap: "wrap",
-              }}
-            >
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <h1 className="hero-title">{data.symbol}</h1>
-                  {data.name ? <span className="text-muted">{data.name}</span> : null}
-                  <CopyGuardBadge verdict={copyGuard.verdict} />
-                  <span
-                    className={
-                      copyGuard.tokenProgramLabel === "Token-2022"
-                        ? "mono text-cyan"
-                        : "mono text-muted"
-                    }
-                    style={{ fontSize: "var(--text-sm)" }}
-                  >
-                    {copyGuard.tokenProgramLabel}
-                  </span>
-                </div>
-                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="mono caption" style={{ overflowWrap: "anywhere" }}>
-                    {data.mint}
-                  </span>
-                  <a
-                    href={solscanTokenUrl(data.mint)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-link"
-                  >
-                    Solscan ↗
-                  </a>
-                  {dedupeWebsites(data.websites).map((site) => (
-                    <a
-                      key={site.href}
-                      href={site.href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="caption"
-                    >
-                      {site.label} ↗
-                    </a>
-                  ))}
-                </div>
-              </div>
-
-              {/* OHLCV Sparkline Block */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 14,
-                  flexWrap: "wrap",
-                }}
+          <div className="tab-strip market-rail-tabs" role="group" aria-label="Market category">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "rwa", label: "Stocks & RWAs" },
+                { id: "spot", label: "Solana" },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`tab-btn ${marketTab === t.id ? "tab-btn-active" : ""}`}
+                aria-pressed={marketTab === t.id}
+                onClick={() => setMarketTab(t.id)}
               >
-                <div style={{ textAlign: "right" }}>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                    {stream.status === "live" ? (
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          <form onSubmit={handleMarketFilterSubmit}>
+            <input
+              type="search"
+              className="input mono market-rail-search"
+              value={marketFilter}
+              onChange={(e) => setMarketFilter(e.target.value)}
+              placeholder="Filter ticker or paste mint…"
+              aria-label="Filter markets or paste Solana mint address"
+              spellCheck={false}
+            />
+          </form>
+
+          <div className="market-rail-list" role="list">
+            {filteredMarkets.map((item) => {
+              const isSelected = item.mint === effectiveMint;
+              const livePx = stream.livePrices[item.mint]?.priceUsd ?? item.priceUsd;
+              const chg = item.changePct24h;
+              return (
+                <button
+                  key={item.mint}
+                  type="button"
+                  role="listitem"
+                  className={`market-row ${isSelected ? "market-row-active" : ""}`}
+                  onClick={() => selectMint(item.mint)}
+                >
+                  <div className="market-row-left">
+                    <div className="market-row-sym-line">
                       <span
-                        className="stream-live-pill stream-live-pill-live"
-                        title="Real-time CoinGecko OnchainSimpleTokenPrice WebSocket"
-                      >
-                        <span className="stream-live-dot" aria-hidden="true" />
-                        LIVE
-                      </span>
-                    ) : null}
-                    <div className="kpi-value">{formatUsd(effectivePriceUsd)}</div>
+                        className={`status-dot ${verdictDotClass(item.verdict)}`}
+                        aria-hidden="true"
+                      />
+                      <span className="market-row-sym">{item.symbol}</span>
+                    </div>
+                    <span className="market-row-tag">{item.tag}</span>
                   </div>
-                  {liveTokenPrice?.priceChangePct24h !== null &&
-                  liveTokenPrice?.priceChangePct24h !== undefined ? (
-                    <div
-                      className={`mono num ${liveTokenPrice.priceChangePct24h >= 0 ? "text-long" : "text-short"}`}
-                      style={{ fontSize: "var(--text-sm)" }}
-                    >
-                      {liveTokenPrice.priceChangePct24h >= 0 ? "+" : ""}
-                      {liveTokenPrice.priceChangePct24h.toFixed(2)}% (24h live)
-                    </div>
-                  ) : ohlcvDeltaPct !== null ? (
-                    <div
-                      className={`mono num ${ohlcvDeltaPct >= 0 ? "text-long" : "text-short"}`}
-                      style={{ fontSize: "var(--text-sm)" }}
-                    >
-                      {ohlcvDeltaPct >= 0 ? "+" : ""}
-                      {ohlcvDeltaPct.toFixed(2)}% (OHLCV window)
-                    </div>
-                  ) : null}
-                </div>
-                <Sparkline data={closePrices} width={160} height={44} />
-              </div>
-            </div>
-
-            {/* Token KPI Strip */}
-            <div className="stat-strip">
-              <div className="stat-cell">
-                <div className="kpi-label">24h volume</div>
-                <div className="stat-value">{formatCompactUsd(data.volume24hUsd)}</div>
-                <div className="kpi-sub">Onchain DEX volume</div>
-              </div>
-              <div className="stat-cell">
-                <div className="kpi-label">Total pool reserve</div>
-                <div className="stat-value">{formatCompactUsd(data.totalReserveInUsd)}</div>
-                <div className="kpi-sub">
-                  RT impact:{" "}
-                  {copyGuard.roundTripImpactBps !== null
-                    ? formatBps(copyGuard.roundTripImpactBps)
-                    : "—"}
-                </div>
-              </div>
-              <div className="stat-cell">
-                <div className="kpi-label">FDV / market cap</div>
-                <div className="stat-value">
-                  {formatCompactUsd(data.fdvUsd ?? data.marketCapUsd)}
-                </div>
-                <div className="kpi-sub">
-                  MCap: {formatCompactUsd(data.marketCapUsd)}
-                </div>
-              </div>
-              <div className="stat-cell">
-                <div className="kpi-label">CoinGecko GT score</div>
-                <div className="stat-value text-cyan">
-                  {data.gtScore !== null ? `${data.gtScore.toFixed(1)} / 100` : "—"}
-                </div>
-                <div className="kpi-sub">
-                  Top-10 holders:{" "}
-                  {copyGuard.top10HolderPct !== null
-                    ? `${copyGuard.top10HolderPct.toFixed(1)}%`
-                    : "—"}
-                </div>
-              </div>
-            </div>
-          </section>
-
-          {/* Active Smart-Money Swarm & Recent Smart Trades */}
-          <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div className="card-header" style={{ marginBottom: 0 }}>
-              <div>
-                <h2 className="card-title">Active smart-money Swarm &amp; recent smart trades</h2>
-                <p className="card-subtitle">
-                  Formal Swarm formation status and tracked human wallet fills on {data.symbol}
-                </p>
-              </div>
-              <Link href="/research" className="btn btn-ghost">
-                Research &amp; Crucible →
-              </Link>
-            </div>
-
-            {activeSwarm ? (
-              <div
-                className="alert-callout"
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: 12,
-                }}
-              >
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <PhaseBadge phase={activeSwarm.phase} />
-                    <DirectionBadge direction={activeSwarm.direction} />
-                    <span className="mono text-cyan">
-                      {activeSwarm.independentClusters}/{activeSwarm.requiredClusters} independent
-                      clusters
+                  <div className="market-row-right mono num">
+                    <span className="market-row-px">
+                      {livePx !== null ? formatUsd(livePx) : "—"}
                     </span>
-                    {activeSwarm.proofWallIndex > 0 ? (
-                      <span className="text-long">Proof Wall #{activeSwarm.proofWallIndex}</span>
-                    ) : null}
+                    <span
+                      className={`market-row-sub ${
+                        chg === null
+                          ? "text-muted"
+                          : chg >= 0
+                            ? "text-long"
+                            : "text-short"
+                      }`}
+                    >
+                      {chg !== null
+                        ? `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`
+                        : item.rtImpactBps !== null
+                          ? `${Math.round(item.rtImpactBps)} bps`
+                          : item.isNegativeControl
+                            ? "Blocked"
+                            : "Spot"}
+                    </span>
                   </div>
-                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                    {activeSwarm.walletAddresses.map((addr) => (
-                      <Link
-                        key={addr}
-                        href={`/wallet?address=${encodeURIComponent(addr)}`}
-                        className="text-link mono"
-                      >
-                        {shortAddress(addr)}
-                      </Link>
-                    ))}
-                  </div>
-                </div>
-                <div className="mono num" style={{ textAlign: "right" }}>
-                  <div className="caption">RT impact at confirm</div>
-                  <div style={{ fontWeight: 700 }}>{formatBps(activeSwarm.roundTripImpactBps)}</div>
-                </div>
+                </button>
+              );
+            })}
+            {filteredMarkets.length === 0 ? (
+              <div className="caption" style={{ padding: "14px 8px", textAlign: "center" }}>
+                No matching ticker. Press Enter on any Solana mint address to inspect it.
               </div>
-            ) : (
-              <div className="caption">
-                No active confirmed Swarm formation for {data.symbol} in the current window.
-              </div>
-            )}
+            ) : null}
+          </div>
+        </aside>
 
-            {mergedTokenTrades.length === 0 ? (
-              <div className="empty-state">No recent tracked smart-money fills for this token.</div>
-            ) : (
-              <div className="data-table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Side</th>
-                      <th>Wallet</th>
-                      <th className="num">Volume (USD)</th>
-                      <th>DEX</th>
-                      <th>Tx</th>
-                      <th className="num">Time</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {mergedTokenTrades.map((t) => (
-                      <tr key={t.id}>
-                        <td>
-                          <DirectionBadge direction={t.kind} />
-                        </td>
-                        <td>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <Link
-                              href={`/wallet?address=${encodeURIComponent(t.walletAddress)}`}
-                              className="mono"
-                            >
-                              {shortAddress(t.walletAddress)}
-                            </Link>
-                            <EpistemicVerdictBadge verdict={t.walletEpistemicVerdict} />
-                            {t.walletTier ? <TierBadge tier={t.walletTier} /> : null}
-                          </div>
-                        </td>
-                        <td
-                          className={`mono num ${t.kind === "buy" ? "text-long" : "text-short"}`}
-                        >
-                          {formatCompactUsd(t.volumeInUsd)}
-                        </td>
-                        <td className="mono text-muted">{t.poolDex ?? "solana-dex"}</td>
-                        <td>
-                          <a
-                            href={solscanTxUrl(t.txHash)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="mono text-cyan"
-                          >
-                            {shortAddress(t.txHash)} ↗
-                          </a>
-                        </td>
-                        <td className="mono num text-muted">
-                          {formatRelativeTime(t.blockTimestamp)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+        {/* Center Main Stage: Interactive Candlestick Chart + Tabbed Analytics Deck */}
+        <div className="pro-terminal-center">
+          {error && !currentData ? (
+            <section className="card empty-state" style={{ gap: 12 }}>
+              <div className="text-short" style={{ fontWeight: 600 }}>
+                Unable to load market data
               </div>
-            )}
-          </section>
-
-          {/* CoinGecko Top Holders Table */}
-          <section className="card">
-            <div className="card-header">
-              <div>
-                <h2 className="card-title">CoinGecko top holders ({topHolders.length})</h2>
-                <p className="card-subtitle">Largest onchain holders and supply concentration</p>
+              <p className="text-muted" style={{ margin: 0 }}>
+                {error}
+              </p>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setReloadSeq((n) => n + 1)}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => selectMint(DEFAULT_TERMINAL_MINT)}
+                >
+                  Open NVDAx
+                </button>
               </div>
+            </section>
+          ) : loading && !currentData ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <div className="card skeleton" style={{ height: 470 }} />
+              <div className="card skeleton" style={{ height: 280 }} />
             </div>
+          ) : currentData ? (
+            <>
+              <TokenCandleChart
+                mint={currentData.mint}
+                symbol={currentData.symbol}
+                poolAddress={resolvedPoolAddress}
+                initialCandles={currentData.ohlcv}
+                livePriceUsd={effectivePriceUsd}
+                trades={mergedTokenTrades}
+                isBlockedFrozen={currentData.copyGuard.defaultAccountStateFrozen}
+                blockSummary={
+                  currentData.copyGuard.reasons[0]
+                    ? humanizeReason(currentData.copyGuard.reasons[0])
+                    : null
+                }
+              />
 
-            {topHolders.length === 0 ? (
-              <div className="empty-state">Top holder breakdown unavailable for this mint.</div>
-            ) : (
-              <div className="data-table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th className="num">Rank</th>
-                      <th>Holder address</th>
-                      <th className="num">Supply %</th>
-                      <th className="num">Value (USD)</th>
-                      <th className="num">Realized PnL</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {topHolders.map((h) => (
-                      <tr key={`${h.rank}-${h.address}`}>
-                        <td className="mono num text-muted">#{h.rank}</td>
-                        <td>
-                          <Link
-                            href={`/wallet?address=${encodeURIComponent(h.address)}`}
-                            className="mono"
-                            style={{ fontWeight: 600 }}
-                          >
-                            {shortAddress(h.address, 6, 6)}
-                          </Link>
-                          {h.label ? <div className="caption">{h.label}</div> : null}
-                        </td>
-                        <td className="mono num">
-                          {h.percentage !== null ? `${h.percentage.toFixed(2)}%` : "—"}
-                        </td>
-                        <td className="mono num">{formatCompactUsd(h.valueUsd)}</td>
-                        <td
-                          className={`mono num ${
-                            h.realizedPnlUsd === null
-                              ? "text-muted"
-                              : h.realizedPnlUsd >= 0
-                                ? "text-long"
-                                : "text-short"
-                          }`}
-                        >
-                          {formatSignedUsd(h.realizedPnlUsd)}
-                        </td>
-                        <td>
-                          <div style={{ display: "inline-flex", gap: 12 }}>
-                            <Link
-                              href={`/diagnose?address=${encodeURIComponent(h.address)}`}
-                              className="text-link"
-                            >
-                              Diagnose
-                            </Link>
-                            <a
-                              href={solscanAccountUrl(h.address)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-link"
-                            >
-                              Solscan ↗
-                            </a>
-                          </div>
-                        </td>
-                      </tr>
+              {/* Tabbed Bottom Analytics Deck */}
+              <section className="card terminal-deck">
+                <div className="terminal-deck-head">
+                  <div className="tab-strip" role="tablist" aria-label="Token analytics views">
+                    {(
+                      [
+                        { id: "tape", label: `Live Tape (${mergedTokenTrades.length})` },
+                        { id: "safety", label: "Safety & Controls" },
+                        { id: "holders", label: `Top Holders (${currentData.topHolders.length})` },
+                        { id: "flow", label: "Smart Flow" },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={deckTab === t.id}
+                        className={`tab-btn ${deckTab === t.id ? "tab-btn-active" : ""}`}
+                        onClick={() => setDeckTab(t.id)}
+                      >
+                        {t.label}
+                      </button>
                     ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+                  </div>
+                  <Link href="/research" className="text-link">
+                    Live Forward Audit →
+                  </Link>
+                </div>
+
+                {deckTab === "tape" ? (
+                  mergedTokenTrades.length === 0 ? (
+                    <div className="empty-state">
+                      No recent tracked fills for {currentData.symbol} in the current window.
+                    </div>
+                  ) : (
+                    <div className="data-table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th>Side</th>
+                            <th>Wallet</th>
+                            <th className="num">Size (USD)</th>
+                            <th>Venue</th>
+                            <th>Tx</th>
+                            <th className="num">Time</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {mergedTokenTrades.map((t) => (
+                            <tr key={t.id}>
+                              <td>
+                                <DirectionBadge direction={t.kind} />
+                              </td>
+                              <td>
+                                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  <WalletTrigger address={t.walletAddress} />
+                                  <EpistemicVerdictBadge verdict={t.walletEpistemicVerdict} />
+                                  {t.walletTier ? <TierBadge tier={t.walletTier} /> : null}
+                                </div>
+                              </td>
+                              <td
+                                className={`mono num ${t.kind === "buy" ? "text-long" : "text-short"}`}
+                                style={{ fontWeight: 600 }}
+                              >
+                                {formatCompactUsd(t.volumeInUsd)}
+                              </td>
+                              <td className="mono text-muted">{t.poolDex ?? "solana-dex"}</td>
+                              <td>
+                                <a
+                                  href={solscanTxUrl(t.txHash)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="mono text-cyan"
+                                >
+                                  {shortAddress(t.txHash)} ↗
+                                </a>
+                              </td>
+                              <td className="mono num text-muted">
+                                {formatRelativeTime(t.blockTimestamp)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )
+                ) : null}
+
+                {deckTab === "safety" ? (
+                  <CopyGuardPanel assessment={currentData.copyGuard} embedded />
+                ) : null}
+
+                {deckTab === "holders" ? (
+                  currentData.topHolders.length === 0 ? (
+                    <div className="empty-state">
+                      Top holder breakdown unavailable for {currentData.symbol}.
+                    </div>
+                  ) : (
+                    <div className="data-table-wrap">
+                      <table className="data-table">
+                        <thead>
+                          <tr>
+                            <th className="num">Rank</th>
+                            <th>Holder</th>
+                            <th className="num">Supply %</th>
+                            <th className="num">Value (USD)</th>
+                            <th className="num">Realized PnL</th>
+                            <th>Inspect</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {currentData.topHolders.map((h) => (
+                            <tr key={`${h.rank}-${h.address}`}>
+                              <td className="mono num text-muted">#{h.rank}</td>
+                              <td>
+                                <WalletTrigger address={h.address} />
+                                {h.label ? <div className="caption">{h.label}</div> : null}
+                              </td>
+                              <td className="mono num">
+                                {h.percentage !== null ? `${h.percentage.toFixed(2)}%` : "—"}
+                              </td>
+                              <td className="mono num">{formatCompactUsd(h.valueUsd)}</td>
+                              <td
+                                className={`mono num ${
+                                  h.realizedPnlUsd === null
+                                    ? "text-muted"
+                                    : h.realizedPnlUsd >= 0
+                                      ? "text-long"
+                                      : "text-short"
+                                }`}
+                              >
+                                {formatSignedUsd(h.realizedPnlUsd)}
+                              </td>
+                              <td>
+                                <div style={{ display: "inline-flex", gap: 12 }}>
+                                  <Link
+                                    href={`/diagnose?address=${encodeURIComponent(h.address)}`}
+                                    className="text-link"
+                                  >
+                                    Diagnose
+                                  </Link>
+                                  <a
+                                    href={solscanAccountUrl(h.address)}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-link"
+                                  >
+                                    Solscan ↗
+                                  </a>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )
+                ) : null}
+
+                {deckTab === "flow" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div className="stat-strip">
+                      <div className="stat-cell">
+                        <span className="kpi-label">Tracked Buy Flow</span>
+                        <span className="stat-value text-long">
+                          {formatCompactUsd(smartFlowSummary.buyUsd)}
+                        </span>
+                        <span className="kpi-sub">{smartFlowSummary.buyCount} fills</span>
+                      </div>
+                      <div className="stat-cell">
+                        <span className="kpi-label">Tracked Sell Flow</span>
+                        <span className="stat-value text-short">
+                          {formatCompactUsd(smartFlowSummary.sellUsd)}
+                        </span>
+                        <span className="kpi-sub">{smartFlowSummary.sellCount} fills</span>
+                      </div>
+                      <div className="stat-cell">
+                        <span className="kpi-label">Net Tracked Flow</span>
+                        <span
+                          className={`stat-value ${smartFlowSummary.netUsd >= 0 ? "text-long" : "text-short"}`}
+                        >
+                          {formatSignedUsd(smartFlowSummary.netUsd)}
+                        </span>
+                        <span className="kpi-sub">
+                          {smartFlowSummary.uniqueWallets} unique wallets
+                        </span>
+                      </div>
+                      <div className="stat-cell">
+                        <span className="kpi-label">Safety Status</span>
+                        <span className="stat-value">
+                          {currentData.copyGuard.verdict}
+                        </span>
+                        <span className="kpi-sub">
+                          {humanizeGuardNote(currentData.copyGuard)}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="caption" style={{ margin: 0 }}>
+                      SolaSwarm separates verified on-chain traders from automated market makers and
+                      tracks live forward performance net of real execution quotes.
+                    </p>
+                  </div>
+                ) : null}
+              </section>
+            </>
+          ) : null}
         </div>
 
-        {/* Right Sticky Rail: TradeTicket above the fold + CopyGuardPanel */}
-        <aside className="token-terminal-rail">
-          <TradeTicket
-            key={data.mint}
-            tokenMint={data.mint}
-            symbol={data.symbol}
-            priceUsd={effectivePriceUsd}
-            initialAssessment={copyGuard}
-            showAgentDisclosure
-          />
-          <CopyGuardPanel assessment={copyGuard} />
+        {/* Right Sticky Execution Rail */}
+        <aside className="pro-terminal-rail">
+          {currentData ? (
+            <>
+              <TradeTicket
+                key={currentData.mint}
+                tokenMint={currentData.mint}
+                symbol={currentData.symbol}
+                priceUsd={effectivePriceUsd}
+                initialAssessment={currentData.copyGuard}
+                showAgentDisclosure
+              />
+
+              {/* Compact Pre-Trade Safety Summary Card (links to full Safety & Controls tab) */}
+              <section className="card" style={{ gap: 10 }}>
+                <div className="card-header">
+                  <h2 className="card-title">Pre-trade safety</h2>
+                  <CopyGuardBadge verdict={currentData.copyGuard.verdict} compact />
+                </div>
+                <p className="caption" style={{ margin: 0, lineHeight: 1.5 }}>
+                  {humanControls.length > 0
+                    ? humanControls[0]
+                    : "No restrictive issuer controls detected. Standard Solana execution rules apply."}
+                </p>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span className="caption mono">
+                    {humanControls.length > 0
+                      ? `${humanControls.length} control${humanControls.length === 1 ? "" : "s"} inspected`
+                      : "Clean mint"}
+                  </span>
+                  <button
+                    type="button"
+                    className="wallet-drawer-copy-btn"
+                    onClick={() => setDeckTab("safety")}
+                  >
+                    Inspect full controls →
+                  </button>
+                </div>
+              </section>
+            </>
+          ) : (
+            <div className="card skeleton" style={{ height: 420 }} />
+          )}
         </aside>
       </div>
 
-      <ProvenanceFooter provenance={data.provenance} />
+      <ProvenanceFooter provenance={currentData?.provenance} />
     </div>
   );
 }
 
 export default function TokenPage() {
   return (
-    <Suspense fallback={<div className="card skeleton">Loading token intelligence...</div>}>
-      <TokenDetailClient />
+    <Suspense fallback={<div className="card skeleton" style={{ height: 520 }} />}>
+      <TokenTerminalClient />
     </Suspense>
   );
 }

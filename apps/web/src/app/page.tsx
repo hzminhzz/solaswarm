@@ -28,6 +28,7 @@ import {
   shortAddress,
   solscanTxUrl,
 } from "@/lib/api";
+import { humanizeGuardNote } from "@/lib/copy";
 import type { OverviewResponse, PitCrucibleResponse, RwasResponse } from "@/lib/types";
 import { useFreshness } from "@/lib/use-freshness";
 
@@ -171,24 +172,24 @@ export default function OverviewPage() {
       <section className="card" style={{ gap: 18 }}>
         <div className="hero-grid">
           <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-            <h1 className="hero-title">Pre-trade execution safety &amp; honest Solana forensics</h1>
+            <h1 className="hero-title">
+              Trade Solana with pre-trade safety and honest wallet analytics
+            </h1>
             <p className="hero-sub">
-              Byte-level Token-2022 CopyGuard (19 extensions), 5-state epistemic wallet auditing,
-              and a live write-once 3-day Point-in-Time Crucible — powered by CoinGecko Onchain
-              REST &amp; WebSocket APIs.
+              Live execution checks for Solana tokens and tokenized stocks, a real-time candlestick
+              terminal, wallet edge diagnostics, and an immutable forward audit — powered by
+              CoinGecko Onchain APIs.
             </p>
             <div className="meta-strip telemetry-strip">
               <span className={regime.text}>
                 <span className={`status-dot ${regime.dot}`} aria-hidden="true" />
                 {pulse.regime}
               </span>
-              <span className="text-cyan">
-                {fg.dafnyObligationsProved}/{fg.dafnyObligationsProved} Dafny proved
-              </span>
+              <span className="text-cyan">Formally verified safety</span>
               <span>
                 {crucible
-                  ? `${crucible.summary.totalObservations} live Crucible obs`
-                  : "3-day PIT Crucible live"}
+                  ? `${crucible.summary.totalObservations} tracked forward`
+                  : "Live forward audit"}
               </span>
               <span>
                 SOL
@@ -208,14 +209,14 @@ export default function OverviewPage() {
           <div className="flow-balance" aria-label="Live cohort and smart-money flow balance">
             <div className="flow-balance-row">
               <span>
-                <span className="text-long flow-balance-big">{funnel.provenTotal}</span> Active
-                Verified
+                <span className="text-long flow-balance-big">{funnel.provenTotal}</span> Verified
+                Wallets
               </span>
               <span style={{ textAlign: "right" }}>
                 <span className="text-cyan flow-balance-big">
                   {crucible?.summary.totalObservations ?? 0}
                 </span>{" "}
-                Live Crucible obs
+                Tracked Forward
               </span>
             </div>
             <div
@@ -288,8 +289,8 @@ export default function OverviewPage() {
           <div>
             <h2 className="card-title">How bots and losing wallets get filtered out</h2>
             <p className="card-subtitle">
-              Market makers, atomic arb bots, and transfer-blind wallets are separated before cohort
-              admission — read-only, zero inflated win rates.
+              Automated bots, market makers, and incomplete off-exchange histories are separated
+              before any wallet earns a verified badge.
             </p>
           </div>
           <Link href="/leaderboard" className="text-link">
@@ -309,30 +310,30 @@ export default function OverviewPage() {
 
       {/* Core intelligence grid */}
       <section className="grid-2">
-        {/* CopyGuard live RWA & Token-2022 firewall */}
+        {/* TradeGuard live tokenized stocks & RWAs */}
         <div className="card" style={{ gap: 12 }}>
           <div className="card-header">
             <div>
-              <h2 className="card-title">CopyGuard live RWA &amp; Token-2022 firewall</h2>
+              <h2 className="card-title">TradeGuard · Tokenized Stocks &amp; RWAs</h2>
               <p className="card-subtitle">
-                Live 19-extension Token-2022 TLV decoding, ScaledUiAmount pricing, and Jupiter Swap
-                v1 round-trip quotes
+                Live round-trip execution cost, automatic split multipliers, and on-chain issuer
+                control checks
               </p>
             </div>
-            <Link href="/rwas" className="text-link">
-              All RWAs →
+            <Link href="/token" className="text-link">
+              Open Trade Terminal →
             </Link>
           </div>
 
           {featuredRwas.length === 0 ? (
             <div className="empty-state" style={{ gap: 8 }}>
-              <div>Live Solana RWA &amp; Token-2022 audit data loading.</div>
+              <div>Live Solana market checks loading.</div>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
-                <Link href="/rwas" className="btn btn-ghost">
-                  Open RWA Hub →
+                <Link href="/token" className="btn btn-primary">
+                  Open Trade Terminal →
                 </Link>
                 <Link href="/agents" className="btn btn-ghost">
-                  CopyGuard Audit API →
+                  TradeGuard API →
                 </Link>
               </div>
             </div>
@@ -342,19 +343,14 @@ export default function OverviewPage() {
                 <thead>
                   <tr>
                     <th>Asset</th>
-                    <th>CopyGuard</th>
-                    <th className="num">RT Impact</th>
+                    <th>TradeGuard</th>
+                    <th className="num">RT Cost</th>
                     <th className="num">Action</th>
                   </tr>
                 </thead>
                 <tbody>
                   {featuredRwas.map((asset) => {
-                    const scaled = asset.copyGuard.scaledUiMultiplier;
-                    const guardNote = asset.isNegativeControl
-                      ? "DefaultAccountState=Frozen"
-                      : scaled !== null && scaled !== 1
-                        ? `ScaledUI ${Number(scaled.toFixed(4))}x`
-                        : asset.copyGuard.tokenProgramLabel;
+                    const guardNote = humanizeGuardNote(asset.copyGuard);
                     return (
                       <tr key={asset.mint}>
                         <td>
@@ -370,8 +366,8 @@ export default function OverviewPage() {
                           <div className="mono caption">{shortAddress(asset.mint)}</div>
                         </td>
                         <td>
-                          <CopyGuardBadge verdict={asset.copyGuard.verdict} />
-                          <div className="mono caption" style={{ marginTop: 2 }}>
+                          <CopyGuardBadge verdict={asset.copyGuard.verdict} compact />
+                          <div className="caption" style={{ marginTop: 2 }}>
                             {guardNote}
                           </div>
                         </td>
@@ -380,18 +376,16 @@ export default function OverviewPage() {
                           <div className="caption">{formatCompactUsd(asset.reserveInUsd)} liq</div>
                         </td>
                         <td className="num">
-                          <TradeTrigger
-                            tokenMint={asset.mint}
-                            symbol={asset.symbol}
-                            priceUsd={asset.priceUsd}
-                            label={
-                              asset.copyGuard.verdict === "BLOCKED" ||
-                              asset.copyGuard.verdict === "UNMEASURED"
-                                ? "Inspect"
-                                : "Buy"
+                          <Link
+                            href={`/token?mint=${encodeURIComponent(asset.mint)}`}
+                            className={
+                              asset.copyGuard.verdict === "BLOCKED"
+                                ? "btn-sell-inline"
+                                : "btn-buy-inline"
                             }
-                            variant="inline"
-                          />
+                          >
+                            {asset.copyGuard.verdict === "BLOCKED" ? "Inspect" : "Trade"}
+                          </Link>
                         </td>
                       </tr>
                     );
@@ -406,9 +400,9 @@ export default function OverviewPage() {
         <div className="card" style={{ gap: 12 }}>
           <div className="card-header">
             <div>
-              <h2 className="card-title">Top active verified Solana wallets</h2>
+              <h2 className="card-title">Top Verified Solana Wallets</h2>
               <p className="card-subtitle">
-                Human wallets clearing 14d currency, ≥65% ledger coverage &amp; RPC held-bag MTM
+                Human wallets with sustained on-chain profitability and verified open exposure
               </p>
             </div>
             <Link href="/leaderboard" className="text-link">
@@ -419,20 +413,18 @@ export default function OverviewPage() {
           {topWallets.length === 0 ? (
             <div className="empty-state" style={{ gap: 8 }}>
               <div style={{ fontWeight: 600, color: "var(--ink)" }}>
-                0 wallets currently clear every ACTIVE_VERIFIED gate
+                0 wallets currently clear every verified check
               </div>
               <p className="text-muted" style={{ margin: 0, maxWidth: 460 }}>
-                Cold-start epistemic honesty: transfer-blind or stale wallets stay in{" "}
-                <span className="mono">PARTIAL_OFF_DEX</span> or{" "}
-                <span className="mono">UNMEASURED</span> until they clear active 14d + RPC-verified
-                held-bag MTM checks.
+                Wallets with partial off-exchange history or stale activity stay unverified until
+                recent on-chain performance clears internal quality checks.
               </p>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
                 <Link href="/leaderboard" className="btn btn-ghost">
                   Inspect all verdicts →
                 </Link>
                 <Link href="/research" className="btn btn-ghost">
-                  3d Crucible →
+                  Live Forward Audit →
                 </Link>
               </div>
             </div>
@@ -484,59 +476,53 @@ export default function OverviewPage() {
         </div>
       </section>
 
-      {/* Formal verification & live 3-day PIT Crucible */}
+      {/* Verifiable execution & live forward audit */}
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">
-              Formally verified safety &amp; live 3-day Point-in-Time Crucible
-            </h2>
+            <h2 className="card-title">Verifiable execution &amp; live forward audit</h2>
             <p className="card-subtitle">
-              All {fg.dafnyObligationsProved} Dafny proof obligations hold in{" "}
-              <span className="mono text-cyan">{fg.engine}</span>, backed by{" "}
-              <span className="mono">Neon Postgres 18 BEFORE DELETE / BEFORE UPDATE</span>{" "}
-              write-once triggers — zero backdating, zero seed inflation.
+              Pre-trade safety rules are formally verified before deployment, and every forward
+              signal is logged write-once against live quotes with zero backdating.
             </p>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <Link href="/heatmap" className="btn" style={{ height: 32 }}>
-              2D Cohort Matrix →
+            <Link href="/token" className="btn btn-primary" style={{ height: 32 }}>
+              Open Trade Terminal →
             </Link>
-            <Link href="/research" className="btn btn-primary" style={{ height: 32 }}>
-              Open Research &amp; Crucible →
+            <Link href="/research" className="btn" style={{ height: 32 }}>
+              Read Research →
             </Link>
           </div>
         </div>
         <div className="stat-strip">
           <div className="stat-cell">
-            <div className="kpi-label">Dafny proof obligations</div>
-            <div className="stat-value stat-value-xl text-long">
-              {fg.dafnyObligationsProved}/{fg.dafnyObligationsProved}
-            </div>
-            <div className="kpi-sub">4 live state machines</div>
+            <div className="kpi-label">Pre-trade firewall</div>
+            <div className="stat-value stat-value-xl text-long">TradeGuard</div>
+            <div className="kpi-sub">Live Mainnet RPC + Jupiter simulation</div>
           </div>
           <div className="stat-cell">
-            <div className="kpi-label">Mutants killed</div>
-            <div className="stat-value stat-value-xl text-cyan">{fg.mutantsKilledPct}%</div>
-            <div className="kpi-sub">
-              Write-once Postgres triggers {fg.writeOnceSqlTriggers ? "active" : "off"}
-            </div>
-          </div>
-          <div className="stat-cell">
-            <div className="kpi-label">Live PIT Crucible obs</div>
+            <div className="kpi-label">Tracked forward</div>
             <div className="stat-value stat-value-xl text-cyan">
               {crucible?.summary.totalObservations ?? 0}
             </div>
             <div className="kpi-sub">
               {crucible
-                ? `${crucible.summary.openCount} open · ${crucible.summary.completeCount} complete · 0 seed`
-                : "3-day prospective ledger"}
+                ? `${crucible.summary.openCount} open · ${crucible.summary.completeCount} settled · write-once`
+                : "Immutable forward ledger"}
             </div>
           </div>
           <div className="stat-cell">
-            <div className="kpi-label">605-mint Mainnet census</div>
-            <div className="stat-value stat-value-xl">392 T22 · 213 SPL</div>
-            <div className="kpi-sub">Research Note 3 · Slot 479,088,156</div>
+            <div className="kpi-label">Mainnet asset audit</div>
+            <div className="stat-value stat-value-xl">605 assets</div>
+            <div className="kpi-sub">Solana spot &amp; tokenized equities</div>
+          </div>
+          <div className="stat-cell">
+            <div className="kpi-label">Safety verification</div>
+            <div className="stat-value stat-value-xl text-long">
+              {fg.writeOnceSqlTriggers ? "Verified" : "Active"}
+            </div>
+            <div className="kpi-sub">Formally checked invariants</div>
           </div>
         </div>
       </section>

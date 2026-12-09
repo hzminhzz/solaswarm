@@ -249,6 +249,38 @@ describe("CoinGecko Analyst+ Solana Onchain parsers", () => {
     expect(holders.holders[0]?.realizedPnlUsd).toBe(55000);
   });
 
+  it("extracts topPoolAddress from relationships.top_pools in parseTokensMulti", () => {
+    const rows = parseTokensMulti({
+      data: [
+        {
+          id: "solana_Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+          type: "token",
+          attributes: {
+            address: "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+            symbol: "NVDAx",
+            name: "NVIDIA xStock",
+            price_usd: "129.33",
+            total_reserve_in_usd: "3963286.18",
+          },
+          relationships: {
+            top_pools: {
+              data: [
+                {
+                  id: "solana_49iMatQtoyabsYAQc8GafVq6aeBFVDxSRH44oiatyyw6",
+                  type: "pool",
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.symbol).toBe("NVDAx");
+    expect(rows[0]?.topPoolAddress).toBe("49iMatQtoyabsYAQc8GafVq6aeBFVDxSRH44oiatyyw6");
+  });
+
   it("enforces Solana caps, x-cg-pro-api-key header-only auth, and paired <=30d trade windows", async () => {
     const capturedUrls: string[] = [];
     const capturedHeaders: Array<string | undefined> = [];

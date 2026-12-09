@@ -392,11 +392,11 @@ function PortfolioClient() {
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <h1 className="hero-title">Non-custodial Solana portfolio</h1>
           <p className="hero-sub">
-            Live SOL, SPL, and Token-2022 holdings with per-token CopyGuard checks and instant
-            percentage sells — zero custody, zero 2FA withdrawal locks.
+            Live Solana holdings with per-asset TradeGuard checks and instant percentage sells —
+            zero custody, zero withdrawal locks.
           </p>
           <div className="meta-strip" style={{ marginTop: 2 }}>
-            <span>Solana Mainnet RPC (SPL + Token-2022)</span>
+            <span>Solana Mainnet RPC</span>
             <span>Zero withdrawal delays</span>
             <span>{COINGECKO_ATTRIBUTION}</span>
           </div>
@@ -427,7 +427,7 @@ function PortfolioClient() {
         {/* Address Lookup Form */}
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <label htmlFor="portfolio-address-input" className="caption">
-            Inspect any Solana wallet&apos;s live SPL &amp; Token-2022 balances
+            Inspect any Solana wallet&apos;s live token and tokenized equity balances
           </label>
           <form onSubmit={handleLookupSubmit} className="diag-form">
             <input
@@ -499,7 +499,7 @@ function PortfolioClient() {
             <div>
               <div className="card-title">Loading Solana RPC holdings…</div>
               <p className="card-subtitle mono">
-                Scanning native SOL, SPL, and Token-2022 accounts for{" "}
+                Scanning native SOL and Solana token balances for{" "}
                 {shortAddress(activeAddress, 6, 6)}
               </p>
             </div>
@@ -617,11 +617,11 @@ function PortfolioClient() {
               <div className="stat-cell">
                 <div className="kpi-label">Active holdings</div>
                 <div className="stat-value">{data.holdingsCount}</div>
-                <div className="kpi-sub">{data.token2022Count} Token-2022</div>
+                <div className="kpi-sub">{data.token2022Count} programmable mints</div>
               </div>
 
               <div className="stat-cell">
-                <div className="kpi-label">CopyGuard health</div>
+                <div className="kpi-label">TradeGuard health</div>
                 <div
                   className="mono num"
                   style={{
@@ -651,7 +651,7 @@ function PortfolioClient() {
                   <span className="text-muted">·</span>
                   <span className="text-short">{data.blockedCount} Blocked</span>
                 </div>
-                <div className="kpi-sub">Pre-sell Token-2022 &amp; liquidity screen</div>
+                <div className="kpi-sub">Pre-sell mint control &amp; liquidity check</div>
               </div>
             </div>
           </section>
@@ -660,7 +660,7 @@ function PortfolioClient() {
           <section className="card">
             <div className="portfolio-toolbar">
               <div className="control-group">
-                <div className="tab-strip" role="tablist" aria-label="Filter holdings by CopyGuard verdict">
+                <div className="tab-strip" role="tablist" aria-label="Filter holdings by TradeGuard verdict">
                   {VERDICT_FILTERS.map((filter) => {
                     const active = verdictFilter === filter;
                     return (
@@ -736,7 +736,7 @@ function PortfolioClient() {
 
             {data.holdings.length === 0 ? (
               <div className="empty-state">
-                <div>No active SOL, SPL, or Token-2022 balances found on this wallet.</div>
+                <div>No active SOL or Solana token balances found on this wallet.</div>
               </div>
             ) : filteredHoldings.length === 0 ? (
               <div className="empty-state">
@@ -761,7 +761,7 @@ function PortfolioClient() {
                       <th className="num">Balance</th>
                       <th className="num">Price / 24h</th>
                       <th className="num">Value (USD)</th>
-                      <th>CopyGuard</th>
+                      <th>TradeGuard</th>
                       <th className="num">Actions</th>
                     </tr>
                   </thead>
@@ -828,7 +828,7 @@ function PortfolioClient() {
 
                           <td>
                             <div style={{ display: "flex", flexDirection: "column", gap: 3, alignItems: "flex-start" }}>
-                              <CopyGuardBadge verdict={h.copyGuardVerdict} />
+                              <CopyGuardBadge verdict={h.copyGuardVerdict} compact />
                               {cgNote ? (
                                 <span className="caption mono">{cgNote}</span>
                               ) : null}
@@ -853,8 +853,8 @@ function PortfolioClient() {
                                     label={`Sell ${sellPct}%`}
                                     title={
                                       h.copyGuardVerdict === "BLOCKED"
-                                        ? `Salvage sell ${sellPct}% of ${h.symbol} via ExitGuard (buys blocked)`
-                                        : `Quick sell ${sellPct}% of ${h.symbol} via CopyGuard`
+                                        ? `Exit ${sellPct}% of ${h.symbol} (buys blocked, exit permitted)`
+                                        : `Quick sell ${sellPct}% of ${h.symbol} via TradeGuard`
                                     }
                                     tokenMint={h.mint}
                                     symbol={h.symbol}

@@ -58,7 +58,7 @@ export function TradeTrigger({
       type="button"
       className={className ? `${variantClass} ${className}` : variantClass}
       disabled={disabled}
-      title={title ?? `${resolvedLabel} ${symbol} via CopyGuard`}
+      title={title ?? `${resolvedLabel} ${symbol} via TradeGuard`}
       onClick={(e) => {
         e.preventDefault();
         e.stopPropagation();

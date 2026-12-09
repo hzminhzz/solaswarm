@@ -840,6 +840,27 @@ describe("SolaSwarm HTTP API (11 locked routes, security, rate-limit, credit gat
     expect(token.mint).toBe(VALID_MINT_JUP);
     expect(token.copyGuard.verdict).toBe("SAFE");
 
+    // 22. GET /v1/token/:mint/ohlcv
+    const rOhlcv = await h.handler(
+      new Request(`http://localhost/v1/token/${VALID_MINT_JUP}/ohlcv?tf=15m`),
+    );
+    expect(rOhlcv.status).toBe(200);
+    assertSecurityHeaders(rOhlcv);
+    const ohlcvBody = (await rOhlcv.json()) as {
+      mint: string;
+      timeframe: string;
+      candles: unknown[];
+    };
+    expect(ohlcvBody.mint).toBe(VALID_MINT_JUP);
+    expect(ohlcvBody.timeframe).toBe("15m");
+    expect(Array.isArray(ohlcvBody.candles)).toBe(true);
+
+    const rBadTf = await h.handler(
+      new Request(`http://localhost/v1/token/${VALID_MINT_JUP}/ohlcv?tf=99m`),
+    );
+    expect(rBadTf.status).toBe(400);
+    assertSecurityHeaders(rBadTf);
+
     // 9. GET /v1/wallet/:address
     const rWallet = await h.handler(
       new Request(`http://localhost/v1/wallet/${VALID_WALLET_A}`),

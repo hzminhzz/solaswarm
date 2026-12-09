@@ -449,12 +449,11 @@ export default function AgentsPage() {
       {/* Page Header */}
       <section className="card" style={{ gap: 10 }}>
         <h1 className="hero-title">
-          CopyGuard skills and pre-trade API for Solana AI agents
+          TradeGuard API and skills for Solana AI agents
         </h1>
         <p className="hero-sub">
-          Audit SPL and Token-2022 mints, read anti-Sybil smart-money swarms, and build
-          non-custodial Jupiter swaps with zero private-key custody and zero $100 deposit
-          wall.
+          Inspect Solana mints and tokenized stocks, read verified smart-money activity, and build
+          non-custodial Jupiter swaps with zero private-key custody and zero deposit walls.
         </p>
       </section>
 
@@ -467,7 +466,7 @@ export default function AgentsPage() {
               <h2 className="card-title">Install SolaSwarm Agent Skill</h2>
               <p className="card-subtitle">
                 Drop this instruction into Claude Code, Cursor, OpenClaw, or any MCP/CLI
-                agent so every swap passes CopyGuard first.
+                agent so every swap passes TradeGuard first.
               </p>
             </div>
 
@@ -630,10 +629,10 @@ export default function AgentsPage() {
       <section className="card" style={{ gap: 14 }}>
         <div className="card-header">
           <div style={{ minWidth: 0 }}>
-            <h2 className="card-title">Live CopyGuard audit playground</h2>
+            <h2 className="card-title">Live TradeGuard audit playground</h2>
             <p className="card-subtitle">
               Run <span className="mono">POST /v1/copyguard/audit</span> directly against
-              Solana Mainnet RPC and Jupiter Swap v1 (0 CoinGecko credits).
+              Solana Mainnet RPC and Jupiter Swap v1 (0 data credits).
             </p>
           </div>
           <div className="meta-strip mono">
@@ -903,7 +902,7 @@ export default function AgentsPage() {
               </div>
 
               <div className="stat-cell">
-                <div className="kpi-label">ScaledUI multiplier</div>
+                <div className="kpi-label">Split multiplier</div>
                 <div className="stat-value">
                   {auditResult.copyGuard.scaledUiMultiplier !== null
                     ? formatMultiplier(auditResult.copyGuard.scaledUiMultiplier)

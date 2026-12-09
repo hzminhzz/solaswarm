@@ -117,6 +117,8 @@ import {
   type TapeResponse,
   type TapeTradeRow,
   type TokenDetailResponse,
+  type TokenOhlcvResponse,
+  type TokenOhlcvTimeframe,
   type UniverseFunnel,
   type WalletProfileResponse,
 } from "../domain/contracts.ts";
@@ -234,6 +236,11 @@ export interface SwarmEngineShape {
   readonly getTokenDetail: (
     mint: string,
   ) => Effect.Effect<TokenDetailResponse, SwarmEngineError>;
+  readonly getTokenOhlcv: (
+    mint: string,
+    timeframe: TokenOhlcvTimeframe,
+    poolHint?: string | null,
+  ) => Effect.Effect<TokenOhlcvResponse, SwarmEngineError>;
   readonly getWalletProfile: (
     address: string,
   ) => Effect.Effect<WalletProfileResponse, SwarmEngineError>;
@@ -3798,7 +3805,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               );
             }
 
-            const cacheKey = `token:${mint}`;
+            const cacheKey = `token:v2:${mint}`;
             const cached = yield* persistence.getKv<TokenDetailResponse>(cacheKey);
             if (cached !== null) {
               return cached.value;
@@ -3860,17 +3867,31 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 const top10HolderPct =
                   topHoldersRaw.some((h) => h.percentage !== null) ? top10PctSum : null;
 
+                const multiTopPool =
+                  multiRow?.topPoolAddress &&
+                  multiRow.topPoolAddress !== mint &&
+                  isAddress(multiRow.topPoolAddress)
+                    ? multiRow.topPoolAddress
+                    : null;
+                const activeSwarmForPool =
+                  [...state.swarmsByKey.values()].find(
+                    (s) =>
+                      s.tokenMint === mint &&
+                      s.poolAddress !== mint &&
+                      isAddress(s.poolAddress),
+                  ) ?? null;
+
                 const poolAddress =
                   knownPool?.poolAddress && knownPool.poolAddress !== mint
                     ? knownPool.poolAddress
                     : knownMeta?.poolAddress && knownMeta.poolAddress !== mint
                       ? knownMeta.poolAddress
-                      : null;
+                      : multiTopPool ?? activeSwarmForPool?.poolAddress ?? null;
 
                 const ohlcvRes =
                   poolAddress !== null && poolAddress !== mint && isAddress(poolAddress)
                     ? yield* Effect.result(
-                        coingecko.getPoolOhlcv(poolAddress, "hour", { limit: 24 }),
+                        coingecko.getPoolOhlcv(poolAddress, "hour", { limit: 96 }),
                       )
                     : null;
                 const ohlcv =
@@ -3974,7 +3995,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   provenance: makeProvenance(
                     "Solana Mint Audit + CoinGecko Onchain Token Analytics",
                     hasLiveUpstream ? nowIso : seededAt,
-                    "24h hourly OHLCV + live holders",
+                    "96h hourly OHLCV + live holders",
                     topHoldersRaw.length,
                     topHoldersRaw.length,
                     {
@@ -3988,6 +4009,107 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
 
                 yield* persistence.setKv(cacheKey, detail, TOKEN_DETAIL_CACHE_TTL_MS);
                 return detail;
+              }),
+            );
+          });
+
+        const getTokenOhlcv: SwarmEngineShape["getTokenOhlcv"] = (
+          rawMint,
+          timeframe,
+          rawPoolHint,
+        ) =>
+          Effect.gen(function* () {
+            const mint = rawMint.trim();
+            if (!isAddress(mint)) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "mint",
+                  message: "Invalid Solana token mint address",
+                }),
+              );
+            }
+
+            const tfMap: Record<
+              TokenOhlcvTimeframe,
+              {
+                readonly cgTimeframe: "minute" | "hour" | "day";
+                readonly aggregate: number;
+                readonly limit: number;
+                readonly ttlMs: number;
+              }
+            > = {
+              "1m": { cgTimeframe: "minute", aggregate: 1, limit: 120, ttlMs: 30_000 },
+              "5m": { cgTimeframe: "minute", aggregate: 5, limit: 120, ttlMs: 30_000 },
+              "15m": { cgTimeframe: "minute", aggregate: 15, limit: 120, ttlMs: 60_000 },
+              "1h": { cgTimeframe: "hour", aggregate: 1, limit: 120, ttlMs: 60_000 },
+              "4h": { cgTimeframe: "hour", aggregate: 4, limit: 120, ttlMs: 180_000 },
+              "1d": { cgTimeframe: "day", aggregate: 1, limit: 120, ttlMs: 300_000 },
+            };
+            const cfg = tfMap[timeframe];
+
+            const cacheKey = `ohlcv:${mint}:${timeframe}`;
+            const cached = yield* persistence.getKv<TokenOhlcvResponse>(cacheKey);
+            if (cached !== null) {
+              return cached.value;
+            }
+
+            return yield* singleFlight.coalesce(
+              cacheKey,
+              Effect.gen(function* () {
+                const rechecked = yield* persistence.getKv<TokenOhlcvResponse>(cacheKey);
+                if (rechecked !== null) {
+                  return rechecked.value;
+                }
+
+                const state = yield* Ref.get(stateRef);
+                const knownPool = state.hotPools.find((p) => p.baseTokenMint === mint);
+                const knownMeta = state.tokenMetaByMint.get(mint);
+                const hintTrimmed = rawPoolHint?.trim() ?? "";
+                const validHint =
+                  hintTrimmed.length > 0 && hintTrimmed !== mint && isAddress(hintTrimmed)
+                    ? hintTrimmed
+                    : null;
+
+                let poolAddress: string | null =
+                  validHint ??
+                  (knownPool?.poolAddress && knownPool.poolAddress !== mint
+                    ? knownPool.poolAddress
+                    : knownMeta?.poolAddress && knownMeta.poolAddress !== mint
+                      ? knownMeta.poolAddress
+                      : null);
+
+                if (poolAddress === null) {
+                  const multiRes = yield* Effect.result(coingecko.getTokensMulti([mint]));
+                  if (multiRes._tag === "Success") {
+                    const topPool = multiRes.success[0]?.topPoolAddress ?? null;
+                    if (topPool && topPool !== mint && isAddress(topPool)) {
+                      poolAddress = topPool;
+                    }
+                  }
+                }
+
+                const ohlcvRes =
+                  poolAddress !== null
+                    ? yield* Effect.result(
+                        coingecko.getPoolOhlcv(poolAddress, cfg.cgTimeframe, {
+                          aggregate: cfg.aggregate,
+                          limit: cfg.limit,
+                        }),
+                      )
+                    : null;
+
+                const candles =
+                  ohlcvRes && ohlcvRes._tag === "Success" ? ohlcvRes.success : [];
+                const payload: TokenOhlcvResponse = {
+                  mint,
+                  poolAddress,
+                  timeframe,
+                  candles,
+                  updatedAt: new Date().toISOString(),
+                };
+
+                yield* persistence.setKv(cacheKey, payload, cfg.ttlMs);
+                return payload;
               }),
             );
           });
@@ -8638,6 +8760,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           getFeed,
           search,
           getTokenDetail,
+          getTokenOhlcv,
           getWalletProfile,
           getPortfolio,
           diagnoseWallet,

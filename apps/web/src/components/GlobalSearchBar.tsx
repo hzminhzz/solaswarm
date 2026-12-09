@@ -26,7 +26,7 @@ const QUICK_SEARCH_ITEMS: ReadonlyArray<{
   },
   {
     label: "NVDAx",
-    sub: "NVIDIA xStock (Token-2022 RWA)",
+    sub: "NVIDIA tokenized stock",
     href: "/token?mint=Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
   },
   {
@@ -41,7 +41,7 @@ const QUICK_SEARCH_ITEMS: ReadonlyArray<{
   },
   {
     label: "TSLAx",
-    sub: "Tesla xStock (Token-2022 RWA)",
+    sub: "Tesla tokenized stock",
     href: "/token?mint=XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB",
   },
 ];
@@ -338,7 +338,7 @@ export function GlobalSearchBar() {
                             ) : null}
                             {tok.assetClass === "rwa" ? <Pill tone="cyan">RWA</Pill> : null}
                             {tok.copyGuardVerdict ? (
-                              <CopyGuardBadge verdict={tok.copyGuardVerdict} />
+                              <CopyGuardBadge verdict={tok.copyGuardVerdict} compact />
                             ) : null}
                             <span className="mono caption">{shortAddress(tok.mint, 4, 4)}</span>
                           </div>

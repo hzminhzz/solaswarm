@@ -8,9 +8,9 @@ import { TradeTicket } from "@/components/TradeTicket";
 import {
   formatBps,
   formatMultiplier,
-  sanitizeReasonText,
   shortAddress,
 } from "@/lib/api";
+import { collectHumanControls, humanizeTokenProgram } from "@/lib/copy";
 import type { CopyGuardSimulateResponse } from "@/lib/types";
 
 export function TradeDrawer() {
@@ -118,7 +118,7 @@ export function TradeDrawer() {
                 onClick={closeTrade}
                 className="wallet-drawer-ext-link mono"
               >
-                Full token page ↗
+                Open Trade Terminal ↗
               </Link>
             </div>
           </div>
@@ -156,25 +156,25 @@ export function TradeDrawer() {
             {assessment ? (
               <section
                 className="card"
-                aria-label="CopyGuard Token-2022 safety summary"
+                aria-label="TradeGuard safety summary"
               >
                 <div className="card-header">
-                  <h3 className="card-title">CopyGuard Token-2022 audit</h3>
+                  <h3 className="card-title">TradeGuard safety check</h3>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     {assessment.verdict === "BLOCKED" && assessment.sellBlocked === false ? (
-                      <Pill tone="warn">Salvage sell allowed</Pill>
+                      <Pill tone="warn">Exit allowed</Pill>
                     ) : isHardSellBlocked ? (
-                      <Pill tone="bad">Sell blocked</Pill>
+                      <Pill tone="bad">Transfers locked</Pill>
                     ) : null}
-                    <CopyGuardBadge verdict={assessment.verdict} />
+                    <CopyGuardBadge verdict={assessment.verdict} compact />
                   </div>
                 </div>
 
                 <div className="wallet-drawer-kpi-grid">
                   <div className="wallet-drawer-kpi">
-                    <span className="kpi-label">Token program</span>
-                    <span className="mono" style={{ fontWeight: 600 }}>
-                      {assessment.tokenProgramLabel}
+                    <span className="kpi-label">Mint type</span>
+                    <span style={{ fontWeight: 600 }}>
+                      {humanizeTokenProgram(assessment.tokenProgramLabel)}
                     </span>
                   </div>
                   <div className="wallet-drawer-kpi">
@@ -191,69 +191,25 @@ export function TradeDrawer() {
                     </span>
                   </div>
                   <div className="wallet-drawer-kpi">
-                    <span className="kpi-label">ScaledUI multiplier</span>
+                    <span className="kpi-label">Split multiplier</span>
                     <span className="mono num" style={{ fontWeight: 600 }}>
                       {assessment.scaledUiMultiplier !== null
                         ? formatMultiplier(assessment.scaledUiMultiplier)
-                        : "None"}
+                        : "1x"}
                     </span>
                   </div>
                   <div className="wallet-drawer-kpi">
-                    <span className="kpi-label">Blocking flags</span>
-                    <span
-                      className={
-                        assessment.blockingToken2022Flags > 0
-                          ? "mono num text-short"
-                          : "mono num text-long"
-                      }
-                      style={{ fontWeight: 600 }}
-                    >
-                      {assessment.blockingToken2022Flags}
+                    <span className="kpi-label">$10K depth impact</span>
+                    <span className="mono num" style={{ fontWeight: 600 }}>
+                      {assessment.depthClip10kImpactBps !== undefined &&
+                      assessment.depthClip10kImpactBps !== null
+                        ? formatBps(assessment.depthClip10kImpactBps)
+                        : "—"}
                     </span>
                   </div>
                 </div>
 
-                {assessment.dormantHookAuthority ||
-                assessment.transferFeeConfigAuthority ||
-                (assessment.unknownExtensionDiscriminants?.length ?? 0) > 0 ||
-                (assessment.depthClip10kImpactBps !== undefined &&
-                  assessment.depthClip10kImpactBps !== null) ? (
-                  <div className="wallet-drawer-badges">
-                    {assessment.dormantHookAuthority ? (
-                      <Pill tone="warn">
-                        DormantHookAuth: {shortAddress(assessment.dormantHookAuthority)}
-                      </Pill>
-                    ) : null}
-                    {assessment.transferFeeConfigAuthority ? (
-                      <Pill tone="warn">
-                        FeeConfigAuth: {shortAddress(assessment.transferFeeConfigAuthority)}
-                      </Pill>
-                    ) : null}
-                    {(assessment.unknownExtensionDiscriminants?.length ?? 0) > 0 ? (
-                      <Pill tone="bad">
-                        UnknownExt: {assessment.unknownExtensionDiscriminants!.join(", ")}
-                      </Pill>
-                    ) : null}
-                    {assessment.depthClip10kImpactBps !== undefined &&
-                    assessment.depthClip10kImpactBps !== null ? (
-                      <Pill tone="neutral">
-                        $10K impact: {formatBps(assessment.depthClip10kImpactBps)}
-                      </Pill>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                {assessment.extensionKinds.length > 0 ? (
-                  <div className="wallet-drawer-badges">
-                    {assessment.extensionKinds.map((ext) => (
-                      <Pill key={ext} tone="neutral">
-                        {ext}
-                      </Pill>
-                    ))}
-                  </div>
-                ) : null}
-
-                {assessment.reasons.length > 0 ? (
+                {collectHumanControls(assessment).length > 0 ? (
                   <ul
                     className={
                       assessment.verdict === "BLOCKED"
@@ -261,21 +217,15 @@ export function TradeDrawer() {
                         : "control-list"
                     }
                   >
-                    {assessment.reasons.map((reason, idx) => (
-                      <li key={`reason-${idx}`}>{sanitizeReasonText(reason)}</li>
+                    {collectHumanControls(assessment).map((item, idx) => (
+                      <li key={`ctrl-${idx}`}>{item}</li>
                     ))}
                   </ul>
-                ) : null}
-
-                {assessment.issuerRestrictions.length > 0 ? (
-                  <ul className="control-list">
-                    {assessment.issuerRestrictions.map((restriction, idx) => (
-                      <li key={`issuer-${idx}`}>
-                        {sanitizeReasonText(restriction)}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
+                ) : (
+                  <span className="caption text-long">
+                    No restrictive issuer controls detected.
+                  </span>
+                )}
               </section>
             ) : null}
           </div>

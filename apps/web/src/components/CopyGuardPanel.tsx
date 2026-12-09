@@ -3,16 +3,21 @@ import {
   formatCompactUsd,
   formatMultiplier,
   formatPct,
-  sanitizeReasonText,
   shortAddress,
 } from "@/lib/api";
+import {
+  collectHumanControls,
+  humanizeTokenProgram,
+} from "@/lib/copy";
 import type { CopyGuardAssessment } from "@/lib/types";
 import { CopyGuardBadge, Pill } from "./Badges";
 
 export function CopyGuardPanel({
   assessment,
+  embedded = false,
 }: {
   assessment: CopyGuardAssessment;
+  embedded?: boolean;
 }) {
   const isHardSellBlocked =
     assessment.sellBlocked === true ||
@@ -37,54 +42,51 @@ export function CopyGuardPanel({
 
   const verdictDescription =
     assessment.verdict === "SAFE"
-      ? "Token passes Token-2022 safety inspection, reserve depth, and Jupiter round-trip impact thresholds."
+      ? "Passes on-chain mint inspection, liquidity depth, and round-trip execution cost checks."
       : assessment.verdict === "CAUTION"
-        ? "Tradeable with elevated execution friction or issuer controls. Inspect restrictions before sizing."
+        ? "Tradeable with issuer controls or elevated slippage. Review controls below before sizing."
         : assessment.verdict === "UNMEASURED"
-          ? "Mint safety inspection ran, but live liquidity or Jupiter round-trip quote could not be measured. Never treat as SAFE until a live quote succeeds."
+          ? "On-chain mint checks completed, but live pool liquidity or swap depth could not be measured. Verify quotes before trading."
           : isSalvageSellAllowed
-            ? "BuyGuard blocked new entries due to Token-2022 risk or liquidity bounds. ExitGuard salvage sells remain permitted for existing holders."
-            : "Blocked by CopyGuard BuyGuard & ExitGuard invariants. Do not execute until blocking Token-2022 or liquidity conditions clear.";
+            ? "New buys are blocked due to on-chain risk or liquidity limits. Existing holders can still exit."
+            : "Blocked on both entry and exit because the mint restricts transfers on-chain.";
 
-  return (
-    <section className="card" aria-label="CopyGuard safety assessment">
+  const humanControls = collectHumanControls(assessment);
+  const programLabel = humanizeTokenProgram(assessment.tokenProgramLabel);
+
+  const inner = (
+    <>
       <div className="card-header">
-        <h2 className="card-title">CopyGuard safety &amp; Token-2022 gate</h2>
+        <h2 className="card-title">TradeGuard pre-trade safety check</h2>
         <div
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 10,
+            gap: 8,
             flexWrap: "wrap",
             fontSize: "var(--text-sm)",
           }}
         >
-          <span
-            className={
-              assessment.tokenProgramLabel === "Token-2022" ? "mono text-cyan" : "mono text-muted"
-            }
-          >
-            {assessment.tokenProgramLabel}
-          </span>
+          <span className="caption">{programLabel}</span>
           {assessment.curatedRwaAllowlisted ? (
-            <span className="text-cyan">Curated RWA allowlist</span>
+            <span className="text-cyan">Verified issuer</span>
           ) : null}
           {assessment.canonicalSettlementAllowlisted ? (
-            <span className="text-cyan">Canonical settlement allowlist</span>
+            <span className="text-cyan">Settlement asset</span>
           ) : null}
           {isSalvageSellAllowed ? (
-            <Pill tone="warn">Salvage sell allowed (ExitGuard)</Pill>
+            <Pill tone="warn">Exit allowed</Pill>
           ) : isHardSellBlocked ? (
-            <Pill tone="bad">Sell hard-blocked (ExitGuard)</Pill>
+            <Pill tone="bad">Transfers locked</Pill>
           ) : null}
-          <CopyGuardBadge verdict={assessment.verdict} />
+          <CopyGuardBadge verdict={assessment.verdict} compact />
         </div>
       </div>
 
       <div className={calloutTone}>
         <strong>
           {assessment.symbol ? `${assessment.symbol} · ` : ""}
-          Verdict: {assessment.verdict}
+          {assessment.verdict}
         </strong>
         <span className="caption">{verdictDescription}</span>
       </div>
@@ -105,7 +107,7 @@ export function CopyGuardPanel({
         </div>
 
         <div className="stat-cell">
-          <span className="kpi-label">Round-trip impact</span>
+          <span className="kpi-label">Round-trip cost</span>
           <span
             className={
               assessment.roundTripImpactBps === null
@@ -120,16 +122,16 @@ export function CopyGuardPanel({
             {formatBps(assessment.roundTripImpactBps)}
           </span>
           <span className="kpi-sub">
-            At {formatCompactUsd(assessment.tradeSizeUsd)} clip
+            At {formatCompactUsd(assessment.tradeSizeUsd)} size
             {assessment.depthClip10kImpactBps !== undefined &&
             assessment.depthClip10kImpactBps !== null
-              ? ` · $10K clip: ${formatBps(assessment.depthClip10kImpactBps)}`
+              ? ` · $10K: ${formatBps(assessment.depthClip10kImpactBps)}`
               : ""}
           </span>
         </div>
 
         <div className="stat-cell">
-          <span className="kpi-label">Pool reserve depth</span>
+          <span className="kpi-label">Pool liquidity</span>
           <span className="stat-value">
             {formatCompactUsd(assessment.poolReserveUsd)}
           </span>
@@ -141,9 +143,15 @@ export function CopyGuardPanel({
         </div>
 
         <div className="stat-cell">
-          <span className="kpi-label">GT score / top-10</span>
+          <span className="kpi-label">
+            {hasNonUnitScaledUi ? "Split multiplier" : "Top-10 / GT score"}
+          </span>
           <span className="stat-value">
-            {assessment.gtScore !== null ? assessment.gtScore.toFixed(0) : "—"}
+            {hasNonUnitScaledUi && assessment.scaledUiMultiplier !== null
+              ? formatMultiplier(assessment.scaledUiMultiplier)
+              : assessment.gtScore !== null
+                ? assessment.gtScore.toFixed(0)
+                : "—"}
           </span>
           <span className="kpi-sub">
             Top-10 holders:{" "}
@@ -154,118 +162,104 @@ export function CopyGuardPanel({
         </div>
       </div>
 
-      {/* Token-2022 Extensions & Risk Flags */}
+      {/* Plain-English Asset & Issuer Controls */}
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <span className="kpi-label">Token-2022 extensions &amp; authority flags</span>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          {assessment.extensionKinds.length > 0 ? (
-            assessment.extensionKinds.map((ext) => (
-              <Pill key={ext} tone="cyan">
-                {ext}
-              </Pill>
-            ))
-          ) : (
-            <Pill tone="neutral">Standard SPL, no Token-2022 extensions</Pill>
-          )}
-          {assessment.defaultAccountStateFrozen ? (
-            <Pill tone="bad">DefaultAccountState: frozen</Pill>
-          ) : null}
-          {assessment.paused ? <Pill tone="bad">Paused</Pill> : null}
-          {assessment.pausable && !assessment.paused ? (
-            <Pill tone="warn">Pausable, unpaused</Pill>
-          ) : null}
-          {assessment.nonTransferable ? (
-            <Pill tone="bad">NonTransferable</Pill>
-          ) : null}
-          {assessment.permanentDelegate ? (
-            <Pill tone="warn">
-              PermanentDelegate: {shortAddress(assessment.permanentDelegate)}
-            </Pill>
-          ) : null}
-          {assessment.transferHookProgramId ? (
-            <Pill tone="bad">
-              TransferHook: {shortAddress(assessment.transferHookProgramId)}
-            </Pill>
-          ) : null}
-          {assessment.dormantHookAuthority ? (
-            <Pill tone="warn">
-              DormantHookAuth: {shortAddress(assessment.dormantHookAuthority)}
-            </Pill>
-          ) : null}
-          {assessment.transferFeeConfigAuthority ? (
-            <Pill tone="warn">
-              FeeConfigAuth: {shortAddress(assessment.transferFeeConfigAuthority)}
-            </Pill>
-          ) : null}
-          {(assessment.unknownExtensionDiscriminants?.length ?? 0) > 0 ? (
-            <Pill tone="bad">
-              UnknownExt: {assessment.unknownExtensionDiscriminants!.join(", ")}
-            </Pill>
-          ) : null}
-          {hasNonUnitScaledUi && assessment.scaledUiMultiplier !== null ? (
-            <Pill tone="cyan">
-              ScaledUi: {formatMultiplier(assessment.scaledUiMultiplier)}
-            </Pill>
-          ) : null}
-          {assessment.pendingScaledUiMultiplier !== undefined &&
-          assessment.pendingScaledUiMultiplier !== null &&
-          Math.abs(assessment.pendingScaledUiMultiplier - (assessment.scaledUiMultiplier ?? 1)) >
-            1e-6 ? (
-            <Pill tone="warn">
-              Pending ScaledUi: {formatMultiplier(assessment.pendingScaledUiMultiplier)}
-            </Pill>
-          ) : null}
-        </div>
+        <span className="kpi-label">Asset &amp; issuer controls</span>
+        {humanControls.length === 0 ? (
+          <div className="meta-strip">
+            <span className="text-long">
+              <span className="status-dot status-dot-good" aria-hidden="true" />
+              No restrictive issuer controls detected on-chain.
+            </span>
+          </div>
+        ) : (
+          <ul
+            className={`control-list ${assessment.verdict === "BLOCKED" ? "control-list-bad" : ""}`}
+          >
+            {humanControls.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+        )}
       </div>
 
-      {/* Issuer Restrictions */}
-      {assessment.issuerRestrictions.length > 0 ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <span className="kpi-label">Issuer &amp; compliance restrictions</span>
-          <ul
-            style={{
-              margin: 0,
-              paddingLeft: 18,
-              color: "var(--amber)",
-              fontSize: "var(--text-sm)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
-            }}
-          >
-            {assessment.issuerRestrictions.map((item) => (
-              <li key={item}>{sanitizeReasonText(item)}</li>
+      {/* Collapsible On-Chain Technical Mint Receipt for Engineers & Auditors */}
+      <details className="issuer-disclosure" style={{ flex: "0 0 auto", width: "100%" }}>
+        <summary style={{ justifyContent: "space-between" }}>
+          <span style={{ color: "var(--ink-muted)", fontWeight: 500 }}>
+            Technical mint receipt
+          </span>
+          <span className="issuer-inspect">
+            Inspect raw flags
+            <span className="issuer-chevron" aria-hidden="true">
+              ▾
+            </span>
+          </span>
+        </summary>
+        <div className="issuer-body">
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            <Pill tone={assessment.tokenProgramLabel === "Token-2022" ? "cyan" : "neutral"}>
+              Program: {assessment.tokenProgramLabel}
+            </Pill>
+            {assessment.extensionKinds.map((ext) => (
+              <Pill key={ext} tone="neutral">
+                {ext}
+              </Pill>
             ))}
-          </ul>
+            {assessment.permanentDelegate ? (
+              <Pill tone="warn">
+                Delegate: {shortAddress(assessment.permanentDelegate)}
+              </Pill>
+            ) : null}
+            {assessment.transferHookProgramId ? (
+              <Pill tone="bad">
+                Hook: {shortAddress(assessment.transferHookProgramId)}
+              </Pill>
+            ) : null}
+            {assessment.dormantHookAuthority ? (
+              <Pill tone="warn">
+                HookAuth: {shortAddress(assessment.dormantHookAuthority)}
+              </Pill>
+            ) : null}
+            {assessment.transferFeeConfigAuthority ? (
+              <Pill tone="warn">
+                FeeAuth: {shortAddress(assessment.transferFeeConfigAuthority)}
+              </Pill>
+            ) : null}
+            {(assessment.unknownExtensionDiscriminants?.length ?? 0) > 0 ? (
+              <Pill tone="bad">
+                UnknownExt: {assessment.unknownExtensionDiscriminants!.join(", ")}
+              </Pill>
+            ) : null}
+            {assessment.pendingScaledUiMultiplier !== undefined &&
+            assessment.pendingScaledUiMultiplier !== null &&
+            Math.abs(
+              assessment.pendingScaledUiMultiplier - (assessment.scaledUiMultiplier ?? 1),
+            ) > 1e-6 ? (
+              <Pill tone="warn">
+                Pending multiplier: {formatMultiplier(assessment.pendingScaledUiMultiplier)}
+              </Pill>
+            ) : null}
+          </div>
         </div>
-      ) : null}
+      </details>
+    </>
+  );
 
-      {/* Block / Caution Reasons */}
-      {assessment.reasons.length > 0 ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <span className="kpi-label">Gate reasons ({assessment.reasons.length})</span>
-          <ul
-            style={{
-              margin: 0,
-              paddingLeft: 18,
-              color:
-                assessment.verdict === "BLOCKED"
-                  ? "var(--short)"
-                  : assessment.verdict === "CAUTION"
-                    ? "var(--amber)"
-                    : "var(--ink-muted)",
-              fontSize: "var(--text-sm)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 4,
-            }}
-          >
-            {assessment.reasons.map((reason) => (
-              <li key={reason}>{sanitizeReasonText(reason)}</li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+  if (embedded) {
+    return (
+      <div
+        style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}
+        aria-label="TradeGuard safety assessment"
+      >
+        {inner}
+      </div>
+    );
+  }
+
+  return (
+    <section className="card" aria-label="TradeGuard safety assessment">
+      {inner}
     </section>
   );
 }

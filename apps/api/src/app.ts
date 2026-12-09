@@ -20,6 +20,7 @@ import {
   type LeaderboardWalletRow,
   type SolaSwarmSeedSnapshot,
   type TapeResponse,
+  type TokenOhlcvTimeframe,
 } from "./domain/index.ts";
 import {
   CreditBudgetExceededError,
@@ -1045,6 +1046,45 @@ const SolaSwarmRoutes = HttpRouter.addAll([
         const mint = yield* validateAddressParam(routeParams.mint, "mint");
         const engine = yield* SwarmEngine;
         const body = yield* engine.getTokenDetail(mint);
+        return HttpServerResponse.jsonUnsafe(body, {
+          status: 200,
+          headers: { "Cache-Control": "public, max-age=15" },
+        });
+      }),
+    ),
+  ),
+
+  // 22. GET /v1/token/:mint/ohlcv
+  HttpRouter.route("GET", "/v1/token/:mint/ohlcv", (request) =>
+    handleRoute(
+      Effect.gen(function* () {
+        yield* enforceRateLimit(request, "general");
+        const routeParams = yield* HttpRouter.params;
+        const mint = yield* validateAddressParam(routeParams.mint, "mint");
+        const params = parseSearchParams(request);
+        const rawTf = (params.get("tf") ?? "1h").trim().toLowerCase();
+        const validTfs = new Set<TokenOhlcvTimeframe>(["1m", "5m", "15m", "1h", "4h", "1d"]);
+        if (!validTfs.has(rawTf as TokenOhlcvTimeframe)) {
+          return yield* Effect.fail(
+            new HttpBadRequestError({
+              message: "tf query parameter must be one of 1m, 5m, 15m, 1h, 4h, or 1d.",
+            }),
+          );
+        }
+        const rawPool = params.get("pool")?.trim() ?? "";
+        if (rawPool.length > 0 && !isAddress(rawPool)) {
+          return yield* Effect.fail(
+            new HttpBadRequestError({
+              message: "Invalid Solana address for pool.",
+            }),
+          );
+        }
+        const engine = yield* SwarmEngine;
+        const body = yield* engine.getTokenOhlcv(
+          mint,
+          rawTf as TokenOhlcvTimeframe,
+          rawPool.length > 0 ? rawPool : null,
+        );
         return HttpServerResponse.jsonUnsafe(body, {
           status: 200,
           headers: { "Cache-Control": "public, max-age=15" },

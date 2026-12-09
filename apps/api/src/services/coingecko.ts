@@ -290,6 +290,7 @@ export interface OnchainTokenMultiRow {
   readonly gtScore: number | null;
   readonly imageUrl: string | null;
   readonly coingeckoCoinId: string | null;
+  readonly topPoolAddress?: string | null;
 }
 
 export interface OnchainTokenInfo {
@@ -885,6 +886,21 @@ export function parseTokensMulti(payload: unknown): ReadonlyArray<OnchainTokenMu
         ? (attrs.volume_usd as Record<string, unknown>)
         : {};
 
+    const relationships =
+      obj.relationships && typeof obj.relationships === "object"
+        ? (obj.relationships as Record<string, unknown>)
+        : {};
+    const topPoolsRel =
+      relationships.top_pools && typeof relationships.top_pools === "object"
+        ? (relationships.top_pools as Record<string, unknown>)
+        : {};
+    const topPoolsData = Array.isArray(topPoolsRel.data) ? topPoolsRel.data : [];
+    const firstPoolItem =
+      topPoolsData[0] && typeof topPoolsData[0] === "object"
+        ? (topPoolsData[0] as Record<string, unknown>)
+        : null;
+    const topPoolAddress = stripSolanaPrefix(asNonEmptyString(firstPoolItem?.id));
+
     rows.push({
       address,
       symbol: asNonEmptyString(attrs.symbol),
@@ -898,6 +914,7 @@ export function parseTokensMulti(payload: unknown): ReadonlyArray<OnchainTokenMu
       gtScore: asFiniteNumber(attrs.gt_score),
       imageUrl: asNonEmptyString(attrs.image_url),
       coingeckoCoinId: asNonEmptyString(attrs.coingecko_coin_id),
+      topPoolAddress,
     });
   }
 

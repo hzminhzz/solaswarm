@@ -20,9 +20,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "SolaSwarm · Formally verified Solana smart-money & RWA terminal",
+  title: "SolaSwarm · Solana TradeGuard Terminal & On-Chain Forensics",
   description:
-    "Formally verified Solana smart-money swarm detection, sybil-collapsed cohort scoring, immutable Proof Wall, Token-2022 CopyGuard, and RWA execution simulation.",
+    "Pre-trade execution safety for Solana tokens and tokenized stocks, real-time candlestick terminal, wallet edge diagnostics, and an immutable live forward audit.",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
