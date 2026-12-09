@@ -26,11 +26,14 @@ import {
 } from "../apps/api/src/services/solana-rpc.ts";
 import { ensureDevCoinGeckoEnv } from "./load-dev-env.ts";
 
-const DEFAULT_POOLS = 20;
-const DEFAULT_PAGES = 2;
-const DEFAULT_LIMIT = 200;
+const DEFAULT_POOLS = 80;
+const DEFAULT_PAGES = 8;
+const DEFAULT_LIMIT = 2000;
+const DEFAULT_CONCURRENCY = 4;
+const FLUSH_THRESHOLD = 50;
 const UPSERT_BATCH_SIZE = 25;
-const RPC_PACE_MS = 100;
+const CG_PACE_MS = 140;
+const RPC_PACE_MS = 80;
 
 const CURATED_BLUECHIP_MINTS: ReadonlyArray<{
   readonly mint: string;
@@ -58,6 +61,7 @@ interface CliOptions {
   readonly pools: number;
   readonly pages: number;
   readonly limit: number;
+  readonly concurrency: number;
   readonly dryRun: boolean;
   readonly help: boolean;
 }
@@ -71,12 +75,20 @@ interface HarvestedCandidate {
   fromTopTraders: boolean;
   maxLiveBuyUsd: number;
   reportedRealizedPnlUsd: number;
+  minTotalSwaps: number;
+}
+
+interface CompactFunderRecord {
+  readonly walletAddress: string;
+  readonly label: string | null;
+  readonly funder: FirstFunderResult | null;
 }
 
 function parseCliArgs(argv: ReadonlyArray<string>): CliOptions {
   let pools = DEFAULT_POOLS;
   let pages = DEFAULT_PAGES;
   let limit = DEFAULT_LIMIT;
+  let concurrency = DEFAULT_CONCURRENCY;
   let dryRun = false;
   let help = false;
 
@@ -89,37 +101,47 @@ function parseCliArgs(argv: ReadonlyArray<string>): CliOptions {
     } else if (arg === "--pools" && i + 1 < argv.length) {
       const parsed = Number.parseInt(argv[++i]!, 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        pools = Math.min(40, Math.max(1, Math.trunc(parsed)));
+        pools = Math.min(150, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg.startsWith("--pools=")) {
       const parsed = Number.parseInt(arg.slice("--pools=".length), 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        pools = Math.min(40, Math.max(1, Math.trunc(parsed)));
+        pools = Math.min(150, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg === "--pages" && i + 1 < argv.length) {
       const parsed = Number.parseInt(argv[++i]!, 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        pages = Math.min(5, Math.max(1, Math.trunc(parsed)));
+        pages = Math.min(15, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg.startsWith("--pages=")) {
       const parsed = Number.parseInt(arg.slice("--pages=".length), 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        pages = Math.min(5, Math.max(1, Math.trunc(parsed)));
+        pages = Math.min(15, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg === "--limit" && i + 1 < argv.length) {
       const parsed = Number.parseInt(argv[++i]!, 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        limit = Math.min(500, Math.max(1, Math.trunc(parsed)));
+        limit = Math.min(3000, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg.startsWith("--limit=")) {
       const parsed = Number.parseInt(arg.slice("--limit=".length), 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        limit = Math.min(500, Math.max(1, Math.trunc(parsed)));
+        limit = Math.min(3000, Math.max(1, Math.trunc(parsed)));
+      }
+    } else if (arg === "--concurrency" && i + 1 < argv.length) {
+      const parsed = Number.parseInt(argv[++i]!, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        concurrency = Math.min(6, Math.max(1, Math.trunc(parsed)));
+      }
+    } else if (arg.startsWith("--concurrency=")) {
+      const parsed = Number.parseInt(arg.slice("--concurrency=".length), 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        concurrency = Math.min(6, Math.max(1, Math.trunc(parsed)));
       }
     }
   }
 
-  return { pools, pages, limit, dryRun, help };
+  return { pools, pages, limit, concurrency, dryRun, help };
 }
 
 function printUsage(): void {
@@ -127,22 +149,35 @@ function printUsage(): void {
     [
       "Usage: node scripts/discover-neon-wallets.ts [options]",
       "",
-      "Harvests unseen active Solana traders from liquid hot pools (24h tape + top traders),",
-      "audits them under strict Phase-B epistemic gates + paid-RPC MTM + 2-hop funder clustering,",
-      "and persists ALL audited verdicts into Neon wallets (zero survivorship bias).",
+      "Harvests unseen active Solana swing traders from liquid hot pools (24h tape + top 100 traders),",
+      "audits them concurrently under strict Phase-B epistemic gates + paid-RPC MTM + 2-hop funder clustering,",
+      "and streams ALL audited verdicts into Neon wallets in 25-row chunks (zero survivorship bias).",
       "",
       "Options:",
-      `  --pools <N>   Active non-base Solana pools to harvest (default: ${DEFAULT_POOLS}, max: 40)`,
-      `  --pages <N>   Megafilter pages per sort (default: ${DEFAULT_PAGES}, max: 5)`,
-      `  --limit <N>   Max unseen candidates to score & persist (default: ${DEFAULT_LIMIT}, max: 500)`,
-      "  --dry-run     Harvest & rank candidates without scoring or writing to Neon",
-      "  --help, -h    Show this help text",
+      `  --pools <N>        Active non-base Solana pools to harvest (default: ${DEFAULT_POOLS}, max: 150)`,
+      `  --pages <N>        Megafilter pages per sort (default: ${DEFAULT_PAGES}, max: 15)`,
+      `  --limit <N>        Max unseen candidates to score & persist (default: ${DEFAULT_LIMIT}, max: 3000)`,
+      `  --concurrency <N>  Concurrent worker count (default: ${DEFAULT_CONCURRENCY}, max: 6)`,
+      "  --dry-run          Harvest & rank candidates without scoring or writing to Neon",
+      "  --help, -h         Show this help text",
     ].join("\n"),
   );
 }
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function makeGlobalPacer(minIntervalMs: number): () => Promise<void> {
+  let nextSlotMs = 0;
+  return async () => {
+    const now = Date.now();
+    const waitMs = Math.max(0, nextSlotMs - now);
+    nextSlotMs = Math.max(now, nextSlotMs) + minIntervalMs;
+    if (waitMs > 0) {
+      await sleepMs(waitMs);
+    }
+  };
 }
 
 function round2(n: number): number {
@@ -366,6 +401,69 @@ function buildLeaderboardRow(
   };
 }
 
+function makeWalletUpsertQuery(row: LeaderboardWalletRow, nowIso: string) {
+  return {
+    query: `INSERT INTO wallets (
+      wallet_address,
+      origin,
+      proven,
+      tier,
+      skill_score,
+      realized_pnl_usd,
+      epistemic_verdict,
+      ledger_coverage_bps,
+      top1_concentration_bps,
+      recent_closed_lots_14d,
+      held_bag_drawdown_bps,
+      payload_json,
+      discovered_at,
+      updated_at
+    ) VALUES ($1, 'live', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13)
+    ON CONFLICT (wallet_address) DO UPDATE SET
+      origin = 'live',
+      proven = EXCLUDED.proven,
+      tier = EXCLUDED.tier,
+      skill_score = EXCLUDED.skill_score,
+      realized_pnl_usd = EXCLUDED.realized_pnl_usd,
+      epistemic_verdict = EXCLUDED.epistemic_verdict,
+      ledger_coverage_bps = EXCLUDED.ledger_coverage_bps,
+      top1_concentration_bps = EXCLUDED.top1_concentration_bps,
+      recent_closed_lots_14d = EXCLUDED.recent_closed_lots_14d,
+      held_bag_drawdown_bps = EXCLUDED.held_bag_drawdown_bps,
+      payload_json = EXCLUDED.payload_json,
+      updated_at = EXCLUDED.updated_at
+    WHERE wallets.origin = 'seed' OR EXCLUDED.origin = 'live'`,
+    params: [
+      row.walletAddress,
+      row.proven,
+      row.tier,
+      Math.trunc(row.skillScore),
+      row.realizedPnlUsd,
+      row.epistemicVerdict,
+      Math.trunc(row.ledgerCoverageBps),
+      Math.trunc(row.top1ConcentrationBps),
+      Math.trunc(row.recentClosedLots14d),
+      row.heldBagDrawdownBps !== null ? Math.trunc(row.heldBagDrawdownBps) : null,
+      JSON.stringify(row),
+      nowIso,
+      nowIso,
+    ],
+  };
+}
+
+async function flushWalletBatch(
+  sql: NeonSqlClient,
+  rows: ReadonlyArray<LeaderboardWalletRow>,
+  nowIso: string,
+): Promise<void> {
+  if (rows.length === 0) return;
+  const queries = rows.map((row) => makeWalletUpsertQuery(row, nowIso));
+  for (let start = 0; start < queries.length; start += UPSERT_BATCH_SIZE) {
+    const chunk = queries.slice(start, start + UPSERT_BATCH_SIZE);
+    await sql.transaction(chunk);
+  }
+}
+
 function normalizeRejectionKey(reason: string): string {
   const idx = reason.indexOf("(");
   return idx > 0 ? reason.slice(0, idx).trim() : reason.trim();
@@ -384,7 +482,7 @@ async function main(): Promise<void> {
   if (neonUrl.length === 0) {
     if (opts.dryRun) {
       console.log(
-        `[discover-neon-wallets] dry-run offline mode: NEON_DATABASE_URL not set (pools=${opts.pools}, pages=${opts.pages}, limit=${opts.limit}). 0 pools queried, 0 writes.`,
+        `[discover-neon-wallets] dry-run offline mode: NEON_DATABASE_URL not set (pools=${opts.pools}, pages=${opts.pages}, limit=${opts.limit}, concurrency=${opts.concurrency}). 0 pools queried, 0 writes.`,
       );
       return;
     }
@@ -395,7 +493,7 @@ async function main(): Promise<void> {
   if (cgKey.length === 0) {
     if (opts.dryRun) {
       console.log(
-        `[discover-neon-wallets] dry-run offline mode: COINGECKO_API_KEY not set (pools=${opts.pools}, pages=${opts.pages}, limit=${opts.limit}).`,
+        `[discover-neon-wallets] dry-run offline mode: COINGECKO_API_KEY not set (pools=${opts.pools}, pages=${opts.pages}, limit=${opts.limit}, concurrency=${opts.concurrency}).`,
       );
       return;
     }
@@ -411,19 +509,30 @@ async function main(): Promise<void> {
     SolanaRpcClient.layer.pipe(Layer.provide(AppConfig.layer)),
   );
 
-  // Phase 1: Harvest active non-base pools from multi-page volume + tx-count + curated bluechips
+  const paceCg = makeGlobalPacer(CG_PACE_MS);
+  const paceRpc = makeGlobalPacer(RPC_PACE_MS);
+  const startMs = Date.now();
+
+  // Phase 1: Harvest diversified non-base Solana pools and unseen swing-trader candidates
   const harvestResult = await Effect.runPromise(
     Effect.gen(function* () {
       const cg = yield* CoinGeckoClient;
 
       const livePools: MegafilterPool[] = [];
-      for (const sort of ["h24_tx_count_desc", "h24_volume_usd_desc"] as const) {
+      const sorts = [
+        "h24_tx_count_desc",
+        "h24_volume_usd_desc",
+        "h24_price_change_percentage_desc",
+      ] as const;
+
+      for (const sort of sorts) {
         for (let page = 1; page <= opts.pages; page++) {
+          yield* Effect.promise(() => paceCg());
           const megaExit = yield* Effect.exit(
             cg.getMegafilterPools({
               checks: "good_gt_score",
-              reserveInUsdMin: 100_000,
-              h24VolumeUsdMin: 200_000,
+              reserveInUsdMin: 50_000,
+              h24VolumeUsdMin: 100_000,
               sort,
               page,
               maxRetries: 1,
@@ -431,6 +540,8 @@ async function main(): Promise<void> {
           );
           if (Exit.isSuccess(megaExit) && megaExit.value.length > 0) {
             livePools.push(...megaExit.value);
+          } else {
+            break;
           }
         }
       }
@@ -457,13 +568,16 @@ async function main(): Promise<void> {
         sellers24h: null,
       }));
 
-      // Prioritize curated active bluechips + fresh megafilter pools + Neon hot pools
+      // Deduplicate by BOTH baseTokenMint AND normalized uppercase symbol (eliminates duplicate-symbol clones like UBF)
       const mergedPools: MegafilterPool[] = [];
       const seenMints = new Set<string>();
+      const seenSymbols = new Set<string>();
       for (const pool of [...curatedPoolStubs, ...livePools, ...neonHotPools]) {
         const mint = pool.baseTokenMint;
         if (!mint || !isAddress(mint) || seenMints.has(mint)) continue;
         if (isBaseOrRoutingAsset(mint, pool.baseTokenSymbol)) continue;
+        const normSym = pool.baseTokenSymbol?.trim().toUpperCase() ?? "";
+        if (normSym.length > 0 && seenSymbols.has(normSym)) continue;
         if (
           typeof pool.baseTokenPriceUsd === "number" &&
           Number.isFinite(pool.baseTokenPriceUsd) &&
@@ -472,11 +586,13 @@ async function main(): Promise<void> {
           basePrices.set(mint, pool.baseTokenPriceUsd);
         }
         seenMints.add(mint);
+        if (normSym.length > 0) seenSymbols.add(normSym);
         mergedPools.push(pool);
         if (mergedPools.length >= opts.pools) break;
       }
 
       const candidatesByAddr = new Map<string, HarvestedCandidate>();
+      const harvestTarget = Math.max(opts.limit * 2, 3000);
 
       const getOrCreateCandidate = (
         address: string,
@@ -493,6 +609,7 @@ async function main(): Promise<void> {
             fromTopTraders: false,
             maxLiveBuyUsd: 0,
             reportedRealizedPnlUsd: 0,
+            minTotalSwaps: Number.POSITIVE_INFINITY,
           };
           candidatesByAddr.set(address, entry);
         } else if (!entry.sourceTokenSymbol && symbol) {
@@ -501,55 +618,27 @@ async function main(): Promise<void> {
         return entry;
       };
 
-      for (const pool of mergedPools) {
-        const mint = pool.baseTokenMint;
-        const symbol = pool.baseTokenSymbol ?? mint.slice(0, 6);
+      let nextPoolIdx = 0;
+      let poolsScanned = 0;
 
-        // 1a. Live 24h non-anomalous trades (guarantees active trading this week; <= 4 fills avoids HFT bots)
-        const tradesExit = yield* Effect.exit(
-          cg.getTokenTrades(mint, {
-            tradingPeriod: "1d",
-            perPage: 100,
-            tradeVolumeInUsdGreaterThan: 1_000,
-            includeAnomalous: false,
-            maxRetries: 1,
-          }),
-        );
-        if (Exit.isSuccess(tradesExit)) {
-          const appearanceCount = new Map<string, number>();
-          const maxBuyByWallet = new Map<string, number>();
-          for (const t of tradesExit.value.trades) {
-            const addr = t.txFromAddress;
-            if (!addr || !isAddress(addr)) continue;
-            appearanceCount.set(addr, (appearanceCount.get(addr) ?? 0) + 1);
-            if (
-              t.kind === "buy" &&
-              !t.isAnomalous &&
-              Number.isFinite(t.volumeInUsd) &&
-              t.volumeInUsd >= 1_500 &&
-              t.volumeInUsd <= 250_000
-            ) {
-              const prevMax = maxBuyByWallet.get(addr) ?? 0;
-              if (t.volumeInUsd > prevMax) maxBuyByWallet.set(addr, t.volumeInUsd);
-            }
-          }
-          for (const [addr, maxBuy] of maxBuyByWallet.entries()) {
-            if (existingAddrs.has(addr) || KNOWN_SOLANA_CEX_ADDRESSES.has(addr)) continue;
-            const count = appearanceCount.get(addr) ?? 0;
-            if (count < 1 || count > 4) continue;
-            const entry = getOrCreateCandidate(addr, symbol);
-            entry.poolsSeen.add(mint);
-            entry.fromLive24hTape = true;
-            if (maxBuy > entry.maxLiveBuyUsd) entry.maxLiveBuyUsd = maxBuy;
-          }
-        }
+      const harvestWorker = Effect.gen(function* () {
+        while (true) {
+          if (candidatesByAddr.size >= harvestTarget) return;
+          const myIdx = nextPoolIdx;
+          if (myIdx >= mergedPools.length) return;
+          nextPoolIdx += 1;
+          poolsScanned += 1;
 
-        // 1b. Token top traders (both realized PnL leaders AND heavy recent buyers)
-        for (const topSort of ["realized_pnl_usd_desc", "total_buy_usd_desc"] as const) {
+          const pool = mergedPools[myIdx]!;
+          const mint = pool.baseTokenMint;
+          const symbol = pool.baseTokenSymbol ?? mint.slice(0, 6);
+
+          // 1a. Top 100 profitable traders per token (lowered single-token PnL floor to $500 for diversified swing winners)
+          yield* Effect.promise(() => paceCg());
           const topExit = yield* Effect.exit(
             cg.getTokenTopTraders(mint, {
-              sort: topSort,
-              traders: 25,
+              sort: "realized_pnl_usd_desc",
+              traders: 100,
               includeAddressLabel: true,
               maxRetries: 1,
             }),
@@ -569,20 +658,10 @@ async function main(): Promise<void> {
                 continue;
               }
               const totalSwaps = tr.totalBuyCount + tr.totalSellCount;
-              if (tr.totalBuyCount < 2 || totalSwaps > 1_500) continue;
+              if (tr.totalBuyCount < 1 || totalSwaps > 600) continue;
               if (tr.totalBuyTokenAmount <= 0) continue;
-              if (tr.totalSellTokenAmount > 1.25 * tr.totalBuyTokenAmount) continue;
-              if (topSort === "realized_pnl_usd_desc") {
-                if (!Number.isFinite(tr.realizedPnlUsd) || tr.realizedPnlUsd < 5_000) continue;
-              } else {
-                if (
-                  !Number.isFinite(tr.totalBuyUsd) ||
-                  tr.totalBuyUsd < 10_000 ||
-                  tr.realizedPnlUsd + tr.unrealizedPnlUsd < 0
-                ) {
-                  continue;
-                }
-              }
+              if (tr.totalSellTokenAmount > 1.35 * tr.totalBuyTokenAmount) continue;
+              if (!Number.isFinite(tr.realizedPnlUsd) || tr.realizedPnlUsd < 500) continue;
 
               const entry = getOrCreateCandidate(addr, symbol);
               entry.poolsSeen.add(mint);
@@ -591,14 +670,62 @@ async function main(): Promise<void> {
               if (tr.realizedPnlUsd > entry.reportedRealizedPnlUsd) {
                 entry.reportedRealizedPnlUsd = tr.realizedPnlUsd;
               }
-              if (tr.totalBuyUsd > entry.maxLiveBuyUsd && !entry.fromLive24hTape) {
-                entry.maxLiveBuyUsd = tr.totalBuyUsd;
+              if (totalSwaps < entry.minTotalSwaps) {
+                entry.minTotalSwaps = totalSwaps;
               }
             }
           }
-        }
-      }
 
+          if (candidatesByAddr.size >= harvestTarget) return;
+
+          // 1b. Live 24h non-anomalous swap buyers ($500..$250k, 1..4 fills = active human sizing)
+          yield* Effect.promise(() => paceCg());
+          const tradesExit = yield* Effect.exit(
+            cg.getTokenTrades(mint, {
+              tradingPeriod: "1d",
+              perPage: 100,
+              tradeVolumeInUsdGreaterThan: 500,
+              includeAnomalous: false,
+              maxRetries: 1,
+            }),
+          );
+          if (Exit.isSuccess(tradesExit)) {
+            const appearanceCount = new Map<string, number>();
+            const maxBuyByWallet = new Map<string, number>();
+            for (const t of tradesExit.value.trades) {
+              const addr = t.txFromAddress;
+              if (!addr || !isAddress(addr)) continue;
+              appearanceCount.set(addr, (appearanceCount.get(addr) ?? 0) + 1);
+              if (
+                t.kind === "buy" &&
+                !t.isAnomalous &&
+                Number.isFinite(t.volumeInUsd) &&
+                t.volumeInUsd >= 500 &&
+                t.volumeInUsd <= 250_000
+              ) {
+                const prevMax = maxBuyByWallet.get(addr) ?? 0;
+                if (t.volumeInUsd > prevMax) maxBuyByWallet.set(addr, t.volumeInUsd);
+              }
+            }
+            for (const [addr, maxBuy] of maxBuyByWallet.entries()) {
+              if (existingAddrs.has(addr) || KNOWN_SOLANA_CEX_ADDRESSES.has(addr)) continue;
+              const count = appearanceCount.get(addr) ?? 0;
+              if (count < 1 || count > 4) continue;
+              const entry = getOrCreateCandidate(addr, symbol);
+              entry.poolsSeen.add(mint);
+              entry.fromLive24hTape = true;
+              if (maxBuy > entry.maxLiveBuyUsd) entry.maxLiveBuyUsd = maxBuy;
+            }
+          }
+        }
+      });
+
+      yield* Effect.all(
+        Array.from({ length: opts.concurrency }, () => harvestWorker),
+        { concurrency: opts.concurrency },
+      );
+
+      // Rank for diversified active swing traders (sweet spot for Phase-B currency + concentration)
       const ranked = [...candidatesByAddr.values()]
         .sort((a, b) => {
           const bothA = a.fromLive24hTape && a.fromTopTraders ? 1 : 0;
@@ -608,6 +735,9 @@ async function main(): Promise<void> {
           const liveA = a.fromLive24hTape ? 1 : 0;
           const liveB = b.fromLive24hTape ? 1 : 0;
           if (liveB !== liveA) return liveB - liveA;
+          const swingA = a.minTotalSwaps <= 250 ? 1 : 0;
+          const swingB = b.minTotalSwaps <= 250 ? 1 : 0;
+          if (swingB !== swingA) return swingB - swingA;
           if (b.reportedRealizedPnlUsd !== a.reportedRealizedPnlUsd) {
             return b.reportedRealizedPnlUsd - a.reportedRealizedPnlUsd;
           }
@@ -618,6 +748,7 @@ async function main(): Promise<void> {
 
       return {
         pools: mergedPools,
+        poolsScanned,
         totalHarvested: candidatesByAddr.size,
         selected: ranked,
       };
@@ -629,172 +760,252 @@ async function main(): Promise<void> {
   ).length;
   const multiPoolCount = harvestResult.selected.filter((c) => c.poolsSeen.size >= 2).length;
   const tapeCount = harvestResult.selected.filter((c) => c.fromLive24hTape).length;
+  const harvestSec = Math.round((Date.now() - startMs) / 1000);
 
   console.log(
-    `[discover-neon-wallets] mode=${opts.dryRun ? "dry-run" : "live"} pools=${harvestResult.pools.length} existingLive=${existingAddrs.size} harvestedUnseen=${harvestResult.totalHarvested} selected=${harvestResult.selected.length} (both=${bothCount}, multiPool=${multiPoolCount}, from24hTape=${tapeCount})`,
-  );
-  console.log(
-    `  Pools: ${harvestResult.pools.map((p) => p.baseTokenSymbol ?? p.baseTokenMint.slice(0, 6)).join(", ")}`,
+    `[discover-neon-wallets] mode=${opts.dryRun ? "dry-run" : "live"} poolsScanned=${harvestResult.poolsScanned}/${harvestResult.pools.length} existingLive=${existingAddrs.size} harvestedUnseen=${harvestResult.totalHarvested} selected=${harvestResult.selected.length} (both=${bothCount}, multiPool=${multiPoolCount}, from24hTape=${tapeCount}) harvestSec=${harvestSec}s`,
   );
 
   if (opts.dryRun || harvestResult.selected.length === 0) {
     for (const c of harvestResult.selected.slice(0, 15)) {
       console.log(
-        `  - ${maskWallet(c.address)} | pools=${c.poolsSeen.size} | tape=${c.fromLive24hTape} | top=${c.fromTopTraders} | maxBuy=$${round2(c.maxLiveBuyUsd)} | repPnl=$${round2(c.reportedRealizedPnlUsd)}`,
+        `  - ${maskWallet(c.address)} | pools=${c.poolsSeen.size} | tape=${c.fromLive24hTape} | top=${c.fromTopTraders} | swaps=${Number.isFinite(c.minTotalSwaps) ? c.minTotalSwaps : "n/a"} | maxBuy=$${round2(c.maxLiveBuyUsd)} | repPnl=$${round2(c.reportedRealizedPnlUsd)}`,
       );
     }
     return;
   }
 
-  // Phase 2: Strict unmodified two-stage Phase-B scoring + paid-RPC MTM & 2-hop funder tracing
+  // Phase 2: Streaming concurrent Phase-B audit with durable 50-wallet Neon checkpoints
   const nowSec = Math.floor(Date.now() / 1000);
   const nowIso = new Date(nowSec * 1000).toISOString();
-
-  interface ScoredDiscovery {
-    readonly candidate: HarvestedCandidate;
-    readonly score: SmartWalletScore;
-    readonly funder: FirstFunderResult | null;
-  }
 
   let rpcMtmAttempted = 0;
   let rpcMtmSucceeded = 0;
   let rpcFunderAttempted = 0;
   let rpcFunderSucceeded = 0;
   let cgSkipped = 0;
+  let completed = 0;
+  let persistedTotal = 0;
 
-  const scoredItems: ScoredDiscovery[] = await Effect.runPromise(
+  const verdictCounts = new Map<ApiEpistemicVerdict, number>();
+  const rejectionCounts = new Map<string, number>();
+  const activeVerifiedRows: LeaderboardWalletRow[] = [];
+  const activePartialSample: Array<{
+    readonly walletAddress: string;
+    readonly realizedPnlUsd: number;
+    readonly ledgerCoverageBps: number;
+    readonly recentClosedLots14d: number;
+    readonly g2CurrencyStatus: string;
+    readonly heldBagMtmStatus: string;
+  }> = [];
+  let activePartialCount = 0;
+  const compactFunders: CompactFunderRecord[] = [];
+  const pendingFlush: LeaderboardWalletRow[] = [];
+  let flushChain: Promise<void> = Promise.resolve();
+
+  const enqueueFlush = (force: boolean): Promise<void> => {
+    if (!force && pendingFlush.length < FLUSH_THRESHOLD) {
+      return Promise.resolve();
+    }
+    const batch = pendingFlush.splice(0, pendingFlush.length);
+    if (batch.length === 0) return Promise.resolve();
+    flushChain = flushChain.then(async () => {
+      await flushWalletBatch(sql, batch, nowIso);
+      persistedTotal += batch.length;
+    });
+    return flushChain;
+  };
+
+  let nextCandidateIdx = 0;
+  const totalSelected = harvestResult.selected.length;
+
+  await Effect.runPromise(
     Effect.gen(function* () {
       const cg = yield* CoinGeckoClient;
       const rpc = yield* SolanaRpcClient;
-      const items: ScoredDiscovery[] = [];
 
-      let idx = 0;
-      for (const candidate of harvestResult.selected) {
-        idx += 1;
-        const pnlExit = yield* Effect.exit(
-          cg.getWalletPnl(candidate.address, { perPage: 300, bucket: "global", maxRetries: 1 }),
-        );
-        if (Exit.isFailure(pnlExit)) {
-          cgSkipped += 1;
-          continue;
-        }
-        const tradesExit = yield* Effect.exit(
-          cg.getWalletTrades(candidate.address, {
-            includeAnomalous: true,
-            perPage: 100,
-            bucket: "global",
-            maxRetries: 1,
-          }),
-        );
-        if (Exit.isFailure(tradesExit)) {
-          cgSkipped += 1;
-          continue;
-        }
+      const auditWorker = Effect.gen(function* () {
+        while (true) {
+          const myIdx = nextCandidateIdx;
+          if (myIdx >= totalSelected) return;
+          nextCandidateIdx += 1;
+          const candidate = harvestResult.selected[myIdx]!;
 
-        const tokenPricesByMint = deriveTokenPricesForWallet(
-          basePrices,
-          pnlExit.value,
-          tradesExit.value,
-        );
-
-        // Stage 1: Preliminary Phase-B score (0 RPC calls)
-        let score = scoreSmartWallet(
-          pnlExit.value,
-          tradesExit.value,
-          undefined,
-          candidate.label,
-          { tokenPricesByMint, nowSec },
-        );
-
-        let didRpc = false;
-        const needsRpcMtm =
-          score.heldBagMtmStatus === "UNMEASURED" &&
-          !score.isMarketMakerOrArb &&
-          score.epistemicVerdict !== "BOT_OR_ARB" &&
-          score.epistemicVerdict !== "FAIL" &&
-          (score.epistemicVerdict === "UNMEASURED" ||
-            score.epistemicVerdict === "PARTIAL_OFF_DEX") &&
-          score.decidedTokens >= 15 &&
-          score.recentClosedLots14d >= 1;
-
-        if (needsRpcMtm) {
-          rpcMtmAttempted += 1;
-          didRpc = true;
-          const heldExit = yield* Effect.exit(
-            rpc.getWalletTokenAccounts(candidate.address, { maxAttempts: 2 }),
+          yield* Effect.promise(() => paceCg());
+          const pnlExit = yield* Effect.exit(
+            cg.getWalletPnl(candidate.address, { perPage: 300, bucket: "global", maxRetries: 1 }),
           );
-          if (Exit.isSuccess(heldExit)) {
-            rpcMtmSucceeded += 1;
-            const rpcHeldBalances: ReadonlyArray<WalletTokenAccountRow> = heldExit.value;
-            score = scoreSmartWallet(
-              pnlExit.value,
-              tradesExit.value,
-              undefined,
-              candidate.label,
-              { rpcHeldBalances, tokenPricesByMint, nowSec },
+          if (Exit.isFailure(pnlExit)) {
+            cgSkipped += 1;
+            completed += 1;
+            continue;
+          }
+
+          yield* Effect.promise(() => paceCg());
+          const tradesExit = yield* Effect.exit(
+            cg.getWalletTrades(candidate.address, {
+              includeAnomalous: true,
+              perPage: 100,
+              bucket: "global",
+              maxRetries: 1,
+            }),
+          );
+          if (Exit.isFailure(tradesExit)) {
+            cgSkipped += 1;
+            completed += 1;
+            continue;
+          }
+
+          const tokenPricesByMint = deriveTokenPricesForWallet(
+            basePrices,
+            pnlExit.value,
+            tradesExit.value,
+          );
+
+          // Stage 1: Preliminary Phase-B score (0 RPC calls)
+          let score = scoreSmartWallet(
+            pnlExit.value,
+            tradesExit.value,
+            undefined,
+            candidate.label,
+            { tokenPricesByMint, nowSec },
+          );
+
+          // Stage 2: Paid-RPC MTM (skipping BOT_OR_ARB & FAIL to prevent market-maker OOM)
+          const needsRpcMtm =
+            score.heldBagMtmStatus === "UNMEASURED" &&
+            !score.isMarketMakerOrArb &&
+            score.epistemicVerdict !== "BOT_OR_ARB" &&
+            score.epistemicVerdict !== "FAIL" &&
+            (score.epistemicVerdict === "UNMEASURED" ||
+              score.epistemicVerdict === "PARTIAL_OFF_DEX") &&
+            score.decidedTokens >= 15 &&
+            score.recentClosedLots14d >= 1;
+
+          if (needsRpcMtm) {
+            rpcMtmAttempted += 1;
+            yield* Effect.promise(() => paceRpc());
+            const heldExit = yield* Effect.exit(
+              rpc.getWalletTokenAccounts(candidate.address, { maxAttempts: 2 }),
+            );
+            if (Exit.isSuccess(heldExit)) {
+              rpcMtmSucceeded += 1;
+              const rpcHeldBalances: ReadonlyArray<WalletTokenAccountRow> = heldExit.value;
+              score = scoreSmartWallet(
+                pnlExit.value,
+                tradesExit.value,
+                undefined,
+                candidate.label,
+                { rpcHeldBalances, tokenPricesByMint, nowSec },
+              );
+            }
+          }
+
+          // Stage 3: Paid-RPC 2-hop funder & dynamic hub tracing for ACTIVE_VERIFIED and active-14d PARTIAL_OFF_DEX
+          let funder: FirstFunderResult | null = null;
+          const needsFunder =
+            score.epistemicVerdict === "ACTIVE_VERIFIED" ||
+            (score.epistemicVerdict === "PARTIAL_OFF_DEX" && score.recentClosedLots14d >= 1);
+
+          if (needsFunder) {
+            rpcFunderAttempted += 1;
+            yield* Effect.promise(() => paceRpc());
+            const funderExit = yield* Effect.exit(
+              rpc.findFirstSolFunder(candidate.address, {
+                maxPages: 1,
+                pageLimit: 500,
+                maxTxInspect: 5,
+                maxDepth: 2,
+                maxAttempts: 2,
+                cexAddresses: KNOWN_SOLANA_CEX_ADDRESSES,
+              }),
+            );
+            if (Exit.isSuccess(funderExit)) {
+              rpcFunderSucceeded += 1;
+              funder = funderExit.value;
+            }
+          }
+
+          const row = buildLeaderboardRow(
+            candidate,
+            score,
+            funder,
+            `wallet:${candidate.address}`,
+            nowIso,
+          );
+
+          verdictCounts.set(
+            row.epistemicVerdict,
+            (verdictCounts.get(row.epistemicVerdict) ?? 0) + 1,
+          );
+          if (row.epistemicVerdict === "ACTIVE_VERIFIED") {
+            activeVerifiedRows.push(row);
+            console.log(
+              `  [ACTIVE_VERIFIED #${activeVerifiedRows.length}] ${row.walletAddress} | tier=${row.tier} | pnl=$${row.realizedPnlUsd} | pf=${row.profitFactor ?? "null"} | wr=${row.winRate} | cov=${row.ledgerCoverageBps}bps | top1=${row.top1ConcentrationBps}bps | lots14d=${row.recentClosedLots14d} | dd=${row.heldBagDrawdownBps ?? "null"}bps`,
+            );
+          } else {
+            for (const reason of row.rejectionReasons) {
+              const key = normalizeRejectionKey(reason);
+              rejectionCounts.set(key, (rejectionCounts.get(key) ?? 0) + 1);
+            }
+            if (row.epistemicVerdict === "PARTIAL_OFF_DEX" && row.recentClosedLots14d >= 1) {
+              activePartialCount += 1;
+              if (activePartialSample.length < 20) {
+                activePartialSample.push({
+                  walletAddress: row.walletAddress,
+                  realizedPnlUsd: row.realizedPnlUsd,
+                  ledgerCoverageBps: row.ledgerCoverageBps,
+                  recentClosedLots14d: row.recentClosedLots14d,
+                  g2CurrencyStatus: row.g2CurrencyStatus,
+                  heldBagMtmStatus: row.heldBagMtmStatus,
+                });
+              }
+            }
+          }
+
+          if (funder !== null && (funder.funderAddress !== null || funder.rootFunderAddress !== null)) {
+            compactFunders.push({
+              walletAddress: candidate.address,
+              label: candidate.label,
+              funder,
+            });
+          }
+
+          pendingFlush.push(row);
+          completed += 1;
+
+          if (pendingFlush.length >= FLUSH_THRESHOLD) {
+            yield* Effect.promise(() => enqueueFlush(false));
+          }
+
+          if (completed % 50 === 0 || completed === totalSelected) {
+            const heapMb = Math.round(process.memoryUsage().heapUsed / (1024 * 1024));
+            const elapsedSec = Math.round((Date.now() - startMs) / 1000);
+            console.log(
+              `  [progress ${completed}/${totalSelected}] persisted=${persistedTotal} verified=${activeVerifiedRows.length} partial14d=${activePartialCount} cgSkip=${cgSkipped} rpcMtm=${rpcMtmSucceeded}/${rpcMtmAttempted} heap=${heapMb}MB elapsed=${elapsedSec}s`,
             );
           }
         }
+      });
 
-        let funder: FirstFunderResult | null = null;
-        const needsFunder =
-          score.epistemicVerdict === "ACTIVE_VERIFIED" ||
-          (score.epistemicVerdict === "PARTIAL_OFF_DEX" && score.recentClosedLots14d >= 1);
-
-        if (needsFunder) {
-          rpcFunderAttempted += 1;
-          didRpc = true;
-          const funderExit = yield* Effect.exit(
-            rpc.findFirstSolFunder(candidate.address, {
-              maxPages: 1,
-              pageLimit: 500,
-              maxTxInspect: 5,
-              maxDepth: 2,
-              maxAttempts: 2,
-              cexAddresses: KNOWN_SOLANA_CEX_ADDRESSES,
-            }),
-          );
-          if (Exit.isSuccess(funderExit)) {
-            rpcFunderSucceeded += 1;
-            funder = funderExit.value;
-          }
-        }
-
-        if (
-          score.epistemicVerdict === "ACTIVE_VERIFIED" ||
-          idx <= 10 ||
-          idx % 20 === 0 ||
-          idx === harvestResult.selected.length
-        ) {
-          const heapMb = Math.round(process.memoryUsage().heapUsed / (1024 * 1024));
-          console.log(
-            `  [${idx}/${harvestResult.selected.length}] ${maskWallet(candidate.address)} -> ${score.epistemicVerdict} (proven=${score.proven}, pnl=$${round2(score.realizedPnlUsd)}, cov=${score.ledgerCoverageBps}bps, top1=${score.top1ConcentrationBps}bps, lots14d=${score.recentClosedLots14d}, g2=${score.g2CurrencyStatus}, mtm=${score.heldBagMtmStatus}, heap=${heapMb}MB)`,
-          );
-        }
-
-        items.push({ candidate, score, funder });
-
-        if (didRpc) {
-          yield* Effect.promise(() => sleepMs(RPC_PACE_MS));
-        }
-      }
-
-      return items;
+      yield* Effect.all(
+        Array.from({ length: opts.concurrency }, () => auditWorker),
+        { concurrency: opts.concurrency },
+      );
     }).pipe(Effect.provide(LiveLayer)),
   );
 
-  if (scoredItems.length === 0) {
-    console.log("[discover-neon-wallets] 0 wallets succeeded; nothing written to Neon.");
-    return;
-  }
+  // Flush final partial batch
+  await enqueueFlush(true);
+  await flushChain;
 
-  // Phase 3: Global funder clustering (existing live Neon funders + newly discovered)
-  const discoveredAddrs = new Set(scoredItems.map((i) => i.candidate.address));
+  // Phase 3: Global funder clustering pass across existing Neon funders + newly discovered funders
+  const newFunderAddrs = new Set(compactFunders.map((f) => f.walletAddress));
   const funderInputs: FirstFunderResult[] = [];
   const knownLabels = new Map<string, string | null>();
 
   for (const existing of existingFunders) {
-    if (discoveredAddrs.has(existing.walletAddress)) continue;
+    if (newFunderAddrs.has(existing.walletAddress)) continue;
     knownLabels.set(existing.walletAddress, existing.label);
     funderInputs.push({
       walletAddress: existing.walletAddress,
@@ -809,132 +1020,67 @@ async function main(): Promise<void> {
       method: existing.funderAddress ? "system_instruction" : "none",
     });
   }
-
-  for (const item of scoredItems) {
-    knownLabels.set(item.candidate.address, item.candidate.label);
-    funderInputs.push(
-      item.funder ?? {
-        walletAddress: item.candidate.address,
-        funderAddress: null,
-        rootFunderAddress: null,
-        hopChain: [],
-        fundingSignature: null,
-        fundingBlockTime: null,
-        fundingLamports: null,
-        historyTruncated: false,
-        signaturesScanned: 0,
-        method: "none",
-      },
-    );
+  for (const rec of compactFunders) {
+    knownLabels.set(rec.walletAddress, rec.label);
+    if (rec.funder !== null) {
+      funderInputs.push(rec.funder);
+    }
   }
 
   const clusterSummary = clusterWalletsByFunder(funderInputs, knownLabels);
-  const clusterByWallet = new Map(
+  const clusterUpdates: Array<{ readonly walletAddress: string; readonly clusterId: string }> = [];
+  for (const assignment of clusterSummary.assignments) {
+    if (!newFunderAddrs.has(assignment.walletAddress)) continue;
+    if (assignment.funderClusterId !== `wallet:${assignment.walletAddress}`) {
+      clusterUpdates.push({
+        walletAddress: assignment.walletAddress,
+        clusterId: assignment.funderClusterId,
+      });
+    }
+  }
+
+  if (clusterUpdates.length > 0) {
+    const updateQueries = clusterUpdates.map((u) => ({
+      query: `UPDATE wallets
+              SET payload_json = jsonb_set(payload_json, '{funderClusterId}', to_jsonb($2::text), true),
+                  updated_at = $3
+              WHERE wallet_address = $1`,
+      params: [u.walletAddress, u.clusterId, nowIso],
+    }));
+    for (let start = 0; start < updateQueries.length; start += UPSERT_BATCH_SIZE) {
+      await sql.transaction(updateQueries.slice(start, start + UPSERT_BATCH_SIZE));
+    }
+  }
+
+  const clusterByAddr = new Map(
     clusterSummary.assignments.map((a) => [a.walletAddress, a.funderClusterId]),
   );
 
-  // Phase 4: Unbiased persistence of ALL audited verdicts in 25-row Neon chunks
-  const verdictCounts = new Map<ApiEpistemicVerdict, number>();
-  const rejectionCounts = new Map<string, number>();
-  const activeVerifiedRows: LeaderboardWalletRow[] = [];
-  const activePartialRows: LeaderboardWalletRow[] = [];
-
-  const queries = scoredItems.map((item) => {
-    const clusterId =
-      clusterByWallet.get(item.candidate.address) ?? `wallet:${item.candidate.address}`;
-    const row = buildLeaderboardRow(item.candidate, item.score, item.funder, clusterId, nowIso);
-    verdictCounts.set(row.epistemicVerdict, (verdictCounts.get(row.epistemicVerdict) ?? 0) + 1);
-
-    if (row.epistemicVerdict === "ACTIVE_VERIFIED") {
-      activeVerifiedRows.push(row);
-    } else {
-      for (const reason of row.rejectionReasons) {
-        const key = normalizeRejectionKey(reason);
-        rejectionCounts.set(key, (rejectionCounts.get(key) ?? 0) + 1);
-      }
-      if (row.epistemicVerdict === "PARTIAL_OFF_DEX" && row.recentClosedLots14d >= 1) {
-        activePartialRows.push(row);
-      }
-    }
-
-    return {
-      query: `INSERT INTO wallets (
-        wallet_address,
-        origin,
-        proven,
-        tier,
-        skill_score,
-        realized_pnl_usd,
-        epistemic_verdict,
-        ledger_coverage_bps,
-        top1_concentration_bps,
-        recent_closed_lots_14d,
-        held_bag_drawdown_bps,
-        payload_json,
-        discovered_at,
-        updated_at
-      ) VALUES ($1, 'live', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13)
-      ON CONFLICT (wallet_address) DO UPDATE SET
-        origin = 'live',
-        proven = EXCLUDED.proven,
-        tier = EXCLUDED.tier,
-        skill_score = EXCLUDED.skill_score,
-        realized_pnl_usd = EXCLUDED.realized_pnl_usd,
-        epistemic_verdict = EXCLUDED.epistemic_verdict,
-        ledger_coverage_bps = EXCLUDED.ledger_coverage_bps,
-        top1_concentration_bps = EXCLUDED.top1_concentration_bps,
-        recent_closed_lots_14d = EXCLUDED.recent_closed_lots_14d,
-        held_bag_drawdown_bps = EXCLUDED.held_bag_drawdown_bps,
-        payload_json = EXCLUDED.payload_json,
-        updated_at = EXCLUDED.updated_at
-      WHERE wallets.origin = 'seed' OR EXCLUDED.origin = 'live'`,
-      params: [
-        row.walletAddress,
-        row.proven,
-        row.tier,
-        Math.trunc(row.skillScore),
-        row.realizedPnlUsd,
-        row.epistemicVerdict,
-        Math.trunc(row.ledgerCoverageBps),
-        Math.trunc(row.top1ConcentrationBps),
-        Math.trunc(row.recentClosedLots14d),
-        row.heldBagDrawdownBps !== null ? Math.trunc(row.heldBagDrawdownBps) : null,
-        JSON.stringify(row),
-        nowIso,
-        nowIso,
-      ],
-    };
-  });
-
-  for (let start = 0; start < queries.length; start += UPSERT_BATCH_SIZE) {
-    const chunk = queries.slice(start, start + UPSERT_BATCH_SIZE);
-    await sql.transaction(chunk);
-  }
+  const totalSec = Math.round((Date.now() - startMs) / 1000);
+  const scoredTotal = completed - cgSkipped;
 
   console.log("");
-  console.log("=== Live Discovery Summary (Strict Phase-B Gates, Unbiased Funnel) ===");
-  console.log(
-    `Scored    : ${scoredItems.length}/${harvestResult.selected.length} unseen wallets (CG skipped: ${cgSkipped})`,
-  );
+  console.log("=== Aggressive Live Discovery Summary (Strict Phase-B Gates, Unbiased Funnel) ===");
+  console.log(`Elapsed   : ${totalSec}s`);
+  console.log(`Scored    : ${scoredTotal}/${totalSelected} unseen wallets (CG skipped: ${cgSkipped}, persisted: ${persistedTotal})`);
   console.log(`RPC MTM   : ${rpcMtmSucceeded}/${rpcMtmAttempted} succeeded`);
-  console.log(`RPC Funder: ${rpcFunderSucceeded}/${rpcFunderAttempted} succeeded`);
+  console.log(`RPC Funder: ${rpcFunderSucceeded}/${rpcFunderAttempted} succeeded (cluster updates: ${clusterUpdates.length})`);
   console.log(`Verdicts  : ${formatCounts(verdictCounts)}`);
-  console.log(
-    `Clusters  : ${clusterSummary.independentClusterCount} independent, ${clusterSummary.sybilFlaggedCount} sybil-flagged (global)`,
-  );
+  console.log(`Clusters  : ${clusterSummary.independentClusterCount} independent, ${clusterSummary.sybilFlaggedCount} sybil-flagged (funder-traced cohort)`);
   console.log(`Top gates : ${formatCounts(rejectionCounts)}`);
 
   if (activeVerifiedRows.length > 0) {
     console.log(`\nNEW ACTIVE_VERIFIED wallets (${activeVerifiedRows.length}):`);
     for (const w of activeVerifiedRows) {
+      const cid = clusterByAddr.get(w.walletAddress) ?? w.funderClusterId;
       console.log(
-        `  + ${w.walletAddress} | tier=${w.tier} | pnl=$${w.realizedPnlUsd} | pf=${w.profitFactor ?? "null"} | wr=${w.winRate} | cov=${w.ledgerCoverageBps}bps | top1=${w.top1ConcentrationBps}bps | lots14d=${w.recentClosedLots14d} | dd=${w.heldBagDrawdownBps ?? "null"}bps | cluster=${w.funderClusterId}`,
+        `  + ${w.walletAddress} | tier=${w.tier} | pnl=$${w.realizedPnlUsd} | pf=${w.profitFactor ?? "null"} | wr=${w.winRate} | cov=${w.ledgerCoverageBps}bps | top1=${w.top1ConcentrationBps}bps | lots14d=${w.recentClosedLots14d} | dd=${w.heldBagDrawdownBps ?? "null"}bps | cluster=${cid}`,
       );
     }
   }
-  if (activePartialRows.length > 0) {
-    console.log(`\nNEW active-14d PARTIAL_OFF_DEX control wallets (${activePartialRows.length}):`);
-    for (const w of activePartialRows.slice(0, 15)) {
+  if (activePartialSample.length > 0) {
+    console.log(`\nNEW active-14d PARTIAL_OFF_DEX control wallets (${activePartialCount} total; sample ${activePartialSample.length}):`);
+    for (const w of activePartialSample.slice(0, 10)) {
       console.log(
         `  ~ ${maskWallet(w.walletAddress)} | pnl=$${w.realizedPnlUsd} | cov=${w.ledgerCoverageBps}bps | lots14d=${w.recentClosedLots14d} | g2=${w.g2CurrencyStatus} | mtm=${w.heldBagMtmStatus}`,
       );
