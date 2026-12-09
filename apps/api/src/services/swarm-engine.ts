@@ -1198,7 +1198,33 @@ function reconcileSqlWalletStats(
     negativePnlRejected: sqlStats.negativePnlRejected + extraNegativePnl,
     byVerdict,
     hydratedCapped: sqlStats.hydratedCapped,
+    ...(sqlStats.checkedBootstrapAddresses !== undefined
+      ? { checkedBootstrapAddresses: sqlStats.checkedBootstrapAddresses }
+      : {}),
   };
+}
+
+function hasLiveWalletCohort(
+  state: Pick<EngineState, "walletsByAddress" | "walletStats">,
+): boolean {
+  if ((state.walletStats?.liveTotal ?? 0) > 0) {
+    return true;
+  }
+  for (const w of state.walletsByAddress.values()) {
+    if (w.origin === "live") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isWalletEligibleForLiveSignals(
+  wallet: LeaderboardWalletRow | undefined,
+  requireLiveOrigin: boolean,
+): wallet is LeaderboardWalletRow {
+  if (!wallet) return false;
+  if (requireLiveOrigin && wallet.origin !== "live") return false;
+  return true;
 }
 
 function computeUniverseFunnelWithSqlStats(
@@ -1883,13 +1909,44 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           }>("proof_wall_prices"),
         ]);
 
-        // 4. Build initial engine state maps from seed + persisted overlays (live always wins)
+        // 4. Build initial engine state maps from seed + persisted overlays (live always wins).
+        // When persistence hydration is capped (Neon LIMIT 400), resolve any seed wallet addresses
+        // that were not already checked during bootstrap so live-audited Neon rows outside the cap
+        // are never resurrected as stale seed zombies.
+        const persistedByAddress = new Map<string, PersistedWalletRecord>();
+        for (const rec of persistedWallets) {
+          persistedByAddress.set(rec.wallet.walletAddress, rec);
+        }
+        if (persistedWalletStats?.hydratedCapped && persistence.getWalletsByAddresses) {
+          const checkedBootstrapSet = new Set(
+            persistedWalletStats.checkedBootstrapAddresses ?? [],
+          );
+          const missingSeedAddresses: string[] = [];
+          const seenMissing = new Set<string>();
+          for (const w of seed.wallets) {
+            const addr = w.walletAddress;
+            if (
+              !persistedByAddress.has(addr) &&
+              !checkedBootstrapSet.has(addr) &&
+              !seenMissing.has(addr)
+            ) {
+              seenMissing.add(addr);
+              missingSeedAddresses.push(addr);
+            }
+          }
+          if (missingSeedAddresses.length > 0) {
+            const fetchedOverrides = yield* persistence.getWalletsByAddresses(missingSeedAddresses);
+            for (const [addr, rec] of fetchedOverrides.entries()) {
+              persistedByAddress.set(addr, rec);
+            }
+          }
+        }
         const walletsByAddress = new Map<string, LeaderboardWalletRow>();
         const persistedSeedWalletAddresses = new Set<string>();
         for (const w of seed.wallets) {
           walletsByAddress.set(w.walletAddress, normalizeWalletRow(w, "seed"));
         }
-        for (const rec of persistedWallets) {
+        for (const rec of persistedByAddress.values()) {
           const normalized = normalizeWalletRow(rec.wallet, rec.origin);
           if (rec.origin === "seed") {
             persistedSeedWalletAddresses.add(normalized.walletAddress);
@@ -5561,6 +5618,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 parseTimestampSec(a.blockTimestamp, nowSec) -
                 parseTimestampSec(b.blockTimestamp, nowSec),
             );
+            const requireLiveOrigin = hasLiveWalletCohort(state);
 
             // Pre-cluster active proven wallets on (pool.baseTokenMint, direction) using co-arrival
             // snapshots (<= 15s & <= 5% USD volume) + known labels so mature funderAddress===null
@@ -5577,7 +5635,13 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   continue;
                 }
                 const w = state.walletsByAddress.get(row.walletAddress);
-                if (!w || w.epistemicVerdict !== "ACTIVE_VERIFIED" || !w.proven) continue;
+                if (
+                  !isWalletEligibleForLiveSignals(w, requireLiveOrigin) ||
+                  w.epistemicVerdict !== "ACTIVE_VERIFIED" ||
+                  !w.proven
+                ) {
+                  continue;
+                }
                 const rowTs = Math.max(1, parseTimestampSec(row.blockTimestamp, nowSec));
                 if (rowTs < nowSec - defaultWindowSec || rowTs > nowSec + 300) continue;
                 const rowVol = Number.isFinite(row.volumeInUsd) ? row.volumeInUsd : 0;
@@ -5593,7 +5657,13 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               for (const trade of sortedTrades) {
                 if (trade.isAnomalous || trade.kind !== kindFilter) continue;
                 const w = state.walletsByAddress.get(trade.txFromAddress);
-                if (!w || w.epistemicVerdict !== "ACTIVE_VERIFIED" || !w.proven) continue;
+                if (
+                  !isWalletEligibleForLiveSignals(w, requireLiveOrigin) ||
+                  w.epistemicVerdict !== "ACTIVE_VERIFIED" ||
+                  !w.proven
+                ) {
+                  continue;
+                }
                 const tradeTs = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
                 if (tradeTs < nowSec - defaultWindowSec || tradeTs > nowSec + 300) continue;
                 const tradeVol = Number.isFinite(trade.volumeInUsd) ? trade.volumeInUsd : 0;
@@ -5709,7 +5779,10 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
 
             for (const trade of sortedTrades) {
               if (trade.kind !== "buy" && trade.kind !== "sell") continue;
-              const wallet = state.walletsByAddress.get(trade.txFromAddress);
+              const rawWallet = state.walletsByAddress.get(trade.txFromAddress);
+              const wallet = isWalletEligibleForLiveSignals(rawWallet, requireLiveOrigin)
+                ? rawWallet
+                : undefined;
               const priceUsd =
                 trade.kind === "buy"
                   ? (trade.priceToInUsd ?? pool.baseTokenPriceUsd)
@@ -7725,11 +7798,21 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 b.skillScore - a.skillScore ||
                 a.walletAddress.localeCompare(b.walletAddress);
 
+              const requireLiveRadarOrigin = hasLiveWalletCohort(stateBefore);
               const activeVerifiedWallets = [...stateBefore.walletsByAddress.values()]
-                .filter((w) => w.epistemicVerdict === "ACTIVE_VERIFIED" && w.proven)
+                .filter(
+                  (w) =>
+                    isWalletEligibleForLiveSignals(w, requireLiveRadarOrigin) &&
+                    w.epistemicVerdict === "ACTIVE_VERIFIED" &&
+                    w.proven,
+                )
                 .sort(sortRadarWallet);
               const partialOffDexWallets = [...stateBefore.walletsByAddress.values()]
-                .filter((w) => w.epistemicVerdict === "PARTIAL_OFF_DEX")
+                .filter(
+                  (w) =>
+                    isWalletEligibleForLiveSignals(w, requireLiveRadarOrigin) &&
+                    w.epistemicVerdict === "PARTIAL_OFF_DEX",
+                )
                 .sort(sortRadarWallet);
 
               const pickRotating = (

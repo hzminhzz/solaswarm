@@ -432,7 +432,7 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
             },
             {
               query:
-                "SELECT wallet_address, payload_json FROM wallets WHERE epistemic_verdict IN ('ACTIVE_VERIFIED', 'PARTIAL_OFF_DEX') ORDER BY CASE WHEN epistemic_verdict = 'ACTIVE_VERIFIED' THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 250",
+                "SELECT wallet_address, payload_json FROM wallets WHERE origin = 'live' AND epistemic_verdict IN ('ACTIVE_VERIFIED', 'PARTIAL_OFF_DEX') ORDER BY CASE WHEN epistemic_verdict = 'ACTIVE_VERIFIED' THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 250",
             },
           ]);
 
@@ -523,7 +523,11 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
             }
           }
           this.watchlistWallets.clear();
-          for (const w of [...lbRes.proven, ...lbRes.rejected]) {
+          const allLbWallets = [...lbRes.proven, ...lbRes.rejected];
+          const hasLiveLbWallets =
+            lbRes.provenance.liveCount > 0 || allLbWallets.some((w) => w.origin === "live");
+          for (const w of allLbWallets) {
+            if (hasLiveLbWallets && w.origin !== "live") continue;
             if (isWatchlistCrucibleOrSwarmVerdict(w.epistemicVerdict)) {
               this.watchlistWallets.set(w.walletAddress, w);
             }

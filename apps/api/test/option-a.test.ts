@@ -17,6 +17,7 @@ import type {
 import type { NeonSqlClient, NeonSqlQuery } from "../src/neon-sql.ts";
 import {
   COPYGUARD_EXEC_META_KEY,
+  DEFAULT_SEED_WALLET_ADDRESSES,
   makeNeonPersistenceRuntime,
   NEON_BOOTSTRAP_WALLET_LIMIT,
   SwarmPersistence,
@@ -1677,5 +1678,433 @@ describe("Option A — Live WS Fan-Out, 3-Min Swing Discovery, Global Search, Pe
     expect(scoredPnlAddrs).not.toContain(WALLET_UNLOADED);
     expect(outcome.statsBefore!.total).toBe(502); // 501 initial + 1 newly scored WALLET_SWING
     expect(outcome.statsAfter!.total).toBe(502); // Re-upserting WALLET_UNLOADED did NOT double-count!
+  });
+
+  it("11. Neon bootstrap + seed merge never resurrects live-rejected wallets outside LIMIT 400 as seed zombies, and quarantines seed wallets from Phase 3 / Swarm / PIT Crucible when live data exists", async () => {
+    const SEED_ZOMBIE_ADDR = "4EtAJ1p8RjqccEVhEhaYnEgQ6kA4JHR8oYqyLFwARUj6";
+    const LIVE_PROVEN_ADDR = "DNfuF1L62WWyW3pNakVkyGGFzVVhj4Yr52jSmdTyeBHm";
+    const liveProven = makeWalletRow(LIVE_PROVEN_ADDR, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "live",
+      clusterId: "funder:LiveCluster1",
+      label: "Genuine Live Whale",
+    });
+    const seedZombieProvenTemplate = makeWalletRow(SEED_ZOMBIE_ADDR, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "seed",
+      clusterId: "funder:SeedZombie",
+      label: "Stale Seed Zombie",
+    });
+    const liveRejectedZombie = makeWalletRow(SEED_ZOMBIE_ADDR, {
+      verdict: "UNMEASURED",
+      origin: "live",
+      realizedPnlUsd: 37_196_870.9,
+      label: null,
+    });
+    const outOfCapCustomSeedProven = makeWalletRow(WALLET_UNLOADED, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "seed",
+      clusterId: "funder:CustomSeedZombie",
+      label: "Custom Seed Zombie",
+    });
+    const outOfCapCustomLiveRejected = makeWalletRow(WALLET_UNLOADED, {
+      verdict: "FAIL",
+      origin: "live",
+      realizedPnlUsd: -12_500,
+      label: null,
+    });
+
+    // Part A: Default Neon bootstrap SQL hydrates DEFAULT_SEED_WALLET_ADDRESSES inside active_rows
+    // in the SAME single transaction (0 extra HTTP round-trips) while preserving LIMIT 400 cap.
+    const partAQueries: Array<{ sql: string; params: ReadonlyArray<unknown> }> = [];
+    const partAMockSql: NeonSqlClient = {
+      transaction: async (queries) => {
+        expect(queries).toHaveLength(9);
+        const walletQuery = queries[2]!;
+        expect(walletQuery.query).toContain("wallet_address = ANY($1::text[])");
+        expect(walletQuery.query).toContain(`LIMIT GREATEST(0, ${NEON_BOOTSTRAP_WALLET_LIMIT}`);
+        const priorityParam = walletQuery.params?.[0] as ReadonlyArray<string> | undefined;
+        expect(priorityParam).toBeDefined();
+        expect(priorityParam).toContain(SEED_ZOMBIE_ADDR);
+        expect(priorityParam).toEqual(DEFAULT_SEED_WALLET_ADDRESSES);
+
+        return [
+          [],
+          [],
+          [
+            // active_rows returns both genuine live ACTIVE_VERIFIED + live-rejected seed address via ANY($1::text[])
+            {
+              wallet_address: liveProven.walletAddress,
+              origin: "live",
+              payload_json: liveProven,
+              discovered_at: "2026-12-08T00:00:00.000Z",
+              updated_at: "2026-12-09T00:00:00.000Z",
+              is_agg: 0,
+            },
+            {
+              wallet_address: liveRejectedZombie.walletAddress,
+              origin: "live",
+              payload_json: liveRejectedZombie,
+              discovered_at: "2026-12-08T00:00:00.000Z",
+              updated_at: "2026-12-09T00:00:00.000Z",
+              is_agg: 0,
+            },
+            // SQL aggregates: 1,278 live rows (1 proven + 1,277 rejected), 0 persisted seed rows
+            {
+              agg_origin: "live",
+              agg_verdict: "ACTIVE_VERIFIED",
+              agg_proven: true,
+              agg_tier: "A",
+              agg_is_mm: false,
+              agg_leak: "proven_edge",
+              agg_count: "1",
+              is_agg: 1,
+            },
+            {
+              agg_origin: "live",
+              agg_verdict: "UNMEASURED",
+              agg_proven: false,
+              agg_tier: "C",
+              agg_is_mm: false,
+              agg_leak: "insufficient_sample",
+              agg_count: "1277",
+              is_agg: 1,
+            },
+          ],
+          [],
+          [],
+          [],
+          [],
+          [],
+          [],
+        ];
+      },
+      query: async (sql, params = []) => {
+        partAQueries.push({ sql, params });
+        return [];
+      },
+    };
+
+    const partANeonRt = makeNeonPersistenceRuntime(partAMockSql, { flushCreditsImmediately: true });
+    const partALayer = SwarmEngine.makeLayer(
+      makeMinimalSeed([seedZombieProvenTemplate]),
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(AppConfig, makeTestConfig()),
+          Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(makeBaseMockCoinGecko())),
+          Layer.succeed(JupiterClient, JupiterClient.of(makeMockJupiter())),
+          Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makeMockSolanaRpc())),
+          SwarmFormationStore.layer,
+          partANeonRt.layer,
+          SingleFlight.layer,
+        ),
+      ),
+    );
+
+    const partAResult = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* SwarmEngine;
+        return {
+          health: yield* engine.getHealth(),
+          leaderboard: yield* engine.getLeaderboard(),
+        };
+      }).pipe(Effect.provide(partALayer)),
+    );
+
+    expect(partAQueries.filter((q) => q.sql.includes("FROM wallets"))).toHaveLength(0);
+    expect(partAResult.health.cohortCounts.liveProven).toBe(1);
+    expect(partAResult.health.cohortCounts.seedProven).toBe(0);
+    expect(partAResult.health.cohortCounts.proven).toBe(1);
+    expect(partAResult.health.cohortCounts.scanned).toBe(1278);
+    expect(partAResult.health.cohortCounts.seedScanned).toBe(0);
+    expect(partAResult.leaderboard.proven.map((w) => w.walletAddress)).toEqual([LIVE_PROVEN_ADDR]);
+    const zombieRejectedA = partAResult.leaderboard.rejected.find(
+      (w) => w.walletAddress === SEED_ZOMBIE_ADDR,
+    );
+    expect(zombieRejectedA).toBeDefined();
+    expect(zombieRejectedA!.origin).toBe("live");
+    expect(zombieRejectedA!.proven).toBe(false);
+    expect(zombieRejectedA!.epistemicVerdict).toBe("UNMEASURED");
+
+    // Part B: Out-of-cap live-rejected wallet whose address appears as proven:true in seed.wallets
+    // (NOT returned in bootstrap transaction) MUST be resolved via getWalletsByAddresses and NEVER
+    // resurrected as seed ACTIVE_VERIFIED.
+    const partBQueries: Array<{ sql: string; params: ReadonlyArray<unknown> }> = [];
+    const partBMockSql: NeonSqlClient = {
+      transaction: async (queries) => {
+        expect(queries).toHaveLength(9);
+        return [
+          [],
+          [],
+          [
+            // Bootstrap returns ONLY the 1 live ACTIVE_VERIFIED wallet; WALLET_UNLOADED fell outside LIMIT 400!
+            {
+              wallet_address: liveProven.walletAddress,
+              origin: "live",
+              payload_json: liveProven,
+              discovered_at: "2026-12-08T00:00:00.000Z",
+              updated_at: "2026-12-09T00:00:00.000Z",
+              is_agg: 0,
+            },
+            {
+              agg_origin: "live",
+              agg_verdict: "ACTIVE_VERIFIED",
+              agg_proven: true,
+              agg_tier: "A",
+              agg_is_mm: false,
+              agg_leak: "proven_edge",
+              agg_count: "1",
+              is_agg: 1,
+            },
+            {
+              agg_origin: "live",
+              agg_verdict: "FAIL",
+              agg_proven: false,
+              agg_tier: "C",
+              agg_is_mm: false,
+              agg_leak: "negative_pnl",
+              agg_count: "500",
+              is_agg: 1,
+            },
+          ],
+          [],
+          [],
+          [],
+          [],
+          [],
+          [],
+        ];
+      },
+      query: async (sql, params = []) => {
+        partBQueries.push({ sql, params });
+        if (sql.includes("wallet_address = ANY($1::text[])")) {
+          const addrs = (params[0] as ReadonlyArray<string>) ?? [];
+          if (addrs.includes(WALLET_UNLOADED)) {
+            return [
+              {
+                wallet_address: outOfCapCustomLiveRejected.walletAddress,
+                origin: "live",
+                payload_json: outOfCapCustomLiveRejected,
+                discovered_at: "2026-12-08T00:00:00.000Z",
+                updated_at: "2026-12-09T00:00:00.000Z",
+              },
+            ];
+          }
+        }
+        return [];
+      },
+    };
+
+    const partBNeonRt = makeNeonPersistenceRuntime(partBMockSql, { flushCreditsImmediately: true });
+    const partBLayer = SwarmEngine.makeLayer(
+      makeMinimalSeed([outOfCapCustomSeedProven]),
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(AppConfig, makeTestConfig()),
+          Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(makeBaseMockCoinGecko())),
+          Layer.succeed(JupiterClient, JupiterClient.of(makeMockJupiter())),
+          Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makeMockSolanaRpc())),
+          SwarmFormationStore.layer,
+          partBNeonRt.layer,
+          SingleFlight.layer,
+        ),
+      ),
+    );
+
+    const partBResult = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* SwarmEngine;
+        return {
+          health: yield* engine.getHealth(),
+          leaderboard: yield* engine.getLeaderboard(),
+        };
+      }).pipe(Effect.provide(partBLayer)),
+    );
+
+    expect(partBQueries.some((q) => q.sql.includes("wallet_address = ANY($1::text[])"))).toBe(true);
+    expect(partBResult.health.cohortCounts.liveProven).toBe(1);
+    expect(partBResult.health.cohortCounts.seedProven).toBe(0);
+    expect(partBResult.health.cohortCounts.proven).toBe(1);
+    expect(partBResult.health.cohortCounts.scanned).toBe(501);
+    expect(partBResult.health.cohortCounts.seedScanned).toBe(0);
+    expect(partBResult.leaderboard.proven.map((w) => w.walletAddress)).toEqual([LIVE_PROVEN_ADDR]);
+    const customRejected = partBResult.leaderboard.rejected.find(
+      (w) => w.walletAddress === WALLET_UNLOADED,
+    );
+    expect(customRejected).toBeDefined();
+    expect(customRejected!.origin).toBe("live");
+    expect(customRejected!.proven).toBe(false);
+    expect(customRejected!.epistemicVerdict).toBe("FAIL");
+
+    // Part C: When live Neon data is present, un-persisted origin:"seed" wallets MUST NOT be polled
+    // by Phase 3 Cron Radar or ingested into live Swarms or PIT Crucible observations.
+    const seedOnlyActive1 = makeWalletRow(WALLET_ACTIVE_1, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "seed",
+      clusterId: "funder:SeedOnlyA",
+    });
+    const seedOnlyActive2 = makeWalletRow(WALLET_ACTIVE_2, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "seed",
+      clusterId: "funder:SeedOnlyB",
+    });
+    const seedOnlyActive3 = makeWalletRow(WALLET_ACTIVE_3, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "seed",
+      clusterId: "funder:SeedOnlyC",
+    });
+    const seedOnlyPartial = makeWalletRow(WALLET_PARTIAL, {
+      verdict: "PARTIAL_OFF_DEX",
+      origin: "seed",
+      clusterId: "funder:SeedOnlyP",
+    });
+
+    const radarPolledWallets: string[] = [];
+    const partCMockCg = makeBaseMockCoinGecko({
+      getMegafilterPools: () => Effect.succeed([]),
+      getTokenTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+      getTokenTopTraders: () => Effect.succeed([]),
+      getWalletTrades: (addr) =>
+        Effect.sync(() => {
+          radarPolledWallets.push(addr);
+          return { trades: [], nextCursor: null };
+        }),
+    });
+
+    const partCMockSql: NeonSqlClient = {
+      transaction: async () => [
+        [],
+        [],
+        [
+          {
+            wallet_address: liveProven.walletAddress,
+            origin: "live",
+            payload_json: liveProven,
+            discovered_at: "2026-12-08T00:00:00.000Z",
+            updated_at: "2026-12-09T00:00:00.000Z",
+            is_agg: 0,
+          },
+          {
+            agg_origin: "live",
+            agg_verdict: "ACTIVE_VERIFIED",
+            agg_proven: true,
+            agg_tier: "A",
+            agg_is_mm: false,
+            agg_leak: "proven_edge",
+            agg_count: "1",
+            is_agg: 1,
+          },
+          {
+            agg_origin: "live",
+            agg_verdict: "UNMEASURED",
+            agg_proven: false,
+            agg_tier: "C",
+            agg_is_mm: false,
+            agg_leak: "insufficient_sample",
+            agg_count: "450",
+            is_agg: 1,
+          },
+        ],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+      ],
+      query: async () => [],
+    };
+
+    const partCNeonRt = makeNeonPersistenceRuntime(partCMockSql, { flushCreditsImmediately: true });
+    const partCLayer = SwarmEngine.makeLayer(
+      makeMinimalSeed([seedOnlyActive1, seedOnlyActive2, seedOnlyActive3, seedOnlyPartial]),
+    ).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(AppConfig, makeTestConfig()),
+          Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(partCMockCg)),
+          Layer.succeed(JupiterClient, JupiterClient.of(makeMockJupiter())),
+          Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makeMockSolanaRpc())),
+          SwarmFormationStore.layer,
+          partCNeonRt.layer,
+          SingleFlight.layer,
+        ),
+      ),
+    );
+
+    const nowMs = Date.now();
+    const poolMeta: StreamTrackedPoolMeta = {
+      poolAddress: POOL_B,
+      tokenMint: JUP_MINT,
+      tokenSymbol: "JUP",
+      tokenName: "Jupiter",
+      dexId: "orca",
+      reserveInUsd: 650_000,
+      baseTokenPriceUsd: 1.25,
+    };
+    const mkSeedG2 = (addr: string, tx: string, offsetMs: number, volumeInUsd: number) =>
+      g2TradeToOnchainTradeRow(
+        {
+          kind: "g2_trade",
+          network: "solana",
+          poolAddress: POOL_B,
+          txHash: tx,
+          txFromAddress: addr,
+          blockNumber: 479315555,
+          side: "buy",
+          tokenAmount: volumeInUsd / 1.25,
+          quoteTokenAmount: volumeInUsd,
+          volumeInUsd,
+          priceUsd: 1.25,
+          tsMs: nowMs - offsetMs,
+        },
+        poolMeta,
+      );
+
+    const partCOutcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* SwarmEngine;
+        // Advance through ticks 0, 1, 2, 3 (Phase 3 Cron Radar)
+        yield* engine.runAlarmTick();
+        yield* engine.runAlarmTick();
+        yield* engine.runAlarmTick();
+        const t3 = yield* engine.runAlarmTick();
+
+        // Feed trades from 3 origin:"seed" ACTIVE_VERIFIED wallets + 1 origin:"seed" PARTIAL_OFF_DEX wallet
+        const ingestRes = yield* engine.ingestLiveStreamTrades(
+          trackedPoolToMegafilterPool(poolMeta),
+          [
+            mkSeedG2(WALLET_ACTIVE_1, "sigSeedZombie1", 10 * 60_000, 1_500),
+            mkSeedG2(WALLET_ACTIVE_2, "sigSeedZombie2", 5 * 60_000, 2_200),
+            mkSeedG2(WALLET_ACTIVE_3, "sigSeedZombie3", 60_000, 3_100),
+            mkSeedG2(WALLET_PARTIAL, "sigSeedZombiePartial", 30_000, 1_800),
+          ],
+        );
+        const swarms = yield* engine.getSwarms();
+        const crucible = yield* engine.getPitCrucible();
+        const tape = yield* engine.getTape();
+        return { t3, ingestRes, swarms, crucible, tape };
+      }).pipe(Effect.provide(partCLayer)),
+    );
+
+    expect(partCOutcome.t3.phase).toBe(3);
+    expect(radarPolledWallets).toEqual([LIVE_PROVEN_ADDR]);
+    expect(radarPolledWallets).not.toContain(WALLET_ACTIVE_1);
+    expect(radarPolledWallets).not.toContain(WALLET_ACTIVE_2);
+    expect(radarPolledWallets).not.toContain(WALLET_ACTIVE_3);
+    expect(radarPolledWallets).not.toContain(WALLET_PARTIAL);
+    expect(partCOutcome.ingestRes.mutatedSwarms).toHaveLength(0);
+    expect(partCOutcome.ingestRes.crucibleOpened).toBe(0);
+    expect(partCOutcome.swarms.active.filter((s) => s.origin === "live")).toHaveLength(0);
+    expect(partCOutcome.crucible.observations).toHaveLength(0);
+    const seedTapeRows = partCOutcome.tape.trades.filter((t) =>
+      [WALLET_ACTIVE_1, WALLET_ACTIVE_2, WALLET_ACTIVE_3, WALLET_PARTIAL].includes(t.walletAddress),
+    );
+    expect(seedTapeRows).toHaveLength(4);
+    expect(seedTapeRows.every((t) => t.walletProven === false && t.walletEpistemicVerdict === null)).toBe(
+      true,
+    );
   });
 });

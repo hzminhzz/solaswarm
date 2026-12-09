@@ -7,6 +7,7 @@ import type {
 } from "@solaswarm/swarm-machine";
 import { Context, Data, Effect, Layer, Ref } from "effect";
 import { AppConfig } from "./config.ts";
+import seedSnapshotJson from "./data/solaswarm-seed.json" with { type: "json" };
 import type {
   ApiEpistemicVerdict,
   CopyGuardVerdict,
@@ -89,6 +90,21 @@ export const NEON_BOOTSTRAP_WALLET_LIMIT = 400;
 export const NEON_BOOTSTRAP_FUNDER_LIMIT = 100;
 export const COPYGUARD_EXEC_META_KEY = "copyguard_exec_state";
 
+export const DEFAULT_SEED_WALLET_ADDRESSES: ReadonlyArray<string> = (() => {
+  const raw = (
+    seedSnapshotJson as { readonly wallets?: ReadonlyArray<{ readonly walletAddress?: unknown }> }
+  ).wallets;
+  if (!Array.isArray(raw)) return [];
+  const unique = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry?.walletAddress === "string") {
+      const trimmed = entry.walletAddress.trim();
+      if (trimmed.length > 0) unique.add(trimmed);
+    }
+  }
+  return [...unique];
+})();
+
 export interface WalletAggregateStats {
   readonly total: number;
   readonly liveTotal: number;
@@ -103,6 +119,7 @@ export interface WalletAggregateStats {
   readonly negativePnlRejected: number;
   readonly byVerdict: Readonly<Record<ApiEpistemicVerdict, number>>;
   readonly hydratedCapped: boolean;
+  readonly checkedBootstrapAddresses?: ReadonlyArray<string>;
 }
 
 export interface CopyGuardExecTransitionInput {
@@ -211,6 +228,9 @@ function applyStatsBucketDelta(
       [bucket.verdict]: clamp(stats.byVerdict[bucket.verdict] + delta),
     },
     hydratedCapped: stats.hydratedCapped,
+    ...(stats.checkedBootstrapAddresses !== undefined
+      ? { checkedBootstrapAddresses: stats.checkedBootstrapAddresses }
+      : {}),
   };
 }
 
@@ -2758,6 +2778,7 @@ export class SwarmPersistence extends Context.Service<
 export interface NeonPersistenceOptions {
   readonly flushCreditsImmediately?: boolean;
   readonly batchWrites?: boolean;
+  readonly priorityWalletAddresses?: ReadonlyArray<string>;
 }
 
 export interface NeonPersistenceRuntime {
@@ -3400,6 +3421,13 @@ export function makeNeonPersistenceRuntime(
 ): NeonPersistenceRuntime {
   const flushCreditsImmediately = opts?.flushCreditsImmediately ?? true;
   const batchWrites = opts?.batchWrites ?? !flushCreditsImmediately;
+  const priorityWalletAddresses = [
+    ...new Set(
+      (opts?.priorityWalletAddresses ?? DEFAULT_SEED_WALLET_ADDRESSES)
+        .map((addr) => addr.trim())
+        .filter((addr) => addr.length > 0),
+    ),
+  ];
   const pendingCreditDeltas = new Map<string, { globalDelta: number; diagnoseDelta: number }>();
   let activeCreditUsageRef: Ref.Ref<
     Map<string, { readonly globalUsed: number; readonly diagnoseUsed: number }>
@@ -3630,20 +3658,20 @@ export function makeNeonPersistenceRuntime(
     SwarmPersistence,
     Effect.gen(function* () {
       const todayUtc = currentUtcDay();
-      const bootstrapResults = yield* Effect.promise(() =>
-        client.transaction([
-          { query: "SELECT formation_key, payload_json FROM swarm_formations ORDER BY updated_at DESC" },
-          { query: "SELECT * FROM proof_wall_entries ORDER BY id ASC" },
-          {
-            query: `WITH active_rows AS (
+      const activePredicate =
+        priorityWalletAddresses.length > 0
+          ? "epistemic_verdict = 'ACTIVE_VERIFIED' OR proven = TRUE OR origin = 'seed' OR wallet_address = ANY($1::text[])"
+          : "epistemic_verdict = 'ACTIVE_VERIFIED' OR proven = TRUE OR origin = 'seed'";
+      const bootstrapWalletsQuery: NeonSqlQuery = {
+        query: `WITH active_rows AS (
               SELECT wallet_address, origin, payload_json, discovered_at, updated_at
               FROM wallets
-              WHERE epistemic_verdict = 'ACTIVE_VERIFIED' OR proven = TRUE OR origin = 'seed'
+              WHERE ${activePredicate}
             ),
             other_rows AS (
               SELECT wallet_address, origin, payload_json, discovered_at, updated_at
               FROM wallets
-              WHERE NOT (epistemic_verdict = 'ACTIVE_VERIFIED' OR proven = TRUE OR origin = 'seed')
+              WHERE NOT (${activePredicate})
               ORDER BY
                 CASE WHEN epistemic_verdict = 'PARTIAL_OFF_DEX' THEN 0 ELSE 1 END ASC,
                 updated_at DESC,
@@ -3710,7 +3738,13 @@ export function makeNeonPersistenceRuntime(
             SELECT * FROM hydrated
             UNION ALL
             SELECT * FROM agg`,
-          },
+        ...(priorityWalletAddresses.length > 0 ? { params: [priorityWalletAddresses] } : {}),
+      };
+      const bootstrapResults = yield* Effect.promise(() =>
+        client.transaction([
+          { query: "SELECT formation_key, payload_json FROM swarm_formations ORDER BY updated_at DESC" },
+          { query: "SELECT * FROM proof_wall_entries ORDER BY id ASC" },
+          bootstrapWalletsQuery,
           { query: "SELECT meta_key, value_json FROM coordinator_meta" },
           {
             query: `SELECT * FROM proven_token_flows ORDER BY block_ts DESC, flow_id DESC LIMIT ${MAX_PROVEN_TOKEN_FLOWS}`,
@@ -3780,7 +3814,13 @@ export function makeNeonPersistenceRuntime(
       }
       const walletsHydratedCapped = sawSqlAggRows && sqlAggAcc.total > initialWallets.size;
       const initialWalletStats: WalletAggregateStats | null = sawSqlAggRows
-        ? { ...sqlAggAcc, hydratedCapped: walletsHydratedCapped }
+        ? {
+            ...sqlAggAcc,
+            hydratedCapped: walletsHydratedCapped,
+            ...(priorityWalletAddresses.length > 0
+              ? { checkedBootstrapAddresses: priorityWalletAddresses }
+              : {}),
+          }
         : null;
 
       const initialMeta = new Map<string, unknown>();
