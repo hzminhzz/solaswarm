@@ -411,13 +411,15 @@ async function main(): Promise<void> {
       const rpc = yield* SolanaRpcClient;
       const items: RescoredItem[] = [];
 
+      let idx = 0;
       for (const candidate of candidates) {
+        idx += 1;
         const pnlExit = yield* Effect.exit(
           cg.getWalletPnl(candidate.walletAddress, { perPage: 300, bucket: "global" }),
         );
         if (Exit.isFailure(pnlExit)) {
           console.log(
-            `  [skip] ${maskWallet(candidate.walletAddress)} — getWalletPnl failed`,
+            `  [${idx}/${candidates.length}] [skip] ${maskWallet(candidate.walletAddress)} — getWalletPnl failed`,
           );
           continue;
         }
@@ -430,12 +432,14 @@ async function main(): Promise<void> {
         );
         if (Exit.isFailure(tradesExit)) {
           console.log(
-            `  [skip] ${maskWallet(candidate.walletAddress)} — getWalletTrades failed`,
+            `  [${idx}/${candidates.length}] [skip] ${maskWallet(candidate.walletAddress)} — getWalletTrades failed`,
           );
           continue;
         }
 
-        const heldExit = yield* Effect.exit(rpc.getWalletTokenAccounts(candidate.walletAddress));
+        const heldExit = yield* Effect.exit(
+          rpc.getWalletTokenAccounts(candidate.walletAddress, { maxAttempts: 1 }),
+        );
         const rpcHeldBalances: ReadonlyArray<WalletTokenAccountRow> | null = Exit.isSuccess(
           heldExit,
         )
@@ -444,8 +448,11 @@ async function main(): Promise<void> {
 
         const funderExit = yield* Effect.exit(
           rpc.findFirstSolFunder(candidate.walletAddress, {
+            maxPages: 1,
+            pageLimit: 500,
             maxTxInspect: 5,
             maxDepth: 2,
+            maxAttempts: 1,
             cexAddresses: KNOWN_SOLANA_CEX_ADDRESSES,
           }),
         );
@@ -468,6 +475,10 @@ async function main(): Promise<void> {
             tokenPricesByMint,
             nowSec,
           },
+        );
+        const heapMb = Math.round(process.memoryUsage().heapUsed / (1024 * 1024));
+        console.log(
+          `  [${idx}/${candidates.length}] ${maskWallet(candidate.walletAddress)} -> ${score.epistemicVerdict} (proven=${score.proven}, cov=${score.ledgerCoverageBps}bps, lots14d=${score.recentClosedLots14d}, mtm=${score.heldBagMtmStatus}, heap=${heapMb}MB)`,
         );
         items.push({ candidate, score, funder });
       }
