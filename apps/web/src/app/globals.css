@@ -2599,6 +2599,14 @@ select {
   .global-search-kbd {
     display: none;
   }
+
+  .global-search-popover {
+    position: fixed;
+    top: 64px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
 }
 
 /* =========================================================================

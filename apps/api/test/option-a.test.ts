@@ -430,10 +430,15 @@ describe("Option A — Live WS Fan-Out, 3-Min Swing Discovery, Global Search, Pe
       expect(parsedG1.tsMs).toBe(1796802040000);
     }
 
-    // Ignores non-Solana frames
+    // Ignores non-Solana frames and malformed G2 addresses
     expect(
       parseCoinGeckoWsFrame(
         JSON.stringify({ c: "G2", n: "bsc", pa: "0x1", tx: "0x2", txf: "0x3", ty: "b", vo: 500 }),
+      ).kind,
+    ).toBe("ignored");
+    expect(
+      parseCoinGeckoWsFrame(
+        JSON.stringify({ c: "G2", n: "solana", pa: "not-a-pool", tx: "tx1", txf: WALLET_ACTIVE_1, ty: "b", vo: 500 }),
       ).kind,
     ).toBe("ignored");
 
@@ -735,11 +740,15 @@ describe("Option A — Live WS Fan-Out, 3-Min Swing Discovery, Global Search, Pe
     });
 
     try {
-      // 4a. Symbol search for curated RWA NVDAx (local hit)
+      // 4a. Symbol search for curated RWA NVDAx (exact local hit -> 0 CG fallback, never mint as poolAddress)
       const rRwa = await web.handler(new Request("http://localhost/v1/search?q=NVDAx"));
       expect(rRwa.status).toBe(200);
       const rwaJson = (await rRwa.json()) as SearchResponse;
-      expect(rwaJson.tokens.some((t) => t.mint === NVDAX_MINT && t.symbol === "NVDAx")).toBe(true);
+      const nvdaxHit = rwaJson.tokens.find((t) => t.mint === NVDAX_MINT && t.symbol === "NVDAx");
+      expect(nvdaxHit).toBeDefined();
+      expect(nvdaxHit!.poolAddress).not.toBe(NVDAX_MINT);
+      expect(rwaJson.usedCoinGeckoFallback).toBe(false);
+      expect(cgSearchCalls).toBe(0);
 
       // 4b. Symbol search for JUP
       const rJup = await web.handler(new Request("http://localhost/v1/search?q=JUP"));
@@ -1293,6 +1302,43 @@ describe("Option A — Live WS Fan-Out, 3-Min Swing Discovery, Global Search, Pe
       expect(chunksEmitted).toBeLessThanOrEqual(
         Math.ceil(MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES / 256_000) * 2 + 4,
       );
+      // 3) Asymmetric mega-whale: SPL oversized (>1MB) + Token-2022 empty ([]) MUST fail closed
+      // so scoreSmartWallet never certifies heldBagMtmStatus="VERIFIED" with silently dropped SPL bags
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { params?: unknown[] };
+        const filter = (body.params?.[1] ?? {}) as { programId?: string };
+        const isSpl = filter.programId === SPL_TOKEN_PROGRAM_ADDRESS;
+        if (!isSpl) {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const chunk = new Uint8Array(256_000).fill(0x20);
+        let sent = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            sent += 1;
+            if (sent > 10) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(chunk);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof globalThis.fetch;
+
+      const asymmetricExit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          const rpc = yield* SolanaRpcClient;
+          return yield* rpc.getWalletTokenAccounts(WALLET_ACTIVE_1, { maxAttempts: 1 });
+        }).pipe(Effect.provide(rpcLayer)),
+      );
+      expect(Exit.isFailure(asymmetricExit)).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -1429,5 +1475,207 @@ describe("Option A — Live WS Fan-Out, 3-Min Swing Discovery, Global Search, Pe
     expect(health.cohortCounts.liveProven).toBe(1);
     expect(health.cohortCounts.seedScanned).toBe(3);
     expect(health.cohortCounts.seedProven).toBe(2);
+  });
+
+  it("10. Phase-2 topHolders fallback dedupes against Neon, getWalletsByAddresses prevents walletStats double-count, and exact-address search avoids ILIKE scan", async () => {
+    const queryCalls: Array<{ sql: string; params: ReadonlyArray<unknown> }> = [];
+    const unloadedScored = makeWalletRow(WALLET_UNLOADED, {
+      verdict: "UNMEASURED",
+      origin: "live",
+      realizedPnlUsd: 1200,
+    });
+    const hydratedProven = makeWalletRow(WALLET_ACTIVE_1, { verdict: "ACTIVE_VERIFIED" });
+
+    const mockSql: NeonSqlClient = {
+      transaction: async (queries) => {
+        expect(queries).toHaveLength(9);
+        return [
+          [],
+          [],
+          [
+            {
+              wallet_address: hydratedProven.walletAddress,
+              origin: "live",
+              payload_json: hydratedProven,
+              discovered_at: "2026-12-08T00:00:00.000Z",
+              updated_at: "2026-12-09T00:00:00.000Z",
+              is_agg: 0,
+            },
+            {
+              agg_origin: "live",
+              agg_verdict: "ACTIVE_VERIFIED",
+              agg_proven: true,
+              agg_tier: "A",
+              agg_is_mm: false,
+              agg_leak: "proven_edge",
+              agg_count: "1",
+              is_agg: 1,
+            },
+            {
+              agg_origin: "live",
+              agg_verdict: "UNMEASURED",
+              agg_proven: false,
+              agg_tier: "C",
+              agg_is_mm: false,
+              agg_leak: "insufficient_sample",
+              agg_count: "500",
+              is_agg: 1,
+            },
+          ],
+          [],
+          [],
+          [],
+          [],
+          [],
+          [],
+        ];
+      },
+      query: async (sql, params = []) => {
+        queryCalls.push({ sql, params });
+        if (sql.includes("wallet_address = ANY($1::text[])")) {
+          const addrs = (params[0] as string[]) ?? [];
+          if (addrs.includes(WALLET_UNLOADED)) {
+            return [
+              {
+                wallet_address: unloadedScored.walletAddress,
+                origin: "live",
+                payload_json: unloadedScored,
+                discovered_at: "2026-12-08T00:00:00.000Z",
+                updated_at: "2026-12-09T00:00:00.000Z",
+              },
+            ];
+          }
+          return [];
+        }
+        if (sql.includes("FROM wallets WHERE wallet_address = $1")) {
+          if (params[0] === WALLET_UNLOADED) {
+            return [
+              {
+                wallet_address: unloadedScored.walletAddress,
+                origin: "live",
+                payload_json: unloadedScored,
+                discovered_at: "2026-12-08T00:00:00.000Z",
+                updated_at: "2026-12-09T00:00:00.000Z",
+              },
+            ];
+          }
+          return [];
+        }
+        return [];
+      },
+    };
+
+    const scoredPnlAddrs: string[] = [];
+    const mockCg = makeBaseMockCoinGecko({
+      getTokenTopTraders: () => Effect.succeed([]),
+      getTokenTopHolders: (tokenAddress) =>
+        Effect.succeed({
+          tokenAddress,
+          lastUpdatedAt: new Date().toISOString(),
+          holders: [
+            {
+              rank: 1,
+              address: WALLET_UNLOADED,
+              label: null,
+              amount: 1000,
+              percentage: 1.2,
+              valueUsd: 50_000,
+              realizedPnlUsd: 2_500,
+              unrealizedPnlUsd: 500,
+              averageBuyPriceUsd: null,
+              realizedPnlPercentage: null,
+              unrealizedPnlPercentage: null,
+              explorerUrl: null,
+              totalBuyCount: 5,
+              totalSellCount: 4,
+              totalBuyUsd: 10_000,
+              totalSellUsd: 12_500,
+            },
+            {
+              rank: 2,
+              address: WALLET_SWING,
+              label: null,
+              amount: 800,
+              percentage: 0.9,
+              valueUsd: 40_000,
+              realizedPnlUsd: 1_800,
+              unrealizedPnlUsd: 400,
+              averageBuyPriceUsd: null,
+              realizedPnlPercentage: null,
+              unrealizedPnlPercentage: null,
+              explorerUrl: null,
+              totalBuyCount: 4,
+              totalSellCount: 3,
+              totalBuyUsd: 8_000,
+              totalSellUsd: 9_800,
+            },
+          ],
+        }),
+      getWalletPnl: (addr) =>
+        Effect.sync(() => {
+          scoredPnlAddrs.push(addr);
+          return {
+            walletAddress: addr,
+            totalRealizedPnlUsd: 1_800,
+            totalUnrealizedPnlUsd: 400,
+            totalTokens: 2,
+            tokenStats: [],
+          } satisfies WalletPnlResult;
+        }),
+      getWalletTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+    });
+
+    const neonRt = makeNeonPersistenceRuntime(mockSql, { flushCreditsImmediately: true });
+    const testLayer = SwarmEngine.makeLayer(makeMinimalSeed()).pipe(
+      Layer.provideMerge(neonRt.layer),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(AppConfig, makeTestConfig()),
+          Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(mockCg)),
+          Layer.succeed(JupiterClient, JupiterClient.of(makeMockJupiter())),
+          Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makeMockSolanaRpc())),
+          SwarmFormationStore.layer,
+          SingleFlight.layer,
+        ),
+      ),
+    );
+
+    const outcome = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* SwarmEngine;
+        const persistence = yield* SwarmPersistence;
+
+        // 1. Exact address search must NOT issue a sequential ILIKE scan
+        const beforeQueries = queryCalls.length;
+        const exactSearch = yield* engine.search(JUP_MINT);
+        const searchSqls = queryCalls.slice(beforeQueries).map((q) => q.sql);
+
+        // 2. Phase-2 topHolders fallback must dedupe WALLET_UNLOADED via Neon ANY($1::text[])
+        yield* engine.runAlarmTick();
+        yield* engine.runAlarmTick();
+        yield* engine.runAlarmTick(); // Phase 2
+
+        // 3. Re-upserting WALLET_UNLOADED (already fetched via getWalletsByAddresses) must NOT double-count total!
+        const statsBefore = yield* persistence.getWalletStats!();
+        yield* persistence.upsertWallets([
+          {
+            wallet: { ...unloadedScored, realizedPnlUsd: 1500 },
+            origin: "live",
+            discoveredAt: "2026-12-08T00:00:00.000Z",
+            updatedAt: new Date().toISOString(),
+          },
+        ]);
+        const statsAfter = yield* persistence.getWalletStats!();
+
+        return { exactSearch, searchSqls, statsBefore, statsAfter };
+      }).pipe(Effect.provide(testLayer)),
+    );
+
+    expect(outcome.exactSearch.exactAddressKind).toBe("token");
+    expect(outcome.searchSqls.some((s) => s.includes("ILIKE"))).toBe(false);
+    expect(scoredPnlAddrs).toContain(WALLET_SWING);
+    expect(scoredPnlAddrs).not.toContain(WALLET_UNLOADED);
+    expect(outcome.statsBefore!.total).toBe(502); // 501 initial + 1 newly scored WALLET_SWING
+    expect(outcome.statsAfter!.total).toBe(502); // Re-upserting WALLET_UNLOADED did NOT double-count!
   });
 });

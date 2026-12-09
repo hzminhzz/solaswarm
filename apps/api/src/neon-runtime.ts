@@ -28,12 +28,18 @@ export const ISOLATE_RATE_LIMITER = makeSharedRateLimiter();
 export const ISOLATE_RATE_LIMITER_LAYER = Layer.succeed(RateLimiter, ISOLATE_RATE_LIMITER);
 export const ISOLATE_SINGLE_FLIGHT_LAYER = Layer.succeed(SingleFlight, makeSharedSingleFlight());
 
+export interface BuildNeonWorkerRuntimeOptions {
+  readonly includeWebHandler?: boolean;
+}
+
 export function buildNeonWorkerRuntimeFromConfig(
   cfg: AppConfigShape,
   neonDatabaseUrl: string,
   flushCreditsImmediately: boolean,
   existingSqlClient?: NeonSqlClient,
+  opts?: BuildNeonWorkerRuntimeOptions,
 ): NeonWorkerRuntime {
+  const includeWebHandler = opts?.includeWebHandler ?? true;
   const sqlClient = existingSqlClient ?? makeNeonHttpSqlClient(neonDatabaseUrl.trim());
   const neonPersistence = makeNeonPersistenceRuntime(sqlClient, {
     flushCreditsImmediately,
@@ -67,27 +73,41 @@ export function buildNeonWorkerRuntimeFromConfig(
   const memoMap = Layer.makeMemoMapUnsafe();
   const engineRuntime = ManagedRuntime.make(swarmEngineLayer, { memoMap });
 
-  const appLayer = makeAppLayer(cfg.corsOrigins, {
-    appConfig: configLayer,
-    persistence: persistenceLayer,
-    swarmEngine: swarmEngineLayer,
-    rateLimiter: ISOLATE_RATE_LIMITER_LAYER,
-    singleFlight: ISOLATE_SINGLE_FLIGHT_LAYER,
-    coinGecko: coinGeckoLayer,
-    jupiter: jupiterLayer,
-    solanaRpc: solanaRpcLayer,
-  }).pipe(Layer.provide(HttpServer.layerServices));
+  let handler: (request: Request) => Promise<Response>;
+  let disposeWebHandler: (() => Promise<void>) | null = null;
 
-  const { handler: rawHandler, dispose: disposeWebHandler } = HttpRouter.toWebHandler(appLayer, {
-    memoMap,
-    disableLogger: true,
-  });
+  if (includeWebHandler) {
+    const appLayer = makeAppLayer(cfg.corsOrigins, {
+      appConfig: configLayer,
+      persistence: persistenceLayer,
+      swarmEngine: swarmEngineLayer,
+      rateLimiter: ISOLATE_RATE_LIMITER_LAYER,
+      singleFlight: ISOLATE_SINGLE_FLIGHT_LAYER,
+      coinGecko: coinGeckoLayer,
+      jupiter: jupiterLayer,
+      solanaRpc: solanaRpcLayer,
+    }).pipe(Layer.provide(HttpServer.layerServices));
 
-  const handler = (request: Request): Promise<Response> =>
-    rawHandler(request as unknown as globalThis.Request) as unknown as Promise<Response>;
+    const web = HttpRouter.toWebHandler(appLayer, {
+      memoMap,
+      disableLogger: true,
+    });
+    disposeWebHandler = web.dispose;
+    handler = (request: Request): Promise<Response> =>
+      web.handler(request as unknown as globalThis.Request) as unknown as Promise<Response>;
+  } else {
+    handler = async (): Promise<Response> =>
+      new Response(JSON.stringify({ error: "web_handler_disabled" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+  }
 
   const dispose = async (): Promise<void> => {
-    await Promise.allSettled([disposeWebHandler(), engineRuntime.dispose()]);
+    await Promise.allSettled([
+      ...(disposeWebHandler ? [disposeWebHandler()] : []),
+      engineRuntime.dispose(),
+    ]);
   };
 
   return {

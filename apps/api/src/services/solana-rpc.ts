@@ -992,18 +992,14 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
             { concurrency: "unbounded" },
           );
 
-          if (splRes._tag === "Failure" && t22Res._tag === "Failure") {
+          if (splRes._tag === "Failure") {
             return yield* Effect.fail(splRes.failure);
           }
+          if (t22Res._tag === "Failure") {
+            return yield* Effect.fail(t22Res.failure);
+          }
 
-          const out: WalletTokenAccountRow[] = [];
-          if (splRes._tag === "Success") {
-            out.push(...splRes.success);
-          }
-          if (t22Res._tag === "Success") {
-            out.push(...t22Res.success);
-          }
-          return out;
+          return [...splRes.success, ...t22Res.success];
         });
 
       const auditMints: SolanaRpcClientShape["auditMints"] = (mints, opts = {}) =>

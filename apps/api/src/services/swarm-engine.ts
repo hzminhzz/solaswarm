@@ -680,7 +680,7 @@ const DISCOVERY_ALPHA_MINTS: ReadonlyArray<{ readonly mint: string; readonly sym
   { symbol: "TRUMP", mint: "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN" },
 ];
 
-const SEARCH_BLUECHIP_MINTS: ReadonlyArray<{ readonly mint: string; readonly symbol: string }> = [
+export const SEARCH_BLUECHIP_MINTS: ReadonlyArray<{ readonly mint: string; readonly symbol: string }> = [
   ...DISCOVERY_ALPHA_MINTS,
   { symbol: "WIF", mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm" },
   { symbol: "PENGU", mint: "2zMMhcVQEXDtdE4vsFS7S7D5oUodfJHE8vd1gnBouauv" },
@@ -1951,7 +1951,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
         const hydratedPulse: RegimePulse = persistedPulse ?? seed.pulse;
 
         // 4b. Seed baseline wallet_token_flows idempotently if empty
-        const existingFlows = yield* persistence.listTokenFlows({ limit: 3500 });
+        const existingFlows = yield* persistence.listTokenFlows({ limit: 1 });
         if (existingFlows.length === 0) {
           const seedFallbackSec = parseTimestampSec(
             seed.generatedAt,
@@ -6117,15 +6117,24 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 mergedTape.sort((a, b) => b.blockTimestamp.localeCompare(a.blockTimestamp));
 
                 const nextMeta = new Map(prev.tokenMetaByMint);
+                const prevMeta = prev.tokenMetaByMint.get(pool.baseTokenMint);
                 nextMeta.set(pool.baseTokenMint, {
                   mint: pool.baseTokenMint,
-                  symbol,
-                  name: pool.baseTokenName,
-                  poolAddress: pool.poolAddress,
-                  dexId: pool.dexId,
-                  priceUsd: pool.baseTokenPriceUsd,
-                  reserveInUsd: pool.reserveInUsd,
-                  gtScore: prev.tokenMetaByMint.get(pool.baseTokenMint)?.gtScore ?? null,
+                  symbol:
+                    prevMeta && symbol === pool.baseTokenMint.slice(0, 6) ? prevMeta.symbol : symbol,
+                  name: pool.baseTokenName ?? prevMeta?.name ?? null,
+                  poolAddress:
+                    pool.poolAddress && pool.poolAddress !== pool.baseTokenMint
+                      ? pool.poolAddress
+                      : (prevMeta?.poolAddress ?? pool.poolAddress),
+                  dexId: pool.dexId ?? prevMeta?.dexId ?? null,
+                  priceUsd:
+                    pool.baseTokenPriceUsd !== null && pool.baseTokenPriceUsd > 0
+                      ? pool.baseTokenPriceUsd
+                      : (prevMeta?.priceUsd ?? null),
+                  reserveInUsd:
+                    pool.reserveInUsd > 0 ? pool.reserveInUsd : (prevMeta?.reserveInUsd ?? 0),
+                  gtScore: prevMeta?.gtScore ?? null,
                 });
 
                 return {
@@ -7135,13 +7144,33 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       maxRetries: 0,
                     }),
                   );
+                  const holderAddrs = (topHoldersRes?.holders ?? [])
+                    .map((h) => h.address)
+                    .filter((addr) => isAddress(addr) && !seenCandidateAddrs.has(addr));
+                  const directHolderExistingMap =
+                    holderAddrs.length > 0 && persistence.getWalletsByAddresses
+                      ? yield* persistence.getWalletsByAddresses(holderAddrs)
+                      : new Map<string, PersistedWalletRecord>();
+                  const resolveHolderExisting = (addr: string): LeaderboardWalletRow | undefined => {
+                    const inMem = stateBefore.walletsByAddress.get(addr);
+                    if (inMem && inMem.origin === "live") return inMem;
+                    const fromDb = directHolderExistingMap.get(addr) ?? directExistingMap.get(addr);
+                    if (fromDb) {
+                      const normalized = normalizeWalletRow(fromDb.wallet, fromDb.origin);
+                      return {
+                        ...normalized,
+                        scoredAt: normalized.scoredAt ?? fromDb.updatedAt,
+                      };
+                    }
+                    return inMem;
+                  };
                   const holderPnlUnseen: DiscoveryCandidate[] = [];
                   const holderPnlSeed: DiscoveryCandidate[] = [];
                   const holderUnindexedUnseen: DiscoveryCandidate[] = [];
                   const holderUnindexedSeed: DiscoveryCandidate[] = [];
                   for (const h of topHoldersRes?.holders ?? []) {
                     if (!isAddress(h.address) || seenCandidateAddrs.has(h.address)) continue;
-                    const existingWallet = stateBefore.walletsByAddress.get(h.address);
+                    const existingWallet = resolveHolderExisting(h.address);
                     if (isAlreadyScoredCurrent(existingWallet)) continue;
                     if (KNOWN_SOLANA_CEX_ADDRESSES.has(h.address)) continue;
                     if (isDenylistedEntityLabel(h.label) || isKnownCexLabel(h.label)) continue;
@@ -8108,6 +8137,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               });
             };
 
+            const validPoolForMint = (
+              poolAddr: string | null | undefined,
+              mint: string,
+            ): string | null =>
+              typeof poolAddr === "string" && isAddress(poolAddr) && poolAddr !== mint
+                ? poolAddr
+                : null;
+
             for (const def of CURATED_RWA_ASSETS) {
               const liveRwa = state.rwasByMint.get(def.mint);
               upsertLocalToken({
@@ -8118,7 +8155,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 priceUsd: liveRwa?.priceUsd ?? null,
                 reserveInUsd: liveRwa?.reserveInUsd ?? null,
                 volume24hUsd: liveRwa?.volume24hUsd ?? null,
-                poolAddress: state.tokenMetaByMint.get(def.mint)?.poolAddress ?? null,
+                poolAddress: validPoolForMint(state.tokenMetaByMint.get(def.mint)?.poolAddress, def.mint),
                 dexId: state.tokenMetaByMint.get(def.mint)?.dexId ?? null,
                 copyGuardVerdict: liveRwa?.copyGuard.verdict ?? null,
                 source: "local",
@@ -8140,7 +8177,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 poolAddress:
                   mint === SOL_NATIVE_MINT
                     ? CANONICAL_SOL_USDC_ORCA_POOL
-                    : (meta?.poolAddress ?? null),
+                    : validPoolForMint(meta?.poolAddress, mint),
                 dexId: meta?.dexId ?? null,
                 copyGuardVerdict: "SAFE",
                 source: "local",
@@ -8156,7 +8193,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 priceUsd: meta?.priceUsd ?? null,
                 reserveInUsd: meta && meta.reserveInUsd > 0 ? meta.reserveInUsd : null,
                 volume24hUsd: null,
-                poolAddress: meta?.poolAddress ?? null,
+                poolAddress: validPoolForMint(meta?.poolAddress, entry.mint),
                 dexId: meta?.dexId ?? null,
                 copyGuardVerdict: null,
                 source: "local",
@@ -8171,7 +8208,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 priceUsd: pool.baseTokenPriceUsd,
                 reserveInUsd: pool.reserveInUsd > 0 ? pool.reserveInUsd : null,
                 volume24hUsd: pool.volume24hUsd > 0 ? pool.volume24hUsd : null,
-                poolAddress: pool.poolAddress,
+                poolAddress: validPoolForMint(pool.poolAddress, pool.baseTokenMint),
                 dexId: pool.dexId,
                 copyGuardVerdict: state.rwasByMint.get(pool.baseTokenMint)?.copyGuard.verdict ?? null,
                 source: "local",
@@ -8186,7 +8223,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 priceUsd: sw.currentPriceUsd ?? (sw.entryPriceMicroUsd > 0 ? sw.entryPriceMicroUsd / 1_000_000 : null),
                 reserveInUsd: sw.poolReserveUsd > 0 ? sw.poolReserveUsd : null,
                 volume24hUsd: null,
-                poolAddress: sw.poolAddress,
+                poolAddress: validPoolForMint(sw.poolAddress, sw.tokenMint),
                 dexId: sw.dexId,
                 copyGuardVerdict: sw.copyGuardVerdict,
                 source: "local",
@@ -8205,7 +8242,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 priceUsd: meta.priceUsd,
                 reserveInUsd: meta.reserveInUsd > 0 ? meta.reserveInUsd : null,
                 volume24hUsd: null,
-                poolAddress: meta.poolAddress !== meta.mint ? meta.poolAddress : null,
+                poolAddress: validPoolForMint(meta.poolAddress, meta.mint),
                 dexId: meta.dexId,
                 copyGuardVerdict: state.rwasByMint.get(meta.mint)?.copyGuard.verdict ?? null,
                 source: "local",
@@ -8255,8 +8292,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 const normalized = normalizeWalletRow(directRec.wallet, directRec.origin);
                 walletHitsByAddr.set(normalized.walletAddress, toWalletHit(normalized));
               }
-            }
-            if (persistence.searchWallets) {
+            } else if (!isExactAddress && persistence.searchWallets) {
               const dbMatches = yield* persistence.searchWallets(cleaned, limit);
               for (const rec of dbMatches) {
                 const normalized = normalizeWalletRow(rec.wallet, rec.origin);
@@ -8269,21 +8305,26 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               if (walletHitsByAddr.has(w.walletAddress)) continue;
               if (
                 w.walletAddress === cleaned ||
-                w.walletAddress.toLowerCase().includes(qLower) ||
-                (w.label !== null && w.label.toLowerCase().includes(qLower)) ||
-                (w.sourceTokenSymbol !== null &&
-                  w.sourceTokenSymbol.toLowerCase().includes(qLower))
+                (!isExactAddress &&
+                  (w.walletAddress.toLowerCase().includes(qLower) ||
+                    (w.label !== null && w.label.toLowerCase().includes(qLower)) ||
+                    (w.sourceTokenSymbol !== null &&
+                      w.sourceTokenSymbol.toLowerCase().includes(qLower))))
               ) {
                 walletHitsByAddr.set(w.walletAddress, toWalletHit(w));
               }
             }
 
-            // 3. CoinGecko /onchain/search/pools fallback when local token hits are sparse
+            // 3. CoinGecko /onchain/search/pools fallback when no exact local symbol/mint match and local hits are sparse
             let usedCoinGeckoFallback = false;
+            const hasExactLocalTokenMatch = [...tokenHitsByMint.values()].some(
+              (hit) => hit.mint === cleaned || hit.symbol.toLowerCase() === qLower,
+            );
             const shouldFallbackToCoinGecko =
               coingecko.searchPools !== undefined &&
               cleaned.length >= 2 &&
-              ((isExactAddress && !tokenHitsByMint.has(cleaned) && !walletHitsByAddr.has(cleaned)) ||
+              !hasExactLocalTokenMatch &&
+              ((isExactAddress && !walletHitsByAddr.has(cleaned)) ||
                 (!isExactAddress && tokenHitsByMint.size < 3));
 
             if (shouldFallbackToCoinGecko && coingecko.searchPools) {

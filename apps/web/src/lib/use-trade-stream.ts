@@ -46,6 +46,7 @@ export function useTradeStream(opts: UseTradeStreamOptions = {}): UseTradeStream
   const attemptsRef = useRef(0);
 
   useEffect(() => {
+    setLiveTrades([]);
     if (!enabled || typeof window === "undefined" || typeof WebSocket === "undefined") {
       setStatus("idle");
       return;

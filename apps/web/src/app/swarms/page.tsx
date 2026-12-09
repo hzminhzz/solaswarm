@@ -160,7 +160,11 @@ export default function SwarmsPage() {
               title="Real-time price & swarm convergence stream"
             >
               <span className="stream-live-dot" aria-hidden="true" />
-              {stream.status === "live" ? "LIVE WS" : "Connecting WS…"}
+              {stream.status === "live"
+                ? "LIVE WS"
+                : stream.status === "connecting" || stream.status === "reconnecting"
+                  ? "Connecting WS…"
+                  : "WS Offline"}
             </span>
             <Link href="/proof-wall" className="text-link">
               Proof Wall receipts →

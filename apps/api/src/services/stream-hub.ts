@@ -242,8 +242,10 @@ export function parseCoinGeckoWsFrame(rawText: string): ParsedCoinGeckoWsFrame {
     if (
       network !== "solana" ||
       !poolAddress ||
+      !isAddress(poolAddress) ||
       !txHash ||
       !txFromAddress ||
+      !isAddress(txFromAddress) ||
       (rawSide !== "b" && rawSide !== "s") ||
       volumeInUsd === null ||
       volumeInUsd <= 0

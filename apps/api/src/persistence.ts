@@ -86,7 +86,7 @@ export interface PersistedWalletRecord {
 }
 
 export const NEON_BOOTSTRAP_WALLET_LIMIT = 400;
-export const NEON_BOOTSTRAP_FUNDER_LIMIT = 400;
+export const NEON_BOOTSTRAP_FUNDER_LIMIT = 100;
 export const COPYGUARD_EXEC_META_KEY = "copyguard_exec_state";
 
 export interface WalletAggregateStats {
@@ -1519,12 +1519,19 @@ export class SwarmPersistence extends Context.Service<
 
       const listTokenFlows: SwarmPersistenceShape["listTokenFlows"] = (opts) =>
         Effect.gen(function* () {
+          const limit = Math.max(0, Math.trunc(opts?.limit ?? DEFAULT_LIST_TOKEN_FLOWS_LIMIT));
+          if (limit === 0) return [];
           const provenMap = yield* Ref.get(provenFlowsRef);
           const botMap = yield* Ref.get(botFlowsRef);
-          const limit = Math.max(0, Math.trunc(opts?.limit ?? DEFAULT_LIST_TOKEN_FLOWS_LIMIT));
           const sinceTs = opts?.sinceTs;
           const hasSince =
             sinceTs !== undefined && Number.isFinite(sinceTs) && sinceTs > 0;
+          if (!hasSince && limit === 1) {
+            const firstProven = provenMap.values().next().value;
+            if (firstProven !== undefined) return [firstProven];
+            const firstBot = botMap.values().next().value;
+            return firstBot !== undefined ? [firstBot] : [];
+          }
           const minTs = hasSince ? Math.trunc(sinceTs) : 0;
           const provenRows = [...provenMap.values()]
             .filter((row) => (!hasSince ? true : row.blockTs >= minTs))
@@ -4632,11 +4639,18 @@ export function makeNeonPersistenceRuntime(
 
       const listTokenFlows: SwarmPersistenceShape["listTokenFlows"] = (opts) =>
         Effect.gen(function* () {
+          const limit = Math.max(0, Math.trunc(opts?.limit ?? DEFAULT_LIST_TOKEN_FLOWS_LIMIT));
+          if (limit === 0) return [];
           const provenMap = yield* Ref.get(provenFlowsRef);
           const botMap = yield* Ref.get(botFlowsRef);
-          const limit = Math.max(0, Math.trunc(opts?.limit ?? DEFAULT_LIST_TOKEN_FLOWS_LIMIT));
           const sinceTs = opts?.sinceTs;
           const hasSince = sinceTs !== undefined && Number.isFinite(sinceTs) && sinceTs > 0;
+          if (!hasSince && limit === 1) {
+            const firstProven = provenMap.values().next().value;
+            if (firstProven !== undefined) return [firstProven];
+            const firstBot = botMap.values().next().value;
+            return firstBot !== undefined ? [firstBot] : [];
+          }
           const minTs = hasSince ? Math.trunc(sinceTs) : 0;
           const provenRows = [...provenMap.values()]
             .filter((row) => (!hasSince ? true : row.blockTs >= minTs))
@@ -5024,11 +5038,24 @@ export function makeNeonPersistenceRuntime(
                 [missing],
               ),
             );
+            const fetched: PersistedWalletRecord[] = [];
             for (const raw of rows) {
               const rec = parseNeonWalletRow(raw);
               if (rec) {
                 out.set(rec.wallet.walletAddress, rec);
+                fetched.push(rec);
               }
+            }
+            if (fetched.length > 0) {
+              yield* Ref.update(walletsRef, (prev) => {
+                const next = new Map(prev);
+                for (const rec of fetched) {
+                  if (!next.has(rec.wallet.walletAddress)) {
+                    next.set(rec.wallet.walletAddress, rec);
+                  }
+                }
+                return next;
+              });
             }
           }
           return out;

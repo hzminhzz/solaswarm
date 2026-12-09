@@ -166,6 +166,8 @@ export function GlobalSearchBar() {
 
   const trimmedQuery = query.trim();
   const isRawAddress = BASE58_RE.test(trimmedQuery);
+  const matchingResult =
+    result && result.query.toLowerCase() === trimmedQuery.toLowerCase() ? result : null;
 
   const actions = useMemo<ReadonlyArray<PaletteAction>>(() => {
     if (trimmedQuery.length === 0) {
@@ -175,21 +177,21 @@ export function GlobalSearchBar() {
       }));
     }
     const list: PaletteAction[] = [];
-    for (const tok of result?.tokens ?? []) {
+    for (const tok of matchingResult?.tokens ?? []) {
       list.push({
         key: `tok:${tok.mint}`,
         href: `/token?mint=${encodeURIComponent(tok.mint)}`,
       });
     }
-    for (const w of result?.wallets ?? []) {
+    for (const w of matchingResult?.wallets ?? []) {
       list.push({
         key: `wal:${w.walletAddress}`,
         href: `/diagnose?address=${encodeURIComponent(w.walletAddress)}`,
       });
     }
     if (isRawAddress) {
-      const hasToken = (result?.tokens ?? []).some((t) => t.mint === trimmedQuery);
-      const hasWallet = (result?.wallets ?? []).some((w) => w.walletAddress === trimmedQuery);
+      const hasToken = (matchingResult?.tokens ?? []).some((t) => t.mint === trimmedQuery);
+      const hasWallet = (matchingResult?.wallets ?? []).some((w) => w.walletAddress === trimmedQuery);
       if (!hasToken) {
         list.push({
           key: `direct-tok:${trimmedQuery}`,
@@ -204,7 +206,7 @@ export function GlobalSearchBar() {
       }
     }
     return list;
-  }, [trimmedQuery, result, isRawAddress]);
+  }, [trimmedQuery, matchingResult, isRawAddress]);
 
   const navigateTo = useCallback(
     (href: string) => {
@@ -310,13 +312,13 @@ export function GlobalSearchBar() {
               </div>
             ) : (
               <>
-                {result && result.tokens.length > 0 ? (
+                {matchingResult && matchingResult.tokens.length > 0 ? (
                   <div className="global-search-section">
                     <div className="global-search-section-label">
-                      Tokens &amp; RWAs ({result.tokens.length})
-                      {result.usedCoinGeckoFallback ? " · + CoinGecko" : ""}
+                      Tokens &amp; RWAs ({matchingResult.tokens.length})
+                      {matchingResult.usedCoinGeckoFallback ? " · + CoinGecko" : ""}
                     </div>
-                    {result.tokens.map((tok) => {
+                    {matchingResult.tokens.map((tok) => {
                       const idx = runningIdx++;
                       const isActive = idx === activeIndex;
                       return (
@@ -354,12 +356,12 @@ export function GlobalSearchBar() {
                   </div>
                 ) : null}
 
-                {result && result.wallets.length > 0 ? (
+                {matchingResult && matchingResult.wallets.length > 0 ? (
                   <div className="global-search-section">
                     <div className="global-search-section-label">
-                      Tracked wallets ({result.wallets.length})
+                      Tracked wallets ({matchingResult.wallets.length})
                     </div>
-                    {result.wallets.map((w) => {
+                    {matchingResult.wallets.map((w) => {
                       const idx = runningIdx++;
                       const isActive = idx === activeIndex;
                       return (
@@ -398,7 +400,7 @@ export function GlobalSearchBar() {
                 {isRawAddress ? (
                   <div className="global-search-section">
                     <div className="global-search-section-label">Direct Solana address</div>
-                    {!(result?.tokens ?? []).some((t) => t.mint === trimmedQuery)
+                    {!(matchingResult?.tokens ?? []).some((t) => t.mint === trimmedQuery)
                       ? (() => {
                           const idx = runningIdx++;
                           const isActive = idx === activeIndex;
@@ -423,7 +425,7 @@ export function GlobalSearchBar() {
                           );
                         })()
                       : null}
-                    {!(result?.wallets ?? []).some((w) => w.walletAddress === trimmedQuery)
+                    {!(matchingResult?.wallets ?? []).some((w) => w.walletAddress === trimmedQuery)
                       ? (() => {
                           const idx = runningIdx++;
                           const isActive = idx === activeIndex;
@@ -452,9 +454,9 @@ export function GlobalSearchBar() {
                 ) : null}
 
                 {!loading &&
-                result &&
-                result.tokens.length === 0 &&
-                result.wallets.length === 0 &&
+                matchingResult &&
+                matchingResult.tokens.length === 0 &&
+                matchingResult.wallets.length === 0 &&
                 !isRawAddress ? (
                   <div className="global-search-empty text-muted">
                     No matching Solana tokens or tracked wallets for &ldquo;{trimmedQuery}&rdquo;.

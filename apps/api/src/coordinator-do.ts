@@ -20,7 +20,11 @@ import type {
   StreamPriceTick,
   TapeTradeRow,
 } from "./domain/contracts.ts";
-import { CURATED_RWA_ASSETS, CURATED_RWA_BY_MINT } from "./domain/rwa-catalog.ts";
+import {
+  CANONICAL_SETTLEMENT_BY_MINT,
+  CURATED_RWA_ASSETS,
+  CURATED_RWA_BY_MINT,
+} from "./domain/rwa-catalog.ts";
 import { buildNeonWorkerRuntimeFromConfig } from "./neon-runtime.ts";
 import { makeNeonHttpSqlClient } from "./neon-sql.ts";
 import {
@@ -64,7 +68,7 @@ import {
   type StreamServerMessage,
   type StreamTrackedPoolMeta,
 } from "./services/stream-hub.ts";
-import { SwarmEngine } from "./services/swarm-engine.ts";
+import { SEARCH_BLUECHIP_MINTS, SwarmEngine } from "./services/swarm-engine.ts";
 import { SingleFlight } from "./single-flight.ts";
 
 export interface WorkerEnv {
@@ -191,6 +195,7 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
   private upstreamPriceConfirmed = false;
   private upstreamReconnectAttempts = 0;
   private upstreamReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private upstreamConnectInFlight: Promise<void> | null = null;
   private idleCloseTimer: ReturnType<typeof setTimeout> | null = null;
   private idleCloseAtMs: number | null = null;
   private lastCatalogRefreshMs = 0;
@@ -213,6 +218,39 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
+    this.seedKnownTokenSymbols();
+  }
+
+  private setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+    if (!map.has(key) && map.size >= maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) {
+        map.delete(oldest);
+      }
+    }
+    map.set(key, value);
+  }
+
+  private seedKnownTokenSymbols(): void {
+    this.tokenSymbolByMint.set(SOL_NATIVE_MINT, "SOL");
+    for (const [mint, def] of CANONICAL_SETTLEMENT_BY_MINT.entries()) {
+      this.tokenSymbolByMint.set(mint, def.symbol);
+    }
+    for (const rwa of CURATED_RWA_ASSETS) {
+      this.tokenSymbolByMint.set(rwa.mint, rwa.symbol);
+    }
+    for (const entry of SEARCH_BLUECHIP_MINTS) {
+      this.tokenSymbolByMint.set(entry.mint, entry.symbol);
+    }
+  }
+
+  private resolveKnownSymbol(mint: string): string | null {
+    return (
+      this.tokenSymbolByMint.get(mint) ??
+      CURATED_RWA_BY_MINT.get(mint)?.symbol ??
+      CANONICAL_SETTLEMENT_BY_MINT.get(mint)?.symbol ??
+      null
+    );
   }
 
   private ensureRuntime(): CoordinatorRuntime {
@@ -373,12 +411,11 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
         this.baseTrackedPools.clear();
         this.baseTrackedTokens.clear();
 
-        // Always seed SOL & top curated RWAs for live G1 prices
+        // Always seed SOL, canonical settlements, RWAs, and bluechips for accurate symbols & live G1 prices
+        this.seedKnownTokenSymbols();
         this.baseTrackedTokens.add(SOL_NATIVE_MINT);
-        this.tokenSymbolByMint.set(SOL_NATIVE_MINT, "SOL");
         for (const rwa of CURATED_RWA_ASSETS.slice(0, 6)) {
           this.baseTrackedTokens.add(rwa.mint);
-          this.tokenSymbolByMint.set(rwa.mint, rwa.symbol);
         }
 
         const neonUrl = this.env.NEON_DATABASE_URL?.trim();
@@ -395,7 +432,7 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
             },
             {
               query:
-                "SELECT wallet_address, payload_json FROM wallets WHERE epistemic_verdict IN ('ACTIVE_VERIFIED', 'PARTIAL_OFF_DEX') LIMIT 250",
+                "SELECT wallet_address, payload_json FROM wallets WHERE epistemic_verdict IN ('ACTIVE_VERIFIED', 'PARTIAL_OFF_DEX') ORDER BY CASE WHEN epistemic_verdict = 'ACTIVE_VERIFIED' THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 250",
             },
           ]);
 
@@ -509,6 +546,16 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
           }
           if (!this.poolMetaByPool.has(CANONICAL_SOL_USDC_ORCA_POOL)) {
             this.poolMetaByPool.set(CANONICAL_SOL_USDC_ORCA_POOL, solOrca);
+          }
+        }
+
+        // Retroactively upgrade any placeholder mint-prefix symbols in poolMetaByPool once catalog learns the real symbol
+        for (const [poolAddr, meta] of this.poolMetaByPool.entries()) {
+          if (meta.tokenSymbol === meta.tokenMint.slice(0, 6)) {
+            const knownSym = this.resolveKnownSymbol(meta.tokenMint);
+            if (knownSym && knownSym !== meta.tokenSymbol) {
+              this.poolMetaByPool.set(poolAddr, { ...meta, tokenSymbol: knownSym });
+            }
           }
         }
 
@@ -648,89 +695,119 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
     ) {
       return;
     }
-
-    const apiKey = this.env.COINGECKO_API_KEY?.trim();
-    if (!apiKey || apiKey.length === 0) {
-      this.upstreamState = "unavailable";
-      this.broadcastStatus();
-      return;
+    if (this.upstreamConnectInFlight !== null) {
+      return this.upstreamConnectInFlight;
     }
 
-    this.cancelIdleShutdown();
-    if (this.upstreamReconnectTimer !== null) {
-      clearTimeout(this.upstreamReconnectTimer);
-      this.upstreamReconnectTimer = null;
-    }
-
-    await this.refreshStreamCatalog(false);
-    if (this.streamClients.size === 0) return;
-
-    this.upstreamState = "connecting";
-    this.upstreamTradeConfirmed = false;
-    this.upstreamPriceConfirmed = false;
-
-    try {
-      const resp = await fetch(COINGECKO_WS_UPSTREAM_HTTP_URL, {
-        headers: {
-          Upgrade: "websocket",
-          "x-cg-pro-api-key": apiKey,
-        },
-      });
-      const cfResp = resp as unknown as {
-        readonly webSocket?: WebSocket | null;
-        readonly status: number;
-      };
-      const ws = cfResp.webSocket ?? null;
-      if (!ws) {
-        console.warn(`[solaswarm-stream] upstream upgrade failed (status=${cfResp.status})`);
-        this.scheduleUpstreamReconnect();
+    const work = (async () => {
+      const apiKey = this.env.COINGECKO_API_KEY?.trim();
+      if (!apiKey || apiKey.length === 0) {
+        this.upstreamState = "unavailable";
+        this.broadcastStatus();
         return;
       }
 
-      (ws as unknown as { accept(): void }).accept();
-      this.upstreamWs = ws;
-      this.upstreamState = "connected";
-      this.upstreamReconnectAttempts = 0;
+      this.cancelIdleShutdown();
+      if (this.upstreamReconnectTimer !== null) {
+        clearTimeout(this.upstreamReconnectTimer);
+        this.upstreamReconnectTimer = null;
+      }
 
-      ws.addEventListener("message", (event: MessageEvent) => {
-        const raw = typeof event.data === "string" ? event.data : "";
-        if (raw.length > 0) {
-          this.handleUpstreamFrame(raw);
+      await this.refreshStreamCatalog(false);
+      if (this.streamClients.size === 0) {
+        this.upstreamState = "idle";
+        return;
+      }
+
+      this.upstreamState = "connecting";
+      this.upstreamTradeConfirmed = false;
+      this.upstreamPriceConfirmed = false;
+
+      try {
+        const resp = await fetch(COINGECKO_WS_UPSTREAM_HTTP_URL, {
+          headers: {
+            Upgrade: "websocket",
+            "x-cg-pro-api-key": apiKey,
+          },
+        });
+        const cfResp = resp as unknown as {
+          readonly webSocket?: WebSocket | null;
+          readonly status: number;
+        };
+        const ws = cfResp.webSocket ?? null;
+        if (!ws) {
+          console.warn(`[solaswarm-stream] upstream upgrade failed (status=${cfResp.status})`);
+          this.scheduleUpstreamReconnect();
+          return;
         }
-      });
 
-      ws.addEventListener("close", () => {
-        if (this.upstreamWs === ws) {
-          this.upstreamWs = null;
-          this.upstreamTradeConfirmed = false;
-          this.upstreamPriceConfirmed = false;
-          if (this.streamClients.size > 0) {
-            this.scheduleUpstreamReconnect();
-          } else {
-            this.upstreamState = "idle";
-          }
-        }
-      });
+        (ws as unknown as { accept(): void }).accept();
 
-      ws.addEventListener("error", () => {
-        if (this.upstreamWs === ws) {
+        // If all clients disconnected while the upstream WS handshake was in flight,
+        // close immediately so we never leak an orphaned upstream connection at 0 clients.
+        if (this.streamClients.size === 0) {
           try {
-            ws.close(1011, "upstream_error");
+            ws.close(1000, "zero_clients_during_connect");
           } catch {
-            // Ignore
+            // Ignore already-closed socket
           }
+          this.upstreamState = "idle";
+          return;
         }
-      });
 
-      ws.send(buildCoinGeckoSubscribeFrame(CG_CHANNEL_ONCHAIN_TRADE));
-      ws.send(buildCoinGeckoSubscribeFrame(CG_CHANNEL_ONCHAIN_SIMPLE_TOKEN_PRICE));
-      this.broadcastStatus();
-    } catch (err) {
-      console.warn(
-        "[solaswarm-stream] upstream connect error:",
-        err instanceof Error ? err.message : "unknown",
-      );
-      this.scheduleUpstreamReconnect();
+        this.upstreamWs = ws;
+        this.upstreamState = "connected";
+        this.upstreamReconnectAttempts = 0;
+
+        ws.addEventListener("message", (event: MessageEvent) => {
+          const raw = typeof event.data === "string" ? event.data : "";
+          if (raw.length > 0) {
+            this.handleUpstreamFrame(raw);
+          }
+        });
+
+        ws.addEventListener("close", () => {
+          if (this.upstreamWs === ws) {
+            this.upstreamWs = null;
+            this.upstreamTradeConfirmed = false;
+            this.upstreamPriceConfirmed = false;
+            if (this.streamClients.size > 0) {
+              this.scheduleUpstreamReconnect();
+            } else {
+              this.upstreamState = "idle";
+            }
+          }
+        });
+
+        ws.addEventListener("error", () => {
+          if (this.upstreamWs === ws) {
+            try {
+              ws.close(1011, "upstream_error");
+            } catch {
+              // Ignore
+            }
+          }
+        });
+
+        ws.send(buildCoinGeckoSubscribeFrame(CG_CHANNEL_ONCHAIN_TRADE));
+        ws.send(buildCoinGeckoSubscribeFrame(CG_CHANNEL_ONCHAIN_SIMPLE_TOKEN_PRICE));
+        this.broadcastStatus();
+      } catch (err) {
+        console.warn(
+          "[solaswarm-stream] upstream connect error:",
+          err instanceof Error ? err.message : "unknown",
+        );
+        this.scheduleUpstreamReconnect();
+      }
+    })();
+
+    this.upstreamConnectInFlight = work;
+    try {
+      await work;
+    } finally {
+      if (this.upstreamConnectInFlight === work) {
+        this.upstreamConnectInFlight = null;
+      }
     }
   }
 
@@ -760,10 +837,7 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
     }
 
     if (parsed.kind === "g1_price") {
-      const symbol =
-        this.tokenSymbolByMint.get(parsed.tokenMint) ??
-        CURATED_RWA_BY_MINT.get(parsed.tokenMint)?.symbol ??
-        null;
+      const symbol = this.resolveKnownSymbol(parsed.tokenMint);
       const tick: StreamPriceTick = {
         mint: parsed.tokenMint,
         symbol,
@@ -775,27 +849,34 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
         poolAddress: parsed.poolAddress,
         ts: parsed.tsMs,
       };
-      this.latestPriceByMint.set(parsed.tokenMint, tick);
+      this.setBoundedMapEntry(this.latestPriceByMint, parsed.tokenMint, tick, 128);
 
       // If a client pinned this mint and G1 reveals its top poolAddress, auto-subscribe G2 on that pool
-      if (parsed.poolAddress && isAddress(parsed.poolAddress)) {
+      if (parsed.poolAddress && isAddress(parsed.poolAddress) && parsed.poolAddress !== parsed.tokenMint) {
+        let addedClientPool = false;
+        let isPinnedMint = false;
+        for (const client of this.streamClients.values()) {
+          if (client.pinnedMints.has(parsed.tokenMint)) {
+            isPinnedMint = true;
+            if (!client.pinnedPools.has(parsed.poolAddress) && client.pinnedPools.size < 6) {
+              client.pinnedPools.add(parsed.poolAddress);
+              addedClientPool = true;
+            }
+          }
+        }
         const existingPool = this.poolMetaByPool.get(parsed.poolAddress);
         if (existingPool) {
           this.poolMetaByPool.set(parsed.poolAddress, {
             ...existingPool,
             baseTokenPriceUsd: parsed.priceUsd,
             reserveInUsd: parsed.reserveInUsd ?? existingPool.reserveInUsd,
+            ...(isPinnedMint ? { pinnedByClient: true } : {}),
           });
-        } else {
-          let isPinnedMint = false;
-          for (const client of this.streamClients.values()) {
-            if (client.pinnedMints.has(parsed.tokenMint)) {
-              isPinnedMint = true;
-              client.pinnedPools.add(parsed.poolAddress);
-            }
-          }
-          if (isPinnedMint) {
-            this.poolMetaByPool.set(parsed.poolAddress, {
+        } else if (isPinnedMint) {
+          this.setBoundedMapEntry(
+            this.poolMetaByPool,
+            parsed.poolAddress,
+            {
               poolAddress: parsed.poolAddress,
               tokenMint: parsed.tokenMint,
               tokenSymbol: symbol ?? parsed.tokenMint.slice(0, 6),
@@ -804,9 +885,12 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
               reserveInUsd: parsed.reserveInUsd ?? 0,
               baseTokenPriceUsd: parsed.priceUsd,
               pinnedByClient: true,
-            });
-            this.sendUpstreamSubscriptions();
-          }
+            },
+            128,
+          );
+        }
+        if (addedClientPool) {
+          this.sendUpstreamSubscriptions();
         }
       }
 
@@ -885,7 +969,9 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
       const neonUrl = this.env.NEON_DATABASE_URL?.trim();
       if (neonUrl && neonUrl.length > 0) {
         const cfg = buildWorkerConfig(this.env);
-        const neonRt = buildNeonWorkerRuntimeFromConfig(cfg, neonUrl, false);
+        const neonRt = buildNeonWorkerRuntimeFromConfig(cfg, neonUrl, false, undefined, {
+          includeWebHandler: false,
+        });
         try {
           for (const batch of batches) {
             const res = await neonRt.engineRuntime.runPromise(
@@ -989,24 +1075,27 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
     if (
       poolAddress &&
       isAddress(poolAddress) &&
+      poolAddress !== mint &&
       !client.pinnedPools.has(poolAddress) &&
       client.pinnedPools.size < 6
     ) {
       client.pinnedPools.add(poolAddress);
       if (!this.poolMetaByPool.has(poolAddress) && mint && isAddress(mint)) {
-        this.poolMetaByPool.set(poolAddress, {
+        this.setBoundedMapEntry(
+          this.poolMetaByPool,
           poolAddress,
-          tokenMint: mint,
-          tokenSymbol:
-            this.tokenSymbolByMint.get(mint) ??
-            CURATED_RWA_BY_MINT.get(mint)?.symbol ??
-            mint.slice(0, 6),
-          tokenName: null,
-          dexId: null,
-          reserveInUsd: 0,
-          baseTokenPriceUsd: this.latestPriceByMint.get(mint)?.priceUsd ?? null,
-          pinnedByClient: true,
-        });
+          {
+            poolAddress,
+            tokenMint: mint,
+            tokenSymbol: this.resolveKnownSymbol(mint) ?? mint.slice(0, 6),
+            tokenName: null,
+            dexId: null,
+            reserveInUsd: 0,
+            baseTokenPriceUsd: this.latestPriceByMint.get(mint)?.priceUsd ?? null,
+            pinnedByClient: true,
+          },
+          128,
+        );
       }
       changed = true;
     }
@@ -1014,7 +1103,9 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
   }
 
   private removeStreamClient(ws: WebSocket): void {
-    if (!this.streamClients.delete(ws)) return;
+    const removed = this.streamClients.get(ws);
+    if (!removed) return;
+    this.streamClients.delete(ws);
     try {
       ws.close(1000, "closed");
     } catch {
@@ -1022,6 +1113,8 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
     }
     if (this.streamClients.size === 0) {
       this.scheduleIdleShutdownIfNoClients();
+    } else if (removed.pinnedMints.size > 0 || removed.pinnedPools.size > 0) {
+      this.sendUpstreamSubscriptions();
     }
   }
 

@@ -124,10 +124,19 @@ function TokenDetailClient() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const currentData = data && data.mint === mintParam ? data : null;
+  const resolvedPoolAddress =
+    currentData?.poolAddress && currentData.poolAddress !== mintParam
+      ? currentData.poolAddress
+      : currentData?.smartMoneyConcentration.activeSwarm?.poolAddress &&
+          currentData.smartMoneyConcentration.activeSwarm.poolAddress !== mintParam
+        ? currentData.smartMoneyConcentration.activeSwarm.poolAddress
+        : null;
+
   const stream = useTradeStream({
-    enabled: Boolean(mintParam && BASE58_RE.test(mintParam) && data),
+    enabled: Boolean(mintParam && BASE58_RE.test(mintParam) && currentData),
     mint: mintParam || null,
-    poolAddress: data?.poolAddress ?? data?.smartMoneyConcentration.activeSwarm?.poolAddress ?? null,
+    poolAddress: resolvedPoolAddress,
     maxLiveTrades: 40,
   });
 
@@ -149,6 +158,7 @@ function TokenDetailClient() {
       return;
     }
     let cancelled = false;
+    setData((prev) => (prev && prev.mint === mintParam ? prev : null));
     setLoading(true);
     setError(null);
     void fetchTokenDetail(mintParam)
@@ -185,15 +195,15 @@ function TokenDetailClient() {
   };
 
   const closePrices = useMemo(
-    () => (data ? data.ohlcv.map((bar) => bar.close).filter((v) => Number.isFinite(v)) : []),
-    [data],
+    () => (currentData ? currentData.ohlcv.map((bar) => bar.close).filter((v) => Number.isFinite(v)) : []),
+    [currentData],
   );
 
   const liveTokenPrice = mintParam ? stream.livePrices[mintParam] ?? null : null;
-  const effectivePriceUsd = liveTokenPrice?.priceUsd ?? data?.priceUsd ?? null;
+  const effectivePriceUsd = liveTokenPrice?.priceUsd ?? currentData?.priceUsd ?? null;
 
   const mergedTokenTrades = useMemo<ReadonlyArray<TapeTradeRow>>(() => {
-    const base = data?.smartMoneyConcentration.recentSmartTrades ?? [];
+    const base = currentData?.smartMoneyConcentration.recentSmartTrades ?? [];
     const liveForMint = stream.liveTrades.filter((t) => t.tokenMint === mintParam);
     if (liveForMint.length === 0) return base;
     const seen = new Set<string>();
@@ -206,7 +216,7 @@ function TokenDetailClient() {
       if (out.length >= 30) break;
     }
     return out;
-  }, [data, stream.liveTrades, mintParam]);
+  }, [currentData, stream.liveTrades, mintParam]);
 
   if (!mintParam) {
     return (
@@ -302,7 +312,7 @@ function TokenDetailClient() {
     );
   }
 
-  if (loading && !data) {
+  if ((loading || (!currentData && !error)) && !currentData) {
     return (
       <div className="token-terminal-grid">
         <div style={{ display: "flex", flexDirection: "column", gap: 18, minWidth: 0 }}>
@@ -318,7 +328,7 @@ function TokenDetailClient() {
     );
   }
 
-  if (error && !data) {
+  if (error && !currentData) {
     return (
       <div className="card empty-state" style={{ gap: 12 }}>
         <div className="text-short" style={{ fontWeight: 600 }}>
@@ -343,9 +353,9 @@ function TokenDetailClient() {
     );
   }
 
-  if (!data) return null;
+  if (!currentData || !data) return null;
 
-  const { copyGuard, smartMoneyConcentration, topHolders } = data;
+  const { copyGuard, smartMoneyConcentration, topHolders } = currentData;
   const activeSwarm = smartMoneyConcentration.activeSwarm;
   const firstClose = closePrices[0] ?? null;
   const lastClose = closePrices.length > 0 ? closePrices[closePrices.length - 1] : null;

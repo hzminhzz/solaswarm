@@ -17,7 +17,7 @@ import { SwarmEngine } from "./services/swarm-engine.ts";
 
 export { SolaSwarmCoordinatorDO };
 
-const READ_CACHE_TTL_MS = 15_000;
+const READ_CACHE_TTL_MS = 30_000;
 const CRON_LOCK_NAME = "cron_tick";
 const CRON_LOCK_TTL_MS = 55_000;
 
@@ -30,29 +30,47 @@ function buildEnvFingerprint(neonUrl: string, corsOrigin: string | undefined): s
   }
 }
 
-let cachedReadRuntime: {
+interface CachedReadRuntimeEntry {
   readonly runtime: NeonWorkerRuntime;
   readonly createdAtMs: number;
   readonly envFingerprint: string;
-} | null = null;
+  inFlight: number;
+  retired: boolean;
+  disposed: boolean;
+}
+
+let cachedReadRuntime: CachedReadRuntimeEntry | null = null;
+
+function disposeEntryIfIdle(entry: CachedReadRuntimeEntry, ctx?: ExecutionContext): void {
+  if (!entry.retired || entry.disposed || entry.inFlight > 0) {
+    return;
+  }
+  entry.disposed = true;
+  const cleanup = entry.runtime.dispose().catch(() => undefined);
+  if (ctx) {
+    ctx.waitUntil(cleanup);
+  } else {
+    void cleanup;
+  }
+}
+
+function retireEntry(entry: CachedReadRuntimeEntry | null, ctx?: ExecutionContext): void {
+  if (entry === null) return;
+  entry.retired = true;
+  disposeEntryIfIdle(entry, ctx);
+}
 
 function invalidateCachedReadRuntime(ctx?: ExecutionContext): void {
   const prev = cachedReadRuntime;
   cachedReadRuntime = null;
-  if (prev !== null) {
-    const cleanup = prev.runtime.dispose().catch(() => undefined);
-    if (ctx) {
-      ctx.waitUntil(cleanup);
-    } else {
-      void cleanup;
-    }
-  }
+  retireEntry(prev, ctx);
 }
 
 function buildNeonWorkerRuntime(
   env: WorkerEnv,
   flushCreditsImmediately: boolean,
   existingSqlClient?: NeonSqlClient,
+  includeWebHandler = true,
 ): NeonWorkerRuntime {
   const cfg = buildWorkerConfig(env);
   return buildNeonWorkerRuntimeFromConfig(
@@ -60,6 +78,7 @@ function buildNeonWorkerRuntime(
     env.NEON_DATABASE_URL!.trim(),
     flushCreditsImmediately,
     existingSqlClient,
+    { includeWebHandler },
   );
 }
 
@@ -119,21 +138,26 @@ export default {
         runtime: fresh,
         createdAtMs: now,
         envFingerprint,
+        inFlight: 0,
+        retired: false,
+        disposed: false,
       };
       cachedReadRuntime = entry;
-      if (prev !== null) {
-        ctx.waitUntil(prev.runtime.dispose().catch(() => undefined));
-      }
+      retireEntry(prev, ctx);
     }
 
+    entry.inFlight += 1;
     try {
       return await entry.runtime.handler(request);
     } catch (err) {
       if (cachedReadRuntime === entry) {
         cachedReadRuntime = null;
-        ctx.waitUntil(entry.runtime.dispose().catch(() => undefined));
+        entry.retired = true;
       }
       throw err;
+    } finally {
+      entry.inFlight = Math.max(0, entry.inFlight - 1);
+      disposeEntryIfIdle(entry, ctx);
     }
   },
 
@@ -162,7 +186,7 @@ export default {
     }
 
     try {
-      const cronRuntime = buildNeonWorkerRuntime(env, false, sqlClient);
+      const cronRuntime = buildNeonWorkerRuntime(env, false, sqlClient, false);
       try {
         const nextAlarmAt = new Date(Date.now() + cronRuntime.alarmIntervalMs).toISOString();
         const first = await cronRuntime.engineRuntime.runPromise(
