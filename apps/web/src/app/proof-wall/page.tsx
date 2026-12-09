@@ -133,12 +133,30 @@ export default function ProofWallPage() {
         </div>
       </section>
 
+      {/* Seed Quarantine Notice when 0 live calls */}
+      {(summary.liveCount ?? summary.totalEntries) === 0 && (summary.seedCount ?? 0) > 0 ? (
+        <div className="alert-callout alert-callout-warn" role="status">
+          <div style={{ fontWeight: 600 }} className="text-amber">
+            0 live confirmed calls yet — {summary.seedCount} synthetic seed schema fixtures are
+            quarantined from live KPIs
+          </div>
+          <div className="text-muted" style={{ fontSize: "var(--text-sm)" }}>
+            Live Proof Wall entries only commit when 3 pairwise-distinct, active verified clusters
+            arrive with ≥$1,000 trade volume and pass CopyGuard liquidity &amp; Token-2022 checks.
+          </div>
+        </div>
+      ) : null}
+
       {/* Ledger summary */}
       <section className="kpi-grid">
         <div className="kpi-card">
-          <div className="kpi-label">Committed calls</div>
+          <div className="kpi-label">Live committed calls</div>
           <div className="kpi-value">{summary.totalEntries}</div>
-          <div className="kpi-sub">Append-only ledger entries</div>
+          <div className="kpi-sub">
+            {(summary.seedCount ?? 0) > 0
+              ? `${summary.seedCount} seed fixtures quarantined`
+              : "Append-only ledger entries"}
+          </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Active calls</div>

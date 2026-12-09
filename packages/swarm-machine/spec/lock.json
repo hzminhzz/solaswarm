@@ -175,62 +175,62 @@
       ],
       "Domain / Swarm formation state and boundary records": [
         "9ffc5e4bdd3d",
-        "430c68cf5f5a"
+        "22e7d7a9569a"
       ],
       "Domain / Policy thresholds and bounds": [
-        "355789af4de5",
-        "71263130243a"
+        "1a977aea4fed",
+        "1d40c2635959"
       ],
       "Domain / Validated smart wallet and liquidity gate checks": [
         "0b249714e2aa",
         "4c5a9d6843db",
-        "aa92d2fbfbf8"
+        "33d343196b06"
       ],
       "Domain / Inductive safety invariants": [
         "f5cc73f7cf02",
-        "b0ea7b7ddd96",
-        "aa92d2fbfbf8"
+        "34d21f29d270",
+        "33d343196b06"
       ],
       "Domain / Monotonic clock, write-once Proof Wall, and terminal immutability": [
         "d430bd1b7cc8",
         "56e355cadf73",
-        "0faf7f60ab67"
+        "6afa3593d0c1"
       ],
       "## Story: PnL-Gated Watch Opening and Independent Cluster Accumulation": [
         "b1b042566422"
       ],
       "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / A new token formation starts cleanly in Quiet": [
         "e3b0c44298fc",
-        "27067006d982",
-        "aa92d2fbfbf8"
+        "3d3720f22bb1",
+        "33d343196b06"
       ],
-      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Opening a watch requires a valid PnL-gated smart wallet": [
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Opening a watch requires a valid PnL-gated smart wallet, minimum arrival volume, and in-window trade timestamp": [
         "e3b0c44298fc",
-        "802fb9963e5d",
-        "f1f0f2e3a2e6"
+        "be18e3b68ac8",
+        "d7b5906bd5c4"
       ],
-      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Recording an independent entry requires below-quorum count, distinct wallet, distinct cluster, and active window": [
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Recording an independent entry requires below-quorum count, minimum volume, distinct wallet/cluster, and active window": [
         "e3b0c44298fc",
-        "2fcf8c735c16",
-        "f1f0f2e3a2e6"
+        "349ad87cb477",
+        "d7b5906bd5c4"
       ],
       "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Flagging a Sybil or duplicate cluster never inflates independent cluster counts": [
         "e3b0c44298fc",
-        "340ce2788621",
-        "0faf7f60ab67"
+        "fac1799392d5",
+        "6afa3593d0c1"
       ],
-      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Multi-cluster watching and Sybil flagging are reachable": [
+      "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Multi-cluster watching, out-of-order arrivals, and Sybil flagging are reachable": [
         "e3b0c44298fc",
-        "d7b59ce2e5d0",
-        "0faf7f60ab67"
+        "38e396a1c9ce",
+        "6afa3593d0c1"
       ],
       "## Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall": [
-        "0c0f94efcb7d"
+        "5605b8cc1892"
       ],
-      "Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall / Promoting a swarm requires cluster quorum, zero Sybil flags, valid liquidity/Token-2022 gate, and unexpired window": [
+      "Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall / Promoting a swarm requires cluster quorum, valid liquidity/Token-2022 gate, and unexpired window": [
         "e3b0c44298fc",
-        "5a61ee7bbe00",
-        "f1f0f2e3a2e6"
+        "2c25d2b4a0e2",
+        "d7b5906bd5c4"
       ],
       "## Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting": [
         "750853f54639"
@@ -238,30 +238,30 @@
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Invalidating an unconfirmed watch leaves the Proof Wall untouched": [
         "e3b0c44298fc",
         "029ef3a149b8",
-        "0faf7f60ab67"
+        "6afa3593d0c1"
       ],
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Closing a confirmed swarm records realized return and locks Exhausted": [
         "e3b0c44298fc",
         "dd3f3d602f8d",
-        "aa92d2fbfbf8"
+        "33d343196b06"
       ],
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Halting a confirmed swarm on pause or liquidity rug retains Proof Wall entry and records realized outcome": [
         "e3b0c44298fc",
         "4772a1922e50",
-        "aa92d2fbfbf8"
+        "33d343196b06"
       ],
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / All terminal outcomes are reachable": [
         "e3b0c44298fc",
         "a105ba558406",
-        "0faf7f60ab67"
+        "6afa3593d0c1"
       ],
       "## Domain: Simulation Bounds and Witnesses": [
         "e3b0c44298fc"
       ],
       "Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses": [
         "069d57ff2814",
-        "016f605fcc2d",
-        "0faf7f60ab67"
+        "36b4987398a8",
+        "6afa3593d0c1"
       ]
     },
     "spec/pitCrucible/index.md": {

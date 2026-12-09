@@ -216,6 +216,8 @@ export interface SwarmFormationRow {
   readonly requiredClusters: number;
   readonly sybilFlags: number;
   readonly firstEntryAt: number;
+  readonly lastEntryAt?: number;
+  readonly minArrivalVolumeCentsSeen?: number;
   readonly windowSec: number;
   readonly confirmedAt: number;
   readonly entryPriceMicroUsd: number;
@@ -823,6 +825,15 @@ export interface CohortMatrixResponse {
   readonly summaries: ReadonlyArray<CohortSummaryCard>;
   readonly rows: ReadonlyArray<CohortMatrixTokenRow>;
   readonly totalFlowsInWindow: number;
+  readonly cohortIntelMachine?: {
+    readonly freshness: "Current" | "Behind" | "Overdue";
+    readonly provenFlowCount: number;
+    readonly botFlowCount: number;
+    readonly provenBuyUsd: number;
+    readonly provenSellUsd: number;
+    readonly botBuyUsd: number;
+    readonly botSellUsd: number;
+  };
   readonly provenance: ProvenanceMeta;
 }
 

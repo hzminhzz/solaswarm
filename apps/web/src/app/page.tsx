@@ -508,10 +508,12 @@ export default function OverviewPage() {
             </div>
           </div>
           <div className="stat-cell">
-            <div className="kpi-label">Committed calls</div>
+            <div className="kpi-label">Live committed calls</div>
             <div className="stat-value stat-value-xl">{proofWallSummary.totalEntries}</div>
             <div className="kpi-sub">
-              {proofWallSummary.activeCount} active · {proofWallSummary.resolvedCount} resolved
+              {proofWallSummary.totalEntries === 0 && (proofWallSummary.seedCount ?? 0) > 0
+                ? `${proofWallSummary.seedCount} seed fixtures quarantined`
+                : `${proofWallSummary.activeCount} active · ${proofWallSummary.resolvedCount} resolved`}
             </div>
           </div>
           <div className="stat-cell">

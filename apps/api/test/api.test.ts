@@ -803,9 +803,12 @@ describe("SolaSwarm HTTP API (11 locked routes, security, rate-limit, credit gat
     expect(rProof.headers.get("cache-control")).toBe("public, max-age=15");
     const proof = (await rProof.json()) as {
       entries: unknown[];
-      summary: { totalEntries: number };
+      summary: { totalEntries: number; liveCount: number; seedCount: number; kpiOrigin: string };
     };
-    expect(proof.summary.totalEntries).toBeGreaterThanOrEqual(1);
+    expect(proof.summary.totalEntries).toBe(0);
+    expect(proof.summary.liveCount).toBe(0);
+    expect(proof.summary.seedCount).toBeGreaterThanOrEqual(1);
+    expect(proof.summary.kpiOrigin).toBe("live");
     expect(proof.entries.length).toBeGreaterThanOrEqual(1);
 
     // 6. GET /v1/tape
@@ -1925,9 +1928,14 @@ describe("SolaSwarm HTTP API (11 locked routes, security, rate-limit, credit gat
       }).pipe(Effect.provide(engineLayer)),
     );
 
-    expect(out.pwBefore.summary.resolvedCount).toBe(1);
-    expect(out.pwBefore.summary.activeCount).toBe(1);
-    expect(out.pwBefore.summary.medianReturnBps).toBe(1000);
+    // Strict seed quarantine: seed-only rows yield 0 live KPIs, while live rows drive KPIs exclusively
+    expect(out.pwBefore.summary.kpiOrigin).toBe("live");
+    expect(out.pwBefore.summary.totalEntries).toBe(0);
+    expect(out.pwBefore.summary.liveCount).toBe(0);
+    expect(out.pwBefore.summary.seedCount).toBe(2);
+    expect(out.pwBefore.summary.resolvedCount).toBe(0);
+    expect(out.pwBefore.summary.activeCount).toBe(0);
+    expect(out.pwBefore.summary.medianReturnBps).toBeNull();
 
     expect(out.tick0.phase).toBe(0);
     const liveKey = `${LIVE_MINT}:Accumulation`;
@@ -1936,12 +1944,19 @@ describe("SolaSwarm HTTP API (11 locked routes, security, rate-limit, credit gat
     expect(promotedProof?.phase).toBe("Confirmed");
     expect(promotedProof?.independentClusters).toBe(3);
     expect(promotedProof?.roundTripImpactBps).toBe(50);
+    expect(out.pwAfterPromote.summary.totalEntries).toBe(1);
+    expect(out.pwAfterPromote.summary.activeCount).toBe(1);
+    expect(out.pwAfterPromote.summary.resolvedCount).toBe(0);
+    expect(out.pwAfterPromote.summary.medianReturnBps).toBeNull();
 
     expect(out.tick1.phase).toBe(1);
     const haltedProof = out.pwAfterHalt.entries.find((e) => e.formationKey === liveKey);
     expect(haltedProof?.phase).toBe("Invalidated");
     expect(haltedProof?.outcomeRecorded).toBe(true);
     expect(haltedProof?.outcomeReturnBps).toBe(-2000); // 0.05 -> 0.04 = -2000 bps
+    expect(out.pwAfterHalt.summary.totalEntries).toBe(1);
+    expect(out.pwAfterHalt.summary.resolvedCount).toBe(1);
+    expect(out.pwAfterHalt.summary.medianReturnBps).toBe(-2000);
 
     const expiredWatch = out.swarmsAfterPhase1.recent.find(
       (s) => s.formationKey === STALE_WATCH_KEY,
@@ -5442,7 +5457,7 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
       expect(p2FindFunder.some((c) => c.addr === C_OK)).toBe(true);
       for (const fc of p2FindFunder) {
         expect(fc.maxDepth).toBe(2);
-        expect(fc.maxTxInspect).toBe(1);
+        expect(fc.maxTxInspect).toBe(3);
         expect(fc.maxAttempts).toBe(1);
       }
 
@@ -6066,7 +6081,7 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
     const TEST_POOL = "3Hk6QJ2nQYKLzht26FMQf5BxLKq2nbiERBScVWkEvagk";
 
     const PRE_EPOCH_ISO = "2026-12-08T01:00:00.000Z";
-    const POST_EPOCH_ISO = "2026-12-08T20:05:00.000Z";
+    const POST_EPOCH_ISO = "2026-12-09T02:20:00.000Z";
     const nowSec = Math.floor(Date.now() / 1000);
 
     const db = new DatabaseSync(":memory:");
@@ -7478,6 +7493,330 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
       expect(moonObs?.h15mNetReturnBps).toBe(9_990_000);
       expect(zeroObs?.h15mStatus).toBe("HUnroutable");
       expect(zeroObs?.h15mNetReturnBps).toBe(-10_000);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Test 19 — P0 legacy live proven downgrade, $1k floor, co-arrival Sybil collapse, out-of-order swarm confirmation despite Sybil noise, and live CohortIntelStore matrix", async () => {
+    const LEGACY_LIVE_WALLET = "3MnES141qBweyaB5VGL9UkCN6EifCiyimJu1sfxWDHu4";
+    const W_CO_A = "3MedVUbDJ7Ce9udCV59dBErh2uy4K2GJRwC9RVdTDtSm";
+    const W_CO_B = "3MfaCxW56ivozZVppPFAPBdvftkGPME9JSVr9ZFfwhJA";
+    const W_HONEST_2 = "3MgWvSQvuLeyjwu1gDtg8VaPNsVRpukdTvszrideEvh9";
+    const W_HONEST_3 = "3MhTdvKnhxNkF1zHN6FBedDxY1H2eTmHby4wBULD1mfA";
+    const W_DUST = "3MiQMQEeNhfbK4EUgLXnnhpBojqwj4NuSLG5j854pX6d";
+    const SWARM_MINT = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
+    const SWARM_POOL = "3Hk6QJ2nQYKLzht26FMQf5BxLKq2nbiERBScVWkEvagk";
+    const DUST_MINT = "3DrW2bPDKbADgBDDczxTWF47S4nAd4YnXaFihu4SHeoz";
+    const DUST_POOL = "3Hm37mweDA3WqNxQ5PcEMsAA3YEiY1qtt2Pg1w6RqSu3";
+
+    const db = new DatabaseSync(":memory:");
+    const sqliteAdapter = makeNodeSqliteAdapter(db);
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const nowIso = new Date(nowSec * 1000).toISOString();
+      const preEpochIso = "2026-12-08T01:00:00.000Z";
+      const persistenceLayer = SwarmPersistence.doSqliteLayer(sqliteAdapter);
+
+      // 1. Insert legacy live row with proven=true & NO epistemicVerdict in payload_json, plus 5 current ACTIVE_VERIFIED live wallets
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const p = yield* SwarmPersistence;
+          const legacyRaw = {
+            ...makeLiveProvenWalletRow(LEGACY_LIVE_WALLET, `wallet:${LEGACY_LIVE_WALLET}`, "JUP"),
+            proven: true,
+            scoredAt: preEpochIso,
+          } as unknown as Record<string, unknown>;
+          delete legacyRaw.epistemicVerdict;
+          delete legacyRaw.g2CurrencyPass;
+          delete legacyRaw.g2CurrencyStatus;
+          delete legacyRaw.heldBagMtmStatus;
+          delete legacyRaw.recentClosedLots14d;
+          delete legacyRaw.top1ConcentrationBps;
+          delete legacyRaw.verifiedHeldUnrealizedPnlUsd;
+
+          yield* p.upsertWallets([
+            {
+              wallet: legacyRaw as unknown as LeaderboardWalletRow,
+              origin: "live",
+              discoveredAt: preEpochIso,
+              updatedAt: preEpochIso,
+            },
+            {
+              wallet: { ...makeLiveProvenWalletRow(W_CO_A, `wallet:${W_CO_A}`, "JUP"), scoredAt: nowIso },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: { ...makeLiveProvenWalletRow(W_CO_B, `wallet:${W_CO_B}`, "JUP"), scoredAt: nowIso },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: { ...makeLiveProvenWalletRow(W_HONEST_2, `wallet:${W_HONEST_2}`, "JUP"), scoredAt: nowIso },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: { ...makeLiveProvenWalletRow(W_HONEST_3, `wallet:${W_HONEST_3}`, "JUP"), scoredAt: nowIso },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: { ...makeLiveProvenWalletRow(W_DUST, `wallet:${W_DUST}`, "JUP"), scoredAt: nowIso },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+          ]);
+        }).pipe(Effect.provide(persistenceLayer)),
+      );
+
+      let phase0Round = 0;
+      const cgMock: CoinGeckoClientShape = {
+        getMegafilterPools: () =>
+          Effect.succeed([
+            makeMockHotPool(SWARM_MINT, SWARM_POOL, "SWM", "Swarm Token", 1.0, 2_000_000),
+            makeMockHotPool(DUST_MINT, DUST_POOL, "DST", "Dust Token", 1.0, 2_000_000),
+          ]),
+        getTokenTrades: (mint) => {
+          if (mint === DUST_MINT) {
+            // $500 buy — below $1,000 minArrivalVolumeCents floor -> MUST NOT open a watch
+            return Effect.succeed({
+              nextCursor: null,
+              trades: [
+                {
+                  id: "t19-dust-1",
+                  poolAddress: DUST_POOL,
+                  poolDex: "orca",
+                  blockNumber: 400_000_001,
+                  blockTimestamp: new Date((nowSec - 120) * 1000).toISOString(),
+                  txHash: "t19DustSig1",
+                  txFromAddress: W_DUST,
+                  kind: "buy",
+                  fromTokenAddress: USDC_MINT,
+                  toTokenAddress: DUST_MINT,
+                  fromTokenAmount: 500,
+                  toTokenAmount: 500,
+                  priceFromInUsd: 1,
+                  priceToInUsd: 1,
+                  volumeInUsd: 500,
+                  isAnomalous: false,
+                },
+              ],
+            });
+          }
+          if (mint === SWARM_MINT) {
+            phase0Round += 1;
+            if (phase0Round === 1) {
+              // Round 1: mature funderAddress===null Sybil pair co-arrives within 8s & 2% volume -> collapses to 1 cluster + 1 sybilFlag!
+              return Effect.succeed({
+                nextCursor: null,
+                trades: [
+                  {
+                    id: "t19-co-a",
+                    poolAddress: SWARM_POOL,
+                    poolDex: "orca",
+                    blockNumber: 400_000_010,
+                    blockTimestamp: new Date((nowSec - 600) * 1000).toISOString(),
+                    txHash: "t19CoSigA",
+                    txFromAddress: W_CO_A,
+                    kind: "buy",
+                    fromTokenAddress: USDC_MINT,
+                    toTokenAddress: SWARM_MINT,
+                    fromTokenAmount: 2500,
+                    toTokenAmount: 2500,
+                    priceFromInUsd: 1,
+                    priceToInUsd: 1,
+                    volumeInUsd: 2500,
+                    isAnomalous: false,
+                  },
+                  {
+                    id: "t19-co-b",
+                    poolAddress: SWARM_POOL,
+                    poolDex: "orca",
+                    blockNumber: 400_000_012,
+                    blockTimestamp: new Date((nowSec - 592) * 1000).toISOString(),
+                    txHash: "t19CoSigB",
+                    txFromAddress: W_CO_B,
+                    kind: "buy",
+                    fromTokenAddress: USDC_MINT,
+                    toTokenAddress: SWARM_MINT,
+                    fromTokenAmount: 2550,
+                    toTokenAmount: 2550,
+                    priceFromInUsd: 1,
+                    priceToInUsd: 1,
+                    volumeInUsd: 2550,
+                    isAnomalous: false,
+                  },
+                ],
+              });
+            }
+            // Round 2: Out-of-order earlier trade from W_HONEST_2 (nowSec - 1800 < firstEntryAt nowSec - 600!)
+            // plus 3rd honest cluster W_HONEST_3 (nowSec - 60) -> promotes to Confirmed DESPITE sybilFlags === 1!
+            return Effect.succeed({
+              nextCursor: null,
+              trades: [
+                {
+                  id: "t19-honest-2-ooo",
+                  poolAddress: SWARM_POOL,
+                  poolDex: "orca",
+                  blockNumber: 400_000_005,
+                  blockTimestamp: new Date((nowSec - 1800) * 1000).toISOString(),
+                  txHash: "t19Honest2Sig",
+                  txFromAddress: W_HONEST_2,
+                  kind: "buy",
+                  fromTokenAddress: USDC_MINT,
+                  toTokenAddress: SWARM_MINT,
+                  fromTokenAmount: 1500,
+                  toTokenAmount: 1500,
+                  priceFromInUsd: 1,
+                  priceToInUsd: 1,
+                  volumeInUsd: 1500,
+                  isAnomalous: false,
+                },
+                {
+                  id: "t19-honest-3",
+                  poolAddress: SWARM_POOL,
+                  poolDex: "orca",
+                  blockNumber: 400_000_030,
+                  blockTimestamp: new Date((nowSec - 60) * 1000).toISOString(),
+                  txHash: "t19Honest3Sig",
+                  txFromAddress: W_HONEST_3,
+                  kind: "buy",
+                  fromTokenAddress: USDC_MINT,
+                  toTokenAddress: SWARM_MINT,
+                  fromTokenAmount: 4200,
+                  toTokenAmount: 4200,
+                  priceFromInUsd: 1,
+                  priceToInUsd: 1,
+                  volumeInUsd: 4200,
+                  isAnomalous: false,
+                },
+              ],
+            });
+          }
+          return Effect.succeed({ trades: [], nextCursor: null });
+        },
+        getTokenTopTraders: () => Effect.succeed([]),
+        getTokenTopHolders: (t) => Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
+        getWalletPnl: (w) => Effect.succeed(makeProvenWalletPnl(w)),
+        getWalletTrades: (w) => Effect.succeed(makeProvenWalletTrades(w, SWARM_MINT, SWARM_POOL)),
+        getWalletBalances: (w) =>
+          Effect.succeed({ walletAddress: w, totalValueUsd: 50_000, totalHoldings: 1, balances: [] }),
+        getTokensMulti: () => Effect.succeed([]),
+        getTokenInfo: (t) =>
+          Effect.succeed({
+            address: t,
+            symbol: "SWM",
+            name: "Swarm Token",
+            decimals: 6,
+            imageUrl: null,
+            coingeckoCoinId: null,
+            gtScore: 80,
+            gtScoreDetails: null,
+            websites: [],
+            socials: {},
+            description: null,
+          }),
+        getPoolOhlcv: () => Effect.succeed([]),
+        getWalletTransfers: () => Effect.succeed({ transfers: [], nextCursor: null }),
+        getCoinsMarkets: () => Effect.succeed([]),
+      };
+
+      const engineLayer = SwarmEngine.makeLayer({ ...makeTestSeed(), wallets: [], swarms: [], tape: [] }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(AppConfig, makeTestConfig()),
+            Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(cgMock)),
+            Layer.succeed(JupiterClient, JupiterClient.of(makePhase1MockJupiter(SWARM_MINT))),
+            Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makePhase1MockSolanaRpc())),
+            SwarmFormationStore.layer,
+            persistenceLayer,
+            SingleFlight.layer,
+          ),
+        ),
+      );
+
+      const out = await Effect.runPromise(
+        Effect.gen(function* () {
+          const eng = yield* SwarmEngine;
+          // 1. Check P0 legacy downgrade BEFORE any tick runs
+          const lbBefore = yield* eng.getLeaderboard();
+          const legacyInProven = lbBefore.proven.some(
+            (w) => w.walletAddress === LEGACY_LIVE_WALLET,
+          );
+          const legacyRow = [...lbBefore.proven, ...lbBefore.rejected].find(
+            (w) => w.walletAddress === LEGACY_LIVE_WALLET,
+          );
+
+          // 2. Run Phase 0 (round 1: dust rejected + co-arrival Sybil pair collapses)
+          yield* eng.runAlarmTick(); // tick 0 (Phase 0)
+          const swarmsAfterRound1 = yield* eng.getSwarms();
+
+          // 3. Advance through Phase 1, 2, 3 to reach next Phase 0 (tick 4 -> round 2: out-of-order + 3rd cluster!)
+          yield* eng.runAlarmTick(); // tick 1 (Phase 1)
+          yield* eng.runAlarmTick(); // tick 2 (Phase 2)
+          yield* eng.runAlarmTick(); // tick 3 (Phase 3)
+          yield* eng.runAlarmTick(); // tick 4 (Phase 0 round 2)
+          const swarmsAfterRound2 = yield* eng.getSwarms();
+          const proofWallAfter = yield* eng.getProofWall();
+          const matrix24h = yield* eng.getCohortMatrix("24h");
+
+          return {
+            legacyInProven,
+            legacyRow,
+            swarmsAfterRound1,
+            swarmsAfterRound2,
+            proofWallAfter,
+            matrix24h,
+          };
+        }).pipe(Effect.provide(engineLayer)),
+      );
+
+      // P0 legacy live proven without epistemicVerdict MUST downgrade to UNMEASURED (proven=false)
+      expect(out.legacyInProven).toBe(false);
+      expect(out.legacyRow).toBeDefined();
+      expect(out.legacyRow?.epistemicVerdict).toBe("UNMEASURED");
+      expect(out.legacyRow?.proven).toBe(false);
+      expect(out.legacyRow?.g2CurrencyPass).toBe(false);
+      expect(out.legacyRow?.g2CurrencyStatus).toBe("UNMEASURED");
+      expect(out.legacyRow?.heldBagMtmStatus).toBe("UNMEASURED");
+      expect(out.legacyRow?.recentClosedLots14d).toBe(0);
+      expect(out.legacyRow?.top1ConcentrationBps).toBe(0);
+      expect(out.legacyRow?.verifiedHeldUnrealizedPnlUsd).toBeNull();
+
+      // $500 dust buy NEVER opens a formation
+      expect(
+        [...out.swarmsAfterRound1.active, ...out.swarmsAfterRound1.recent].some(
+          (s) => s.tokenMint === DUST_MINT,
+        ),
+      ).toBe(false);
+
+      // Round 1: mature funderAddress===null Sybil pair collapsed via co-arrival -> 1 independent cluster, 1 sybilFlag
+      const round1Swarm = out.swarmsAfterRound1.active.find((s) => s.tokenMint === SWARM_MINT);
+      expect(round1Swarm?.phase).toBe("Watching");
+      expect(round1Swarm?.independentClusters).toBe(1);
+      expect(round1Swarm?.sybilFlags).toBe(1);
+
+      // Round 2: out-of-order earlier trade + 3rd honest cluster promotes to Confirmed DESPITE sybilFlags === 1!
+      const round2Swarm = out.swarmsAfterRound2.active.find((s) => s.tokenMint === SWARM_MINT);
+      expect(round2Swarm?.phase).toBe("Confirmed");
+      expect(round2Swarm?.independentClusters).toBe(3);
+      expect(round2Swarm?.sybilFlags).toBe(1);
+      expect(round2Swarm?.firstEntryAt).toBe(nowSec - 1800);
+      expect(out.proofWallAfter.summary.liveCount).toBe(1);
+      expect(out.proofWallAfter.summary.totalEntries).toBe(1);
+
+      // CohortIntelStore live state exposed on /v1/intel/matrix?window=24h
+      expect(out.matrix24h.cohortIntelMachine).toBeDefined();
+      expect(["Current", "Behind", "Overdue"]).toContain(out.matrix24h.cohortIntelMachine?.freshness);
+      expect(out.matrix24h.cohortIntelMachine!.provenFlowCount).toBeGreaterThanOrEqual(4);
+      expect(out.matrix24h.cohortIntelMachine!.provenBuyUsd).toBeGreaterThanOrEqual(10_000);
     } finally {
       db.close();
     }

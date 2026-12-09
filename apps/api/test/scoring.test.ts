@@ -1,6 +1,8 @@
+import http from "node:http";
 import { buildValidatedSmartWallet } from "@solaswarm/swarm-machine";
-import { Effect, Exit } from "effect";
+import { Effect, Exit, Layer } from "effect";
 import { describe, expect, it } from "vitest";
+import { AppConfig, type AppConfigShape } from "../src/config.ts";
 import { orderDecidedTokens } from "../src/domain/diagnostics.ts";
 import {
   BASE_AND_ROUTING_MINTS,
@@ -14,6 +16,7 @@ import {
 import type { OnchainTradesPage, WalletPnlResult } from "../src/services/coingecko.ts";
 import {
   extractFirstFunderFromParsedTransaction,
+  SolanaRpcClient,
   SPL_TOKEN_PROGRAM_ADDRESS,
   type FirstFunderResult,
   type WalletTokenAccountRow,
@@ -1707,5 +1710,223 @@ describe("PnL-gated smart-money scoring, anti-bot defense, and Sybil funder clus
     expect(anomalousOnlyHold.avgHoldSec).toBeNull();
     expect(anomalousOnlyHold.measuredHoldSec).toBeNull();
     expect(anomalousOnlyHold.epistemicVerdict).toBe("UNMEASURED");
+  });
+
+  it("exempts dynamic hubs, Bybit hot wallet, and Jupiter Gasless Relayer from false Sybil clustering and skips zero-SOL-delta dummy txs up to maxTxInspect", async () => {
+    const BYBIT_HOT = "iGdFcQoyR2MwbXMHQskhmNsqddZ6rinsipHc4TNSdwu";
+    const JUP_GAS = "gasTzr94Pmp4Gf8vknQnqxeYxdgwFjbgdJa4msYRpnB";
+    const DYNAMIC_HUB = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
+    const REAL_FUNDER = "3DrW2bPDKbADgBDDczxTWF47S4nAd4YnXaFihu4SHeoz";
+    const TARGET_WALLET = "3MedVUbDJ7Ce9udCV59dBErh2uy4K2GJRwC9RVdTDtSm";
+
+    expect(KNOWN_SOLANA_CEX_ADDRESSES.has(BYBIT_HOT)).toBe(true);
+    expect(KNOWN_SOLANA_CEX_ADDRESSES.has(JUP_GAS)).toBe(true);
+
+    // 1. Dynamic hub + Bybit + Jupiter Gas MUST NOT collapse independent wallets into Sybil clusters
+    const hubSummary = clusterWalletsByFunder([
+      {
+        walletAddress: "BybitUser1",
+        funderAddress: BYBIT_HOT,
+        rootFunderAddress: BYBIT_HOT,
+        hopChain: [BYBIT_HOT],
+        fundingSignature: "s1",
+        fundingBlockTime: 1_765_000_000,
+        fundingLamports: "1000000000",
+        historyTruncated: false,
+        signaturesScanned: 5,
+        method: "system_instruction",
+      },
+      {
+        walletAddress: "BybitUser2",
+        funderAddress: BYBIT_HOT,
+        rootFunderAddress: BYBIT_HOT,
+        hopChain: [BYBIT_HOT],
+        fundingSignature: "s2",
+        fundingBlockTime: 1_765_000_001,
+        fundingLamports: "1000000000",
+        historyTruncated: false,
+        signaturesScanned: 5,
+        method: "system_instruction",
+      },
+      {
+        walletAddress: "JupGasUser1",
+        funderAddress: JUP_GAS,
+        rootFunderAddress: JUP_GAS,
+        hopChain: [JUP_GAS],
+        fundingSignature: "s3",
+        fundingBlockTime: 1_765_000_002,
+        fundingLamports: "100000000",
+        historyTruncated: false,
+        signaturesScanned: 5,
+        method: "system_instruction",
+      },
+      {
+        walletAddress: "JupGasUser2",
+        funderAddress: JUP_GAS,
+        rootFunderAddress: JUP_GAS,
+        hopChain: [JUP_GAS],
+        fundingSignature: "s4",
+        fundingBlockTime: 1_765_000_003,
+        fundingLamports: "100000000",
+        historyTruncated: false,
+        signaturesScanned: 5,
+        method: "system_instruction",
+      },
+      {
+        walletAddress: "DynHubUser1",
+        funderAddress: DYNAMIC_HUB,
+        rootFunderAddress: DYNAMIC_HUB,
+        hopChain: [DYNAMIC_HUB],
+        fundingSignature: "s5",
+        fundingBlockTime: 1_765_000_004,
+        fundingLamports: "2000000000",
+        historyTruncated: false,
+        signaturesScanned: 5,
+        isDynamicHub: true,
+        method: "system_instruction",
+      },
+      {
+        walletAddress: "DynHubUser2",
+        funderAddress: DYNAMIC_HUB,
+        rootFunderAddress: DYNAMIC_HUB,
+        hopChain: [DYNAMIC_HUB],
+        fundingSignature: "s6",
+        fundingBlockTime: 1_765_000_005,
+        fundingLamports: "2000000000",
+        historyTruncated: false,
+        signaturesScanned: 5,
+        isDynamicHub: true,
+        method: "system_instruction",
+      },
+    ]);
+    expect(hubSummary.independentClusterCount).toBe(6);
+    expect(hubSummary.sybilFlaggedCount).toBe(0);
+    expect(hubSummary.assignments.every((a) => a.sharedCexFunder && !a.sybilDuplicateCluster)).toBe(
+      true,
+    );
+
+    // 2. Live SolanaRpcClient.findFirstSolFunder skips 2 oldest zero-SOL-delta dummy txs and finds 3rd real SOL funder,
+    //    AND flags hop-2 high-velocity hub (200 sigs in < 3600s) with isDynamicHub: true!
+    const SIG_DUMMY_1 =
+      "2nBhEBYYvfaAe16UMNqRHre4YNSskvuYgx3M6E4JP1oDYvZEJHvoPzyUidNgB5r9sHtNcy693cuEzTLuUsxg2zvz";
+    const SIG_DUMMY_2 =
+      "3nBhEBYYvfaAe16UMNqRHre4YNSskvuYgx3M6E4JP1oDYvZEJHvoPzyUidNgB5r9sHtNcy693cuEzTLuUsxg2zvz";
+    const SIG_REAL_FUND =
+      "4nBhEBYYvfaAe16UMNqRHre4YNSskvuYgx3M6E4JP1oDYvZEJHvoPzyUidNgB5r9sHtNcy693cuEzTLuUsxg2zvz";
+    const inspectedSigs: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const rpcReq = JSON.parse(body) as { id: unknown; method: string; params: unknown[] };
+        let result: unknown = null;
+        if (rpcReq.method === "getSignaturesForAddress") {
+          const addr = rpcReq.params[0];
+          if (addr === TARGET_WALLET) {
+            // Newest-first: real funder is 3rd oldest after 2 zero-SOL-delta dummy txs
+            result = [
+              { signature: SIG_REAL_FUND, slot: 300, err: null, memo: null, blockTime: 1_765_000_030 },
+              { signature: SIG_DUMMY_2, slot: 200, err: null, memo: null, blockTime: 1_765_000_020 },
+              { signature: SIG_DUMMY_1, slot: 100, err: null, memo: null, blockTime: 1_765_000_010 },
+            ];
+          } else if (addr === REAL_FUNDER) {
+            // 200 signatures within 600s -> hop-2 dynamic velocity hub!
+            result = Array.from({ length: 200 }, (_, idx) => ({
+              signature: SIG_DUMMY_1,
+              slot: 500 - idx,
+              err: null,
+              memo: null,
+              blockTime: 1_765_000_600 - idx * 2,
+            }));
+          }
+        } else if (rpcReq.method === "getTransaction") {
+          const sig = String(rpcReq.params[0]);
+          inspectedSigs.push(sig);
+          if (sig === SIG_DUMMY_1 || sig === SIG_DUMMY_2) {
+            // Zero SOL delta dummy transaction
+            result = {
+              transaction: {
+                message: {
+                  accountKeys: [{ pubkey: TARGET_WALLET }],
+                  instructions: [],
+                },
+              },
+              meta: { preBalances: [0], postBalances: [0] },
+            };
+          } else if (sig === SIG_REAL_FUND) {
+            result = {
+              transaction: {
+                message: {
+                  accountKeys: [{ pubkey: REAL_FUNDER }, { pubkey: TARGET_WALLET }],
+                  instructions: [
+                    {
+                      program: "system",
+                      parsed: {
+                        type: "transfer",
+                        info: {
+                          source: REAL_FUNDER,
+                          destination: TARGET_WALLET,
+                          lamports: 1_500_000_000,
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+              meta: {
+                preBalances: [2_000_000_000, 0],
+                postBalances: [499_995_000, 1_500_000_000],
+              },
+            };
+          }
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcReq.id, result }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const cfg: AppConfigShape = {
+        host: "127.0.0.1",
+        port: 8787,
+        corsOrigin: "http://localhost:3000",
+        corsOrigins: ["http://localhost:3000"],
+        coingeckoApiKey: undefined,
+        solanaRpcUrl: `http://127.0.0.1:${port}`,
+        jupiterApiBaseUrl: "https://api.jup.ag",
+        jupiterApiKey: undefined,
+        jupiterMinSpacingMs: 0,
+        dailyCoingeckoCreditBudget: 50_000,
+        dailyDiagnoseCreditBudget: 5_000,
+        alarmIntervalMs: 60_000,
+      };
+      const rpcLayer = SolanaRpcClient.layer.pipe(Layer.provide(Layer.succeed(AppConfig, cfg)));
+
+      const funderRes = await Effect.runPromise(
+        Effect.gen(function* () {
+          const rpc = yield* SolanaRpcClient;
+          return yield* rpc.findFirstSolFunder(TARGET_WALLET, {
+            maxPages: 1,
+            pageLimit: 500,
+            maxDepth: 2,
+            maxTxInspect: 3,
+            maxAttempts: 1,
+            cexAddresses: KNOWN_SOLANA_CEX_ADDRESSES,
+          });
+        }).pipe(Effect.provide(rpcLayer)),
+      );
+
+      expect(inspectedSigs).toEqual([SIG_DUMMY_1, SIG_DUMMY_2, SIG_REAL_FUND]);
+      expect(funderRes.funderAddress).toBe(REAL_FUNDER);
+      expect(funderRes.isDynamicHub).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

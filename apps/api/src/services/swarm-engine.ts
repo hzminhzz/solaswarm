@@ -3,6 +3,7 @@ import {
   buildValidatedLiquidityGate,
   buildValidatedSmartWallet,
   COHORT_WINDOW_SECONDS,
+  CohortIntelStore,
   computeDeterministicHash,
   computeFreshnessStatus,
   computeSellBlockedFromFlags,
@@ -27,7 +28,9 @@ import {
   maxTop1ConcentrationBps,
   maxTradesPerDay,
   maxTransferFeeBps,
+  maxVolumeCents,
   maxWindowSec,
+  minArrivalVolumeCents,
   minAvgHoldSec,
   minClusters,
   minDecidedTokens,
@@ -37,6 +40,7 @@ import {
   minRecentClosedLots14d,
   minReserveCents,
   minTradesPerDay,
+  minVolumeCents,
   minWindowSec,
   PitCrucibleStore,
   SwarmFormationStore,
@@ -297,7 +301,7 @@ const PORTFOLIO_CACHE_TTL_MS = 30_000;
 const AUTO_RESOLVE_AGE_SEC = 7 * 24 * 60 * 60;
 const MAX_TAPE_ROWS = 120;
 const MAX_SUBREQUESTS_PER_TICK = 18;
-const SCORING_HEURISTIC_EPOCH_ISO = "2026-12-08T20:00:00Z";
+const SCORING_HEURISTIC_EPOCH_ISO = "2026-12-09T02:15:00Z";
 
 function normalizeWalletRow(
   raw: SeedWalletSnapshotRow | LeaderboardWalletRow,
@@ -317,8 +321,16 @@ function normalizeWalletRow(
       ? Math.min(10_000, Math.max(0, Math.round(raw.ledgerCoverageBps)))
       : Math.min(10_000, Math.max(0, Math.round((1 - (raw.offDexTaintPct ?? 0)) * 10_000)));
 
+  const isLegacyUnverifiedLiveProven =
+    origin === "live" && raw.epistemicVerdict === undefined && raw.proven === true;
+
   let epistemicVerdict: ApiEpistemicVerdict;
-  if (raw.epistemicVerdict !== undefined && !(raw.epistemicVerdict === "ACTIVE_VERIFIED" && !raw.proven)) {
+  if (isLegacyUnverifiedLiveProven) {
+    epistemicVerdict = "UNMEASURED";
+  } else if (
+    raw.epistemicVerdict !== undefined &&
+    !(raw.epistemicVerdict === "ACTIVE_VERIFIED" && !raw.proven)
+  ) {
     epistemicVerdict = raw.epistemicVerdict;
   } else if (raw.proven) {
     epistemicVerdict = "ACTIVE_VERIFIED";
@@ -346,31 +358,49 @@ function normalizeWalletRow(
     botSignals,
     epistemicVerdict,
     ledgerCoverageBps,
-    top1ConcentrationBps:
-      typeof raw.top1ConcentrationBps === "number" && Number.isFinite(raw.top1ConcentrationBps)
+    top1ConcentrationBps: isLegacyUnverifiedLiveProven
+      ? 0
+      : typeof raw.top1ConcentrationBps === "number" && Number.isFinite(raw.top1ConcentrationBps)
         ? Math.min(10_000, Math.max(0, Math.round(raw.top1ConcentrationBps)))
         : proven
           ? 1500
           : 0,
-    recentClosedLots14d:
-      typeof raw.recentClosedLots14d === "number" && Number.isFinite(raw.recentClosedLots14d)
+    recentClosedLots14d: isLegacyUnverifiedLiveProven
+      ? 0
+      : typeof raw.recentClosedLots14d === "number" && Number.isFinite(raw.recentClosedLots14d)
         ? Math.max(0, Math.trunc(raw.recentClosedLots14d))
         : proven
           ? 2
           : 0,
-    g2CurrencyPass: raw.g2CurrencyPass !== undefined ? Boolean(raw.g2CurrencyPass) : proven,
-    g2CurrencyStatus:
-      raw.g2CurrencyStatus !== undefined ? raw.g2CurrencyStatus : proven ? "PASS" : "UNMEASURED",
-    heldBagDrawdownBps:
-      raw.heldBagDrawdownBps !== undefined ? raw.heldBagDrawdownBps : proven ? 0 : null,
-    heldBagMtmStatus:
-      raw.heldBagMtmStatus !== undefined
+    g2CurrencyPass: isLegacyUnverifiedLiveProven
+      ? false
+      : raw.g2CurrencyPass !== undefined
+        ? Boolean(raw.g2CurrencyPass)
+        : proven,
+    g2CurrencyStatus: isLegacyUnverifiedLiveProven
+      ? "UNMEASURED"
+      : raw.g2CurrencyStatus !== undefined
+        ? raw.g2CurrencyStatus
+        : proven
+          ? "PASS"
+          : "UNMEASURED",
+    heldBagDrawdownBps: isLegacyUnverifiedLiveProven
+      ? null
+      : raw.heldBagDrawdownBps !== undefined
+        ? raw.heldBagDrawdownBps
+        : proven
+          ? 0
+          : null,
+    heldBagMtmStatus: isLegacyUnverifiedLiveProven
+      ? "UNMEASURED"
+      : raw.heldBagMtmStatus !== undefined
         ? raw.heldBagMtmStatus
         : proven
           ? "VERIFIED"
           : "UNMEASURED",
-    verifiedHeldUnrealizedPnlUsd:
-      raw.verifiedHeldUnrealizedPnlUsd !== undefined
+    verifiedHeldUnrealizedPnlUsd: isLegacyUnverifiedLiveProven
+      ? null
+      : raw.verifiedHeldUnrealizedPnlUsd !== undefined
         ? raw.verifiedHeldUnrealizedPnlUsd
         : proven
           ? 0
@@ -557,16 +587,18 @@ function isAlreadyScoredCurrent(w: LeaderboardWalletRow | undefined): boolean {
   if (w.scoredAt !== undefined && w.scoredAt !== null && w.scoredAt >= SCORING_HEURISTIC_EPOCH_ISO) {
     return true;
   }
-  if (w.proven) return false;
   if (
-    w.leakArchetype !== "off_dex_inventory_taint" &&
-    w.epistemicVerdict !== "PARTIAL_OFF_DEX" &&
-    !w.botSignals.includes("off_dex_inventory_taint") &&
-    !w.botSignals.includes("atomic_arb_bot")
+    w.proven ||
+    (w.epistemicVerdict === "UNMEASURED" &&
+      (w.decidedTokens >= minDecidedTokens || w.realizedPnlUsd >= 5_000)) ||
+    w.leakArchetype === "off_dex_inventory_taint" ||
+    w.epistemicVerdict === "PARTIAL_OFF_DEX" ||
+    w.botSignals.includes("off_dex_inventory_taint") ||
+    w.botSignals.includes("atomic_arb_bot")
   ) {
-    return true;
+    return false;
   }
-  return false;
+  return true;
 }
 
 const EXCLUDED_HOT_MINTS = new Set<string>([
@@ -1205,6 +1237,8 @@ function persistedToSwarmRow(row: PersistedFormationRow): SwarmFormationRow {
     requiredClusters: minClusters,
     sybilFlags: s.sybilFlags,
     firstEntryAt: s.firstEntryAt,
+    lastEntryAt: s.lastEntryAt,
+    minArrivalVolumeCentsSeen: s.minArrivalVolumeCentsSeen,
     windowSec: s.windowSec,
     confirmedAt: s.confirmedAt,
     entryPriceMicroUsd: s.entryPriceMicroUsd,
@@ -1325,7 +1359,7 @@ function buildSeedRehydrationPayload(
     maxWindowSec,
     Math.max(minWindowSec, Math.trunc(s.windowSec || defaultWindowSec)),
   );
-  const firstEntryAt = Math.max(0, Math.trunc(s.firstEntryAt));
+  const firstEntryAt = Math.max(1, Math.trunc(s.firstEntryAt));
   const confirmedAt = hasProofWall
     ? Math.min(
         firstEntryAt + windowSec,
@@ -1333,6 +1367,19 @@ function buildSeedRehydrationPayload(
       )
     : 0;
   const clock = Math.max(firstEntryAt, confirmedAt);
+  const lastEntryAtRaw =
+    typeof s.lastEntryAt === "number" && Number.isFinite(s.lastEntryAt)
+      ? Math.trunc(s.lastEntryAt)
+      : hasProofWall
+        ? confirmedAt
+        : firstEntryAt;
+  const lastEntryAt = Math.min(clock, Math.max(firstEntryAt, lastEntryAtRaw));
+  const minArrivalVolumeCentsSeen =
+    typeof s.minArrivalVolumeCentsSeen === "number" &&
+    Number.isFinite(s.minArrivalVolumeCentsSeen) &&
+    s.minArrivalVolumeCentsSeen >= minArrivalVolumeCents
+      ? Math.trunc(s.minArrivalVolumeCentsSeen)
+      : minArrivalVolumeCents;
   const poolReserveCents = hasProofWall
     ? Math.max(minReserveCents, Math.round(s.poolReserveUsd * 100))
     : 0;
@@ -1368,7 +1415,9 @@ function buildSeedRehydrationPayload(
     minRealizedPnlCentsSeen: minRealizedPnlCents,
     minProfitFactorBpsSeen: minProfitFactorBps,
     maxAnomalousBpsSeen: 0,
+    minArrivalVolumeCentsSeen,
     firstEntryAt,
+    lastEntryAt,
     windowSec,
     poolReserveCents,
     roundTripImpactBps,
@@ -1480,9 +1529,9 @@ function buildProofWallSummary(
 ): ProofWallResponse["summary"] {
   const liveEntries = entries.filter((row) => row.origin === "live");
   const seedCount = entries.length - liveEntries.length;
-  // Quarantine synthetic seed rows from KPIs whenever live Proof Wall entries exist
-  const kpiRows = liveEntries.length > 0 ? liveEntries : entries;
-  const kpiOrigin: "live" | "seed" = liveEntries.length > 0 ? "live" : "seed";
+  // Strictly quarantine synthetic seed rows from live Proof Wall KPIs
+  const kpiRows = liveEntries;
+  const kpiOrigin: "live" | "seed" = "live";
 
   let activeCount = 0;
   let resolvedCount = 0;
@@ -1548,6 +1597,9 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
         const pitCrucibleStore = yield* Effect.gen(function* () {
           return yield* PitCrucibleStore;
         }).pipe(Effect.provide(PitCrucibleStore.layer));
+        const cohortIntelStore = yield* Effect.gen(function* () {
+          return yield* CohortIntelStore;
+        }).pipe(Effect.provide(CohortIntelStore.layer));
 
         const applyCopyGuardExecEvent = <E extends CopyGuardExecEvent>(event: E) =>
           Effect.gen(function* () {
@@ -2461,6 +2513,85 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             }
             const prov = resolveOriginAndUpdatedAt(liveUpdatedAts, seedCount, seededAt);
 
+            // Drive formally verified CohortIntelStore state machine on monitorKey = "matrix:" + window
+            const monitorKey = `matrix:${window}`;
+            const curCohortMachine = yield* cohortIntelStore.get(monitorKey);
+            const stateUpdatedAtSec = Math.max(1, parseTimestampSec(prov.updatedAt, nowSec));
+            const nextUpdateSec = Math.max(
+              stateUpdatedAtSec,
+              state.nextAlarmAt
+                ? parseTimestampSec(state.nextAlarmAt, stateUpdatedAtSec)
+                : stateUpdatedAtSec,
+            );
+            const evalNow = Math.max(nowSec, curCohortMachine.clock, stateUpdatedAtSec);
+            if (
+              stateUpdatedAtSec >= curCohortMachine.clock &&
+              (stateUpdatedAtSec > curCohortMachine.stateUpdatedAt ||
+                nextUpdateSec > curCohortMachine.nextStateUpdateAt)
+            ) {
+              yield* Effect.result(
+                cohortIntelStore.send(monitorKey, {
+                  type: "advanceSnapshot",
+                  newStateAt: stateUpdatedAtSec,
+                  newNextAt: nextUpdateSec,
+                }),
+              );
+            }
+            yield* Effect.result(
+              cohortIntelStore.send(monitorKey, {
+                type: "setRecencyWindow",
+                w: windowSec,
+              }),
+            );
+            for (const f of flows) {
+              const wallet = state.walletsByAddress.get(f.walletAddress);
+              if (!wallet) continue;
+              if (EXCLUDED_HOT_MINTS.has(f.tokenMint) && !CURATED_RWA_BY_MINT.has(f.tokenMint)) {
+                continue;
+              }
+              const isProvenCohort = wallet.epistemicVerdict === "ACTIVE_VERIFIED";
+              const isBotCohort = wallet.epistemicVerdict === "BOT_OR_ARB";
+              if (!isProvenCohort && !isBotCohort) continue;
+              const vol = Number.isFinite(f.volumeUsd) && f.volumeUsd > 0 ? f.volumeUsd : 0;
+              if (vol <= 0) continue;
+              const volumeCents = Math.min(
+                maxVolumeCents,
+                Math.max(minVolumeCents, Math.round(vol * 100)),
+              );
+              const tradeTs = Math.max(0, Math.min(Math.trunc(f.blockTs), evalNow));
+              if (windowSec === 0 || evalNow - tradeTs <= windowSec) {
+                yield* Effect.result(
+                  cohortIntelStore.send(monitorKey, {
+                    type: "recordCohortFlow",
+                    flow: {
+                      isProven: isProvenCohort,
+                      isBuy: f.kind === "buy",
+                      volumeCents,
+                      tradeTs,
+                    },
+                    now: evalNow,
+                  }),
+                );
+              }
+            }
+            const afterFlows = yield* cohortIntelStore.get(monitorKey);
+            if (evalNow > afterFlows.nextStateUpdateAt && evalNow >= afterFlows.clock) {
+              yield* Effect.result(
+                cohortIntelStore.send(monitorKey, {
+                  type: "markOverdue",
+                  now: evalNow,
+                }),
+              );
+            } else if (afterFlows.clientSyncedAt < afterFlows.stateUpdatedAt) {
+              yield* Effect.result(
+                cohortIntelStore.send(monitorKey, {
+                  type: "ackClientSync",
+                  syncedAt: afterFlows.stateUpdatedAt,
+                }),
+              );
+            }
+            const finalMachineState = yield* cohortIntelStore.get(monitorKey);
+
             const summaries: CohortSummaryCard[] = COHORT_DEFINITIONS.map((def) => {
               const acc = summaryByCohort.get(def.id)!;
               const buyUsd = roundUsd2(acc.buyUsd);
@@ -2513,6 +2644,15 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               summaries,
               rows: cappedTagged.map((item) => item.row),
               totalFlowsInWindow: flows.length,
+              cohortIntelMachine: {
+                freshness: finalMachineState.freshness,
+                provenFlowCount: finalMachineState.provenFlowCount,
+                botFlowCount: finalMachineState.botFlowCount,
+                provenBuyUsd: roundUsd2(finalMachineState.provenBuyCents / 100),
+                provenSellUsd: roundUsd2(finalMachineState.provenSellCents / 100),
+                botBuyUsd: roundUsd2(finalMachineState.botBuyCents / 100),
+                botSellUsd: roundUsd2(finalMachineState.botSellCents / 100),
+              },
               provenance: makeProvenance(
                 "SolaSwarm Cohort Intelligence Matrix + Persisted Token Flows",
                 prov.updatedAt,
@@ -5129,6 +5269,118 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 parseTimestampSec(b.blockTimestamp, nowSec),
             );
 
+            // Pre-cluster active proven wallets on (pool.baseTokenMint, direction) using co-arrival
+            // snapshots (<= 15s & <= 5% USD volume) + known labels so mature funderAddress===null
+            // Sybil pairs trading in lockstep collapse to the SAME funderClusterId.
+            const coArrivalClusterByDir = new Map<SwarmDirection, Map<string, string>>();
+            for (const dir of ["Accumulation", "Distribution"] as const) {
+              const kindFilter = dir === "Accumulation" ? "buy" : "sell";
+              const dirSnapshots = new Map<string, { ts: number; volumeUsd: number }>();
+              const dirWallets = new Map<string, LeaderboardWalletRow>();
+
+              // Include recent tape trades on same (tokenMint, direction) within defaultWindowSec
+              for (const row of state.tape) {
+                if (row.isAnomalous || row.tokenMint !== pool.baseTokenMint || row.kind !== kindFilter) {
+                  continue;
+                }
+                const w = state.walletsByAddress.get(row.walletAddress);
+                if (!w || w.epistemicVerdict !== "ACTIVE_VERIFIED" || !w.proven) continue;
+                const rowTs = Math.max(1, parseTimestampSec(row.blockTimestamp, nowSec));
+                if (rowTs < nowSec - defaultWindowSec || rowTs > nowSec + 300) continue;
+                const rowVol = Number.isFinite(row.volumeInUsd) ? row.volumeInUsd : 0;
+                if (Math.round(Math.max(0, rowVol) * 100) < minArrivalVolumeCents) continue;
+                dirWallets.set(w.walletAddress, w);
+                const prevSnap = dirSnapshots.get(w.walletAddress);
+                if (!prevSnap || rowTs >= prevSnap.ts) {
+                  dirSnapshots.set(w.walletAddress, { ts: rowTs, volumeUsd: rowVol });
+                }
+              }
+
+              // Include current incoming batch trades on same (tokenMint, direction)
+              for (const trade of sortedTrades) {
+                if (trade.isAnomalous || trade.kind !== kindFilter) continue;
+                const w = state.walletsByAddress.get(trade.txFromAddress);
+                if (!w || w.epistemicVerdict !== "ACTIVE_VERIFIED" || !w.proven) continue;
+                const tradeTs = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
+                if (tradeTs < nowSec - defaultWindowSec || tradeTs > nowSec + 300) continue;
+                const tradeVol = Number.isFinite(trade.volumeInUsd) ? trade.volumeInUsd : 0;
+                if (Math.round(Math.max(0, tradeVol) * 100) < minArrivalVolumeCents) continue;
+                dirWallets.set(w.walletAddress, w);
+                const prevSnap = dirSnapshots.get(w.walletAddress);
+                if (!prevSnap || tradeTs >= prevSnap.ts) {
+                  dirSnapshots.set(w.walletAddress, { ts: tradeTs, volumeUsd: tradeVol });
+                }
+              }
+
+              if (dirWallets.size >= 2) {
+                const dirFunderInputs: FirstFunderResult[] = [];
+                const dirKnownLabels = new Map<string, string | null>();
+                for (const w of dirWallets.values()) {
+                  dirKnownLabels.set(w.walletAddress, w.label);
+                  if (w.funderAddress) {
+                    const fRow = state.walletsByAddress.get(w.funderAddress);
+                    if (fRow?.label) dirKnownLabels.set(w.funderAddress, fRow.label);
+                  }
+                  if (w.rootFunderAddress) {
+                    const rRow = state.walletsByAddress.get(w.rootFunderAddress);
+                    if (rRow?.label) dirKnownLabels.set(w.rootFunderAddress, rRow.label);
+                  }
+                  dirFunderInputs.push({
+                    walletAddress: w.walletAddress,
+                    funderAddress: w.funderAddress,
+                    rootFunderAddress: w.rootFunderAddress,
+                    hopChain: w.funderAddress ? [w.funderAddress] : [],
+                    fundingSignature: null,
+                    fundingBlockTime: null,
+                    fundingLamports: null,
+                    historyTruncated: false,
+                    signaturesScanned: 0,
+                    method: w.funderAddress ? "system_instruction" : "none",
+                  });
+                }
+                const dirClusterSummary = clusterWalletsByFunder(dirFunderInputs, dirKnownLabels, {
+                  arrivalSnapshots: dirSnapshots,
+                });
+                const membersByCluster = new Map<string, string[]>();
+                for (const a of dirClusterSummary.assignments) {
+                  const list = membersByCluster.get(a.funderClusterId) ?? [];
+                  list.push(a.walletAddress);
+                  membersByCluster.set(a.funderClusterId, list);
+                }
+
+                // If an existing active formation already recorded one member of a co-arrival
+                // cluster in a prior tick, adopt that member's funderClusterId so the machine
+                // hashes the exact same cluster and flags the Sybil arrival.
+                let existingFormationAddrs: ReadonlySet<string> = new Set();
+                for (const existing of state.swarmsByKey.values()) {
+                  if (
+                    existing.origin === "live" &&
+                    existing.tokenMint === pool.baseTokenMint &&
+                    existing.direction === dir &&
+                    (existing.phase === "Watching" || existing.phase === "Confirmed")
+                  ) {
+                    existingFormationAddrs = new Set(existing.walletAddresses);
+                    break;
+                  }
+                }
+
+                const resolvedClusterMap = new Map<string, string>();
+                for (const a of dirClusterSummary.assignments) {
+                  if (a.clusterSize > 1) {
+                    const members = membersByCluster.get(a.funderClusterId) ?? [];
+                    const anchorAddr = members.find((m) => existingFormationAddrs.has(m));
+                    const anchorClusterId = anchorAddr
+                      ? state.walletsByAddress.get(anchorAddr)?.funderClusterId
+                      : undefined;
+                    resolvedClusterMap.set(a.walletAddress, anchorClusterId ?? a.funderClusterId);
+                  }
+                }
+                if (resolvedClusterMap.size > 0) {
+                  coArrivalClusterByDir.set(dir, resolvedClusterMap);
+                }
+              }
+            }
+
             const incomingTape: TapeTradeRow[] = [];
             const liveFlows: PersistedTokenFlowRow[] = [];
             const updatedSwarms = new Map(state.swarmsByKey);
@@ -5227,8 +5479,15 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 wallet.proven &&
                 !trade.isAnomalous
               ) {
+                const arrivalVolumeCents = Math.round(
+                  Math.max(0, Number.isFinite(trade.volumeInUsd) ? trade.volumeInUsd : 0) * 100,
+                );
                 const tsSec = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
-                if (tsSec >= nowSec - defaultWindowSec && tsSec <= nowSec + 300) {
+                if (
+                  arrivalVolumeCents >= minArrivalVolumeCents &&
+                  tsSec >= nowSec - defaultWindowSec &&
+                  tsSec <= nowSec + 300
+                ) {
                   const direction: SwarmDirection =
                     trade.kind === "buy" ? "Accumulation" : "Distribution";
                   const formationKey = resolveLiveFormationKey(
@@ -5236,11 +5495,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     direction,
                     tsSec,
                   );
+                  const effectiveClusterId =
+                    coArrivalClusterByDir.get(direction)?.get(wallet.walletAddress) ??
+                    wallet.funderClusterId;
 
                   const validWalletRes = yield* Effect.result(
                     buildValidatedSmartWallet({
                       walletAddress: wallet.walletAddress,
-                      funderClusterId: wallet.funderClusterId,
+                      funderClusterId: effectiveClusterId,
                       decidedTokens: wallet.decidedTokens,
                       realizedPnlCents: Math.round(wallet.realizedPnlUsd * 100),
                       profitFactorBps:
@@ -5261,18 +5523,28 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   );
 
                   if (validWalletRes._tag === "Success") {
+                    const prevSnap = yield* store.snapshotFormation(formationKey);
+                    const observationNow = Math.max(nowSec, tsSec, prevSnap?.state.clock ?? 0);
                     const arrivalRes = yield* Effect.result(
                       store.recordWalletArrival(
                         formationKey,
                         validWalletRes.success,
                         direction,
+                        arrivalVolumeCents,
                         tsSec,
+                        observationNow,
                       ),
                     );
                     if (arrivalRes._tag === "Success") {
                       const prevRow = updatedSwarms.get(formationKey);
+                      const needsPromotionRetry =
+                        prevRow !== undefined &&
+                        prevRow.phase === "Watching" &&
+                        prevRow.independentClusters >= minClusters &&
+                        !attemptedPromotions.has(formationKey);
                       const shouldSkipSwarmPersist =
                         prevRow !== undefined &&
+                        !needsPromotionRetry &&
                         arrivalRes.success.kind !== "qualified" &&
                         arrivalRes.success.kind !== "sybil_flagged";
                       if (!shouldSkipSwarmPersist) {
@@ -5284,10 +5556,11 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                             prevRow?.copyGuardVerdict ?? "CAUTION";
 
                           if (
-                            arrivalRes.success.kind === "qualified" &&
+                            (arrivalRes.success.kind === "qualified" ||
+                              arrivalRes.success.kind === "quorum_already_reached" ||
+                              needsPromotionRetry) &&
                             snap.state.phase === "Watching" &&
                             snap.state.independentClusters >= minClusters &&
-                            snap.state.sybilFlags === 0 &&
                             !attemptedPromotions.has(formationKey)
                           ) {
                             const hasBudget = opts?.consumeSubrequests
@@ -5296,7 +5569,6 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                                 ? opts.remainingSubrequests() >= 4
                                 : true;
                             if (hasBudget) {
-                              attemptedPromotions.add(formationKey);
                               const [auditRes, rtRes] = yield* Effect.all([
                                 Effect.result(
                                   solanaRpc.auditMints([pool.baseTokenMint], {
@@ -5324,6 +5596,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                               }
 
                               if (mintAudit !== null && rtQuote !== null) {
+                                attemptedPromotions.add(formationKey);
                                 const cgEval = evaluateCopyGuard({
                                   mintAudit,
                                   symbol,
@@ -6215,9 +6488,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               const currentStateForExpiry = yield* Ref.get(stateRef);
               for (const [key, row] of currentStateForExpiry.swarmsByKey.entries()) {
                 if (row.phase !== "Watching") continue;
-                if (nowSec - row.firstEntryAt <= row.windowSec) continue;
+                const watchSnap = yield* store.snapshotFormation(key);
+                if (!watchSnap || watchSnap.state.phase !== "Watching") continue;
+                if (nowSec - watchSnap.state.firstEntryAt <= watchSnap.state.windowSec) continue;
                 const invRes = yield* Effect.result(
-                  store.send(key, { type: "invalidateSwarm", now: nowSec }),
+                  store.send(key, {
+                    type: "invalidateSwarm",
+                    now: Math.max(nowSec, watchSnap.state.clock),
+                  }),
                 );
                 if (invRes._tag === "Success") {
                   yield* syncFormationFromStore(key, row);
@@ -6470,18 +6748,55 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   readonly name: string | null;
                 }
 
-                const candidates: DiscoveryCandidate[] = [
+                // Reserve up to 2 of the 5 Phase 2 candidate slots for pre-epoch live wallets
+                // so legacy pre-Phase-B wallets are proactively re-audited instead of rotting.
+                const preEpochAuditCandidates: DiscoveryCandidate[] = [
+                  ...stateBefore.walletsByAddress.values(),
+                ]
+                  .filter(
+                    (w) =>
+                      w.origin === "live" &&
+                      !isAlreadyScoredCurrent(w) &&
+                      isAddress(w.walletAddress) &&
+                      !KNOWN_SOLANA_CEX_ADDRESSES.has(w.walletAddress) &&
+                      !isDenylistedEntityLabel(w.label) &&
+                      !isKnownCexLabel(w.label),
+                  )
+                  .sort(
+                    (a, b) =>
+                      b.realizedPnlUsd - a.realizedPnlUsd ||
+                      a.walletAddress.localeCompare(b.walletAddress),
+                  )
+                  .slice(0, 2)
+                  .map((w) => ({
+                    address: w.walletAddress,
+                    label: w.label,
+                    name: w.label,
+                  }));
+                const preEpochAddrSet = new Set(preEpochAuditCandidates.map((c) => c.address));
+                for (const addr of preEpochAddrSet) {
+                  seenCandidateAddrs.add(addr);
+                }
+
+                const freshSlotBudget = Math.max(0, 5 - preEpochAuditCandidates.length);
+                const topTraderCandidates: DiscoveryCandidate[] = [
                   ...strictUnseen,
                   ...strictSeed,
                   ...fallbackUnseen,
                   ...fallbackSeed,
                 ]
-                  .slice(0, 5)
+                  .filter((t) => !preEpochAddrSet.has(t.address))
+                  .slice(0, freshSlotBudget)
                   .map((t) => ({
                     address: t.address,
                     label: t.label,
                     name: t.name,
                   }));
+
+                const candidates: DiscoveryCandidate[] = [
+                  ...topTraderCandidates,
+                  ...preEpochAuditCandidates,
+                ];
 
                 if (candidates.length < 5) {
                   const topHoldersRes = yield* trySubrequest(
@@ -6708,17 +7023,17 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   if (
                     item.funder === null &&
                     item.scored.epistemicVerdict === "ACTIVE_VERIFIED" &&
-                    funderRpcLookupsThisTick < 2 &&
-                    subrequests + 4 + duePitQuotesPhase2 <= MAX_SUBREQUESTS_PER_TICK
+                    funderRpcLookupsThisTick < 1 &&
+                    subrequests + 5 + duePitQuotesPhase2 <= MAX_SUBREQUESTS_PER_TICK
                   ) {
                     funderRpcLookupsThisTick += 1;
-                    subrequests += 3; // Reserve realistic multi-hop RPC headroom (4 total with trySubrequest)
+                    subrequests += 4; // Reserve multi-hop RPC headroom (5 total with trySubrequest; fits 1+10+2+5=18 on 5-candidate ticks)
                     const liveFunder = yield* trySubrequest(
                       solanaRpc.findFirstSolFunder(item.scored.walletAddress, {
                         maxPages: 1,
                         pageLimit: 500,
                         maxDepth: 2,
-                        maxTxInspect: 1,
+                        maxTxInspect: 3,
                         maxAttempts: 1,
                         cexAddresses: KNOWN_SOLANA_CEX_ADDRESSES,
                       }),
@@ -6734,12 +7049,62 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   const newlyScoredAddresses = new Set(
                     newlyScoredRaw.map((item) => item.scored.walletAddress),
                   );
+                  const arrivalSnapshots = new Map<string, { ts: number; volumeUsd: number }>();
+                  for (const row of stateBefore.tape) {
+                    if (row.isAnomalous || row.tokenMint !== targetMint) continue;
+                    const vol = Number.isFinite(row.volumeInUsd) ? row.volumeInUsd : 0;
+                    if (vol <= 0) continue;
+                    const rowTs = Math.max(1, parseTimestampSec(row.blockTimestamp, nowSec));
+                    const prev = arrivalSnapshots.get(row.walletAddress);
+                    if (!prev || rowTs >= prev.ts) {
+                      arrivalSnapshots.set(row.walletAddress, { ts: rowTs, volumeUsd: vol });
+                    }
+                  }
+                  for (const item of newlyScoredRaw) {
+                    for (const trade of item.tradesPage.trades) {
+                      if (trade.isAnomalous) continue;
+                      const tradeMint =
+                        trade.kind === "buy"
+                          ? (trade.toTokenAddress ?? trade.fromTokenAddress)
+                          : (trade.fromTokenAddress ?? trade.toTokenAddress);
+                      if (tradeMint !== targetMint) continue;
+                      const vol = Number.isFinite(trade.volumeInUsd) ? trade.volumeInUsd : 0;
+                      if (vol <= 0) continue;
+                      const tradeTs = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
+                      const prev = arrivalSnapshots.get(item.scored.walletAddress);
+                      if (!prev || tradeTs >= prev.ts) {
+                        arrivalSnapshots.set(item.scored.walletAddress, {
+                          ts: tradeTs,
+                          volumeUsd: vol,
+                        });
+                      }
+                    }
+                  }
+
                   const funderInputs: FirstFunderResult[] = [];
                   const knownLabels = new Map<string, string | null>();
+                  const addFunderLabels = (
+                    funderAddr: string | null | undefined,
+                    rootFunderAddr: string | null | undefined,
+                  ) => {
+                    if (funderAddr && !knownLabels.has(funderAddr)) {
+                      const fRow = stateBefore.walletsByAddress.get(funderAddr);
+                      if (fRow?.label) knownLabels.set(funderAddr, fRow.label);
+                    }
+                    if (rootFunderAddr && !knownLabels.has(rootFunderAddr)) {
+                      const rRow = stateBefore.walletsByAddress.get(rootFunderAddr);
+                      if (rRow?.label) knownLabels.set(rootFunderAddr, rRow.label);
+                    }
+                  };
                   for (const existing of stateBefore.walletsByAddress.values()) {
                     if (newlyScoredAddresses.has(existing.walletAddress)) continue;
                     knownLabels.set(existing.walletAddress, existing.label);
-                    if (existing.funderAddress !== null || existing.rootFunderAddress !== null) {
+                    addFunderLabels(existing.funderAddress, existing.rootFunderAddress);
+                    if (
+                      existing.funderAddress !== null ||
+                      existing.rootFunderAddress !== null ||
+                      arrivalSnapshots.has(existing.walletAddress)
+                    ) {
                       funderInputs.push({
                         walletAddress: existing.walletAddress,
                         funderAddress: existing.funderAddress,
@@ -6750,17 +7115,33 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                         fundingLamports: null,
                         historyTruncated: false,
                         signaturesScanned: 0,
-                        method: "system_instruction",
+                        method: existing.funderAddress ? "system_instruction" : "none",
                       });
                     }
                   }
                   for (const item of newlyScoredRaw) {
                     knownLabels.set(item.scored.walletAddress, item.label);
+                    addFunderLabels(item.funder?.funderAddress, item.funder?.rootFunderAddress);
                     if (item.funder !== null) {
                       funderInputs.push(item.funder);
+                    } else if (arrivalSnapshots.has(item.scored.walletAddress)) {
+                      funderInputs.push({
+                        walletAddress: item.scored.walletAddress,
+                        funderAddress: null,
+                        rootFunderAddress: null,
+                        hopChain: [],
+                        fundingSignature: null,
+                        fundingBlockTime: null,
+                        fundingLamports: null,
+                        historyTruncated: false,
+                        signaturesScanned: 0,
+                        method: "none",
+                      });
                     }
                   }
-                  const clusterSummary = clusterWalletsByFunder(funderInputs, knownLabels);
+                  const clusterSummary = clusterWalletsByFunder(funderInputs, knownLabels, {
+                    arrivalSnapshots,
+                  });
                   const clusterByWallet = new Map(
                     clusterSummary.assignments.map((a) => [a.walletAddress, a]),
                   );
@@ -7085,17 +7466,31 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     tokenMint,
                     trade: normalizedTrade,
                   });
+                }
+              }
 
-                  if (mintsToHydrateSet.size < 15 && isAddress(tokenMint)) {
-                    const existingMeta = stateForRadar.tokenMetaByMint.get(tokenMint);
-                    if (
-                      !existingMeta ||
-                      existingMeta.reserveInUsd <= 0 ||
-                      existingMeta.priceUsd === null
-                    ) {
-                      mintsToHydrateSet.add(tokenMint);
-                    }
-                  }
+              // Prioritize mints traded inside the active 4h window (defaultWindowSec) before
+              // backfilling older 30d mints so fresh 4h swarm candidates are never starved.
+              const hydrationPriority = [...extractedProvenTrades]
+                .map((item) => {
+                  const tsSec = Math.max(1, parseTimestampSec(item.trade.blockTimestamp, nowSec));
+                  const inActiveWindow = nowSec - tsSec <= defaultWindowSec;
+                  return { tokenMint: item.tokenMint, tsSec, inActiveWindow };
+                })
+                .sort(
+                  (a, b) =>
+                    (b.inActiveWindow ? 1 : 0) - (a.inActiveWindow ? 1 : 0) || b.tsSec - a.tsSec,
+                );
+              for (const item of hydrationPriority) {
+                if (mintsToHydrateSet.size >= 15) break;
+                if (!isAddress(item.tokenMint)) continue;
+                const existingMeta = stateForRadar.tokenMetaByMint.get(item.tokenMint);
+                if (
+                  !existingMeta ||
+                  existingMeta.reserveInUsd <= 0 ||
+                  existingMeta.priceUsd === null
+                ) {
+                  mintsToHydrateSet.add(item.tokenMint);
                 }
               }
 

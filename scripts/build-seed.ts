@@ -6,6 +6,7 @@ import {
   buildValidatedLiquidityGate,
   buildValidatedSmartWallet,
   maxOutcomeReturnBps,
+  minArrivalVolumeCents,
   minClusters,
   minLedgerCoverageBps,
   minOutcomeReturnBps,
@@ -547,6 +548,17 @@ const program = Effect.gen(function* () {
       tier: c.score.tier,
       skillScore: c.score.skillScore,
       proven: c.score.proven,
+      epistemicVerdict: c.score.epistemicVerdict,
+      ledgerCoverageBps: c.score.ledgerCoverageBps,
+      top1ConcentrationBps: c.score.top1ConcentrationBps,
+      recentClosedLots14d: c.score.recentClosedLots14d,
+      g2CurrencyPass: c.score.g2CurrencyPass,
+      g2CurrencyStatus: c.score.g2CurrencyStatus,
+      heldBagDrawdownBps: c.score.heldBagDrawdownBps,
+      heldBagMtmStatus: c.score.heldBagMtmStatus,
+      verifiedHeldUnrealizedPnlUsd: c.score.verifiedHeldUnrealizedPnlUsd,
+      unpricedHeldCostUsd: c.score.unpricedHeldCostUsd,
+      measuredHoldSec: c.score.measuredHoldSec,
       decidedTokens: c.score.decidedTokens,
       winningTokens: c.score.winningTokens,
       losingTokens: c.score.losingTokens,
@@ -954,11 +966,14 @@ const program = Effect.gen(function* () {
       // Feed exactly 3 distinct proven wallets (independentClusters === minClusters === 3)
       const participants = validSwarmWallets.slice(0, minClusters);
       for (let wIdx = 0; wIdx < participants.length; wIdx++) {
+        const entryTs = baseEpochSec + idx * 600 + wIdx * 40;
         yield* store.recordWalletArrival(
           formationKey,
           participants[wIdx]!.validated,
           direction,
-          baseEpochSec + idx * 600 + wIdx * 40,
+          minArrivalVolumeCents,
+          entryTs,
+          entryTs,
         );
       }
 
@@ -1016,6 +1031,8 @@ const program = Effect.gen(function* () {
         requiredClusters: minClusters,
         sybilFlags: machineState.sybilFlags,
         firstEntryAt: machineState.firstEntryAt,
+        lastEntryAt: machineState.lastEntryAt,
+        minArrivalVolumeCentsSeen: machineState.minArrivalVolumeCentsSeen,
         windowSec: machineState.windowSec,
         confirmedAt: machineState.confirmedAt,
         entryPriceMicroUsd: machineState.entryPriceMicroUsd,

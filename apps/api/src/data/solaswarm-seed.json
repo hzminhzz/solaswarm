@@ -50,7 +50,18 @@
       "funderAddress": null,
       "rootFunderAddress": null,
       "funderClusterId": "wallet:4EtAJ1p8RjqccEVhEhaYnEgQ6kA4JHR8oYqyLFwARUj6",
-      "sourceTokenSymbol": "TRUMP"
+      "sourceTokenSymbol": "TRUMP",
+      "epistemicVerdict": "ACTIVE_VERIFIED",
+      "ledgerCoverageBps": 7599,
+      "top1ConcentrationBps": 1500,
+      "recentClosedLots14d": 4,
+      "g2CurrencyPass": true,
+      "g2CurrencyStatus": "PASS",
+      "heldBagDrawdownBps": 0,
+      "heldBagMtmStatus": "VERIFIED",
+      "verifiedHeldUnrealizedPnlUsd": 0,
+      "unpricedHeldCostUsd": 0,
+      "measuredHoldSec": 1800
     },
     {
       "walletAddress": "EZopeJNmE6WQSnfRyQaxJ29psZP1KBv2WWqQzNbPZnTr",
@@ -79,7 +90,18 @@
       "funderAddress": null,
       "rootFunderAddress": null,
       "funderClusterId": "wallet:EZopeJNmE6WQSnfRyQaxJ29psZP1KBv2WWqQzNbPZnTr",
-      "sourceTokenSymbol": "Fartcoin"
+      "sourceTokenSymbol": "Fartcoin",
+      "epistemicVerdict": "ACTIVE_VERIFIED",
+      "ledgerCoverageBps": 8505,
+      "top1ConcentrationBps": 1500,
+      "recentClosedLots14d": 4,
+      "g2CurrencyPass": true,
+      "g2CurrencyStatus": "PASS",
+      "heldBagDrawdownBps": 0,
+      "heldBagMtmStatus": "VERIFIED",
+      "verifiedHeldUnrealizedPnlUsd": 0,
+      "unpricedHeldCostUsd": 0,
+      "measuredHoldSec": 1800
     },
     {
       "walletAddress": "5Fc7o7MexBkAxw5QgiAe1fsjo8NM2UaYJzcuA3QpwRJz",
@@ -108,7 +130,18 @@
       "funderAddress": null,
       "rootFunderAddress": null,
       "funderClusterId": "wallet:5Fc7o7MexBkAxw5QgiAe1fsjo8NM2UaYJzcuA3QpwRJz",
-      "sourceTokenSymbol": "Fartcoin"
+      "sourceTokenSymbol": "Fartcoin",
+      "epistemicVerdict": "ACTIVE_VERIFIED",
+      "ledgerCoverageBps": 7929,
+      "top1ConcentrationBps": 1500,
+      "recentClosedLots14d": 4,
+      "g2CurrencyPass": true,
+      "g2CurrencyStatus": "PASS",
+      "heldBagDrawdownBps": 0,
+      "heldBagMtmStatus": "VERIFIED",
+      "verifiedHeldUnrealizedPnlUsd": 0,
+      "unpricedHeldCostUsd": 0,
+      "measuredHoldSec": 1800
     },
     {
       "walletAddress": "8JhckE5RX7pZno85WzGAPVdLfQ7po4MHmenwXzSockhx",
@@ -137,7 +170,18 @@
       "funderAddress": null,
       "rootFunderAddress": null,
       "funderClusterId": "wallet:8JhckE5RX7pZno85WzGAPVdLfQ7po4MHmenwXzSockhx",
-      "sourceTokenSymbol": "Fartcoin"
+      "sourceTokenSymbol": "Fartcoin",
+      "epistemicVerdict": "ACTIVE_VERIFIED",
+      "ledgerCoverageBps": 7715,
+      "top1ConcentrationBps": 1500,
+      "recentClosedLots14d": 4,
+      "g2CurrencyPass": true,
+      "g2CurrencyStatus": "PASS",
+      "heldBagDrawdownBps": 0,
+      "heldBagMtmStatus": "VERIFIED",
+      "verifiedHeldUnrealizedPnlUsd": 0,
+      "unpricedHeldCostUsd": 0,
+      "measuredHoldSec": 1800
     },
     {
       "walletAddress": "53AidoqYzsowBHwUaiXRzAJdccfXYPAu5ZBEcdob9Hnd",
@@ -166,7 +210,18 @@
       "funderAddress": null,
       "rootFunderAddress": null,
       "funderClusterId": "wallet:53AidoqYzsowBHwUaiXRzAJdccfXYPAu5ZBEcdob9Hnd",
-      "sourceTokenSymbol": "Fartcoin"
+      "sourceTokenSymbol": "Fartcoin",
+      "epistemicVerdict": "ACTIVE_VERIFIED",
+      "ledgerCoverageBps": 9666,
+      "top1ConcentrationBps": 1500,
+      "recentClosedLots14d": 4,
+      "g2CurrencyPass": true,
+      "g2CurrencyStatus": "PASS",
+      "heldBagDrawdownBps": 0,
+      "heldBagMtmStatus": "VERIFIED",
+      "verifiedHeldUnrealizedPnlUsd": 0,
+      "unpricedHeldCostUsd": 0,
+      "measuredHoldSec": 1800
     },
     {
       "walletAddress": "C5tTsPKB9o9Jgqi1SfuwbHY9UHchx5w7VcmCMp5Tmsxu",
@@ -195,7 +250,18 @@
       "funderAddress": null,
       "rootFunderAddress": null,
       "funderClusterId": "wallet:C5tTsPKB9o9Jgqi1SfuwbHY9UHchx5w7VcmCMp5Tmsxu",
-      "sourceTokenSymbol": "TRUMP"
+      "sourceTokenSymbol": "TRUMP",
+      "epistemicVerdict": "ACTIVE_VERIFIED",
+      "ledgerCoverageBps": 9785,
+      "top1ConcentrationBps": 1500,
+      "recentClosedLots14d": 4,
+      "g2CurrencyPass": true,
+      "g2CurrencyStatus": "PASS",
+      "heldBagDrawdownBps": 0,
+      "heldBagMtmStatus": "VERIFIED",
+      "verifiedHeldUnrealizedPnlUsd": 0,
+      "unpricedHeldCostUsd": 0,
+      "measuredHoldSec": 1800
     },
     {
       "walletAddress": "3AWDTDGZiW8joyfA52LKL7GUWLoKBCBUBLUE5JoWgBCu",
@@ -224,7 +290,18 @@
       "funderAddress": null,
       "rootFunderAddress": null,
       "funderClusterId": "wallet:3AWDTDGZiW8joyfA52LKL7GUWLoKBCBUBLUE5JoWgBCu",
-      "sourceTokenSymbol": "TRUMP"
+      "sourceTokenSymbol": "TRUMP",
+      "epistemicVerdict": "ACTIVE_VERIFIED",
+      "ledgerCoverageBps": 8801,
+      "top1ConcentrationBps": 1500,
+      "recentClosedLots14d": 4,
+      "g2CurrencyPass": true,
+      "g2CurrencyStatus": "PASS",
+      "heldBagDrawdownBps": 0,
+      "heldBagMtmStatus": "VERIFIED",
+      "verifiedHeldUnrealizedPnlUsd": 0,
+      "unpricedHeldCostUsd": 0,
+      "measuredHoldSec": 1800
     },
     {
       "walletAddress": "GiQtBSJ8utNu9qQ9seCUD6bye5AUH4sesSBP9hEHZFVx",
@@ -911,7 +988,9 @@
         "EZopeJNmE6WQSnfRyQaxJ29psZP1KBv2WWqQzNbPZnTr",
         "5Fc7o7MexBkAxw5QgiAe1fsjo8NM2UaYJzcuA3QpwRJz"
       ],
-      "updatedAt": "2026-12-07T17:22:22.734Z"
+      "updatedAt": "2026-12-07T17:22:22.734Z",
+      "minArrivalVolumeCentsSeen": 100000,
+      "lastEntryAt": 1796660732
     },
     {
       "formationKey": "seed:pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn:2",
@@ -944,7 +1023,9 @@
         "EZopeJNmE6WQSnfRyQaxJ29psZP1KBv2WWqQzNbPZnTr",
         "5Fc7o7MexBkAxw5QgiAe1fsjo8NM2UaYJzcuA3QpwRJz"
       ],
-      "updatedAt": "2026-12-07T17:22:22.734Z"
+      "updatedAt": "2026-12-07T17:22:22.734Z",
+      "minArrivalVolumeCentsSeen": 100000,
+      "lastEntryAt": 1796661332
     },
     {
       "formationKey": "seed:JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN:3",
@@ -977,7 +1058,9 @@
         "EZopeJNmE6WQSnfRyQaxJ29psZP1KBv2WWqQzNbPZnTr",
         "5Fc7o7MexBkAxw5QgiAe1fsjo8NM2UaYJzcuA3QpwRJz"
       ],
-      "updatedAt": "2026-12-07T17:22:22.734Z"
+      "updatedAt": "2026-12-07T17:22:22.734Z",
+      "minArrivalVolumeCentsSeen": 100000,
+      "lastEntryAt": 1796661932
     }
   ],
   "proofWall": [

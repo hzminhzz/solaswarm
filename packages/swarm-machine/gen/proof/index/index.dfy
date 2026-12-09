@@ -10,9 +10,9 @@ datatype SmartWallet = SmartWallet(decidedTokens: int, realizedPnlCents: int, pr
 
 datatype LiquidityGate = LiquidityGate(poolReserveCents: int, roundTripImpactBps: int, blockingToken2022Flags: int, entryPriceMicroUsd: int, signalHash: int)
 
-datatype SwarmFormation = SwarmFormation(phase: SwarmPhase, direction: SwarmDirection, observedArrivals: int, independentClusters: int, sybilFlags: int, wallet1Hash: int, wallet2Hash: int, cluster1Hash: int, cluster2Hash: int, lastWalletHash: int, lastClusterHash: int, minDecidedTokensSeen: int, minRealizedPnlCentsSeen: int, minProfitFactorBpsSeen: int, maxAnomalousBpsSeen: int, firstEntryAt: int, windowSec: int, poolReserveCents: int, roundTripImpactBps: int, blockingToken2022Flags: int, entryPriceMicroUsd: int, confirmedAt: int, signalHash: int, proofWallIndex: int, proofWallCount: int, outcomeReturnBps: int, outcomeRecorded: bool, clock: int)
+datatype SwarmFormation = SwarmFormation(phase: SwarmPhase, direction: SwarmDirection, observedArrivals: int, independentClusters: int, sybilFlags: int, wallet1Hash: int, wallet2Hash: int, cluster1Hash: int, cluster2Hash: int, lastWalletHash: int, lastClusterHash: int, minDecidedTokensSeen: int, minRealizedPnlCentsSeen: int, minProfitFactorBpsSeen: int, maxAnomalousBpsSeen: int, minArrivalVolumeCentsSeen: int, firstEntryAt: int, lastEntryAt: int, windowSec: int, poolReserveCents: int, roundTripImpactBps: int, blockingToken2022Flags: int, entryPriceMicroUsd: int, confirmedAt: int, signalHash: int, proofWallIndex: int, proofWallCount: int, outcomeReturnBps: int, outcomeRecorded: bool, clock: int)
 
-datatype Event = openWatch(wallet: SmartWallet, dir: SwarmDirection, now: int) | recordQualifiedEntry(wallet: SmartWallet, now: int) | flagSybilCluster(now: int) | promoteSwarm(gate: LiquidityGate, now: int) | invalidateSwarm(now: int) | closeSwarmOutcome(outcomeReturnBps: int, now: int) | haltSwarm(outcomeReturnBps: int, now: int)
+datatype Event = openWatch(wallet: SmartWallet, dir: SwarmDirection, arrivalVolumeCents: int, tradeTs: int, now: int) | recordQualifiedEntry(wallet: SmartWallet, arrivalVolumeCents: int, tradeTs: int, now: int) | flagSybilCluster(now: int) | promoteSwarm(gate: LiquidityGate, now: int) | invalidateSwarm(now: int) | closeSwarmOutcome(outcomeReturnBps: int, now: int) | haltSwarm(outcomeReturnBps: int, now: int)
 
 function inv(current: SwarmFormation): bool
 {
@@ -31,17 +31,17 @@ function validLiquidityGate(g: LiquidityGate): bool
 
 function alwaysQuietClean(s: SwarmFormation): bool
 {
-  (((((((((((((!(s.phase.Quiet?) || (s.independentClusters == 0)) && (!(s.phase.Quiet?) || (s.sybilFlags == 0))) && (!(s.phase.Quiet?) || (s.wallet1Hash == 0))) && (!(s.phase.Quiet?) || (s.wallet2Hash == 0))) && (!(s.phase.Quiet?) || (s.cluster1Hash == 0))) && (!(s.phase.Quiet?) || (s.cluster2Hash == 0))) && (!(s.phase.Quiet?) || (s.lastWalletHash == 0))) && (!(s.phase.Quiet?) || (s.lastClusterHash == 0))) && (!(s.phase.Quiet?) || (s.firstEntryAt == 0))) && (!(s.phase.Quiet?) || (s.minDecidedTokensSeen == 0))) && (!(s.phase.Quiet?) || (s.minRealizedPnlCentsSeen == 0))) && (!(s.phase.Quiet?) || (s.minProfitFactorBpsSeen == 0))) && (!(s.phase.Quiet?) || (s.maxAnomalousBpsSeen == 0)))
+  ((((((((((((((((!(s.phase.Quiet?) || (s.independentClusters == 0)) && (!(s.phase.Quiet?) || (s.sybilFlags == 0))) && (!(s.phase.Quiet?) || (s.wallet1Hash == 0))) && (!(s.phase.Quiet?) || (s.wallet2Hash == 0))) && (!(s.phase.Quiet?) || (s.cluster1Hash == 0))) && (!(s.phase.Quiet?) || (s.cluster2Hash == 0))) && (!(s.phase.Quiet?) || (s.lastWalletHash == 0))) && (!(s.phase.Quiet?) || (s.lastClusterHash == 0))) && (!(s.phase.Quiet?) || (s.firstEntryAt == 0))) && (!(s.phase.Quiet?) || (s.lastEntryAt == 0))) && (!(s.phase.Quiet?) || (s.minDecidedTokensSeen == 0))) && (!(s.phase.Quiet?) || (s.minRealizedPnlCentsSeen == 0))) && (!(s.phase.Quiet?) || (s.minProfitFactorBpsSeen == 0))) && (!(s.phase.Quiet?) || (s.maxAnomalousBpsSeen == 0))) && (!(s.phase.Quiet?) || (s.minArrivalVolumeCentsSeen == 0))) && (!(s.phase.Quiet?) || (s.clock == 0)))
 }
 
 function alwaysPnLGatedWallets(s: SwarmFormation): bool
 {
-  ((((((!((!s.phase.Quiet?)) || (s.minDecidedTokensSeen >= minDecidedTokens)) && (!((!s.phase.Quiet?)) || (s.minRealizedPnlCentsSeen >= minRealizedPnlCents))) && (!((!s.phase.Quiet?)) || (s.minProfitFactorBpsSeen >= minProfitFactorBps))) && (!((!s.phase.Quiet?)) || ((s.maxAnomalousBpsSeen >= 0) && (s.maxAnomalousBpsSeen <= maxAnomalousBps)))) && (!((!s.phase.Quiet?)) || ((s.lastWalletHash >= 1) && (s.lastWalletHash <= maxHash)))) && (!((!s.phase.Quiet?)) || ((s.lastClusterHash >= 1) && (s.lastClusterHash <= maxHash))))
+  (((((((!((!s.phase.Quiet?)) || (s.minDecidedTokensSeen >= minDecidedTokens)) && (!((!s.phase.Quiet?)) || (s.minRealizedPnlCentsSeen >= minRealizedPnlCents))) && (!((!s.phase.Quiet?)) || (s.minProfitFactorBpsSeen >= minProfitFactorBps))) && (!((!s.phase.Quiet?)) || ((s.maxAnomalousBpsSeen >= 0) && (s.maxAnomalousBpsSeen <= maxAnomalousBps)))) && (!((!s.phase.Quiet?)) || (s.minArrivalVolumeCentsSeen >= minArrivalVolumeCents))) && (!((!s.phase.Quiet?)) || ((s.lastWalletHash >= 1) && (s.lastWalletHash <= maxHash)))) && (!((!s.phase.Quiet?)) || ((s.lastClusterHash >= 1) && (s.lastClusterHash <= maxHash))))
 }
 
 function alwaysClusterCountersConsistent(s: SwarmFormation): bool
 {
-  (((((((((((((s.independentClusters >= 0) && (s.independentClusters <= minClusters)) && (s.sybilFlags >= 0)) && (s.observedArrivals == (s.independentClusters + s.sybilFlags))) && (!((!s.phase.Quiet?)) || (s.independentClusters >= 1))) && (!((s.independentClusters >= 1)) || ((((s.wallet1Hash >= 1) && (s.wallet1Hash <= maxHash)) && (s.cluster1Hash >= 1)) && (s.cluster1Hash <= maxHash)))) && (!((s.independentClusters == 1)) || ((((s.wallet2Hash == 0) && (s.cluster2Hash == 0)) && (s.lastWalletHash == s.wallet1Hash)) && (s.lastClusterHash == s.cluster1Hash)))) && (!((s.independentClusters == 2)) || ((s.lastWalletHash == s.wallet2Hash) && (s.lastClusterHash == s.cluster2Hash)))) && (!((s.independentClusters >= 2)) || ((((((s.wallet2Hash >= 1) && (s.wallet2Hash <= maxHash)) && (s.cluster2Hash >= 1)) && (s.cluster2Hash <= maxHash)) && (s.wallet1Hash != s.wallet2Hash)) && (s.cluster1Hash != s.cluster2Hash)))) && (!((s.independentClusters >= 3)) || ((((s.lastWalletHash != s.wallet1Hash) && (s.lastWalletHash != s.wallet2Hash)) && (s.lastClusterHash != s.cluster1Hash)) && (s.lastClusterHash != s.cluster2Hash)))) && (!((s.phase.Confirmed? || s.phase.Exhausted?)) || (s.independentClusters >= minClusters))) && (!((s.phase.Confirmed? || s.phase.Exhausted?)) || (s.sybilFlags == 0))) && (!((s.phase.Invalidated? && (s.proofWallIndex > 0))) || ((s.independentClusters >= minClusters) && (s.sybilFlags == 0))))
+  ((((((((((((s.independentClusters >= 0) && (s.independentClusters <= minClusters)) && (s.sybilFlags >= 0)) && (s.observedArrivals == (s.independentClusters + s.sybilFlags))) && (!((!s.phase.Quiet?)) || (s.independentClusters >= 1))) && (!((s.independentClusters >= 1)) || ((((s.wallet1Hash >= 1) && (s.wallet1Hash <= maxHash)) && (s.cluster1Hash >= 1)) && (s.cluster1Hash <= maxHash)))) && (!((s.independentClusters == 1)) || ((((s.wallet2Hash == 0) && (s.cluster2Hash == 0)) && (s.lastWalletHash == s.wallet1Hash)) && (s.lastClusterHash == s.cluster1Hash)))) && (!((s.independentClusters == 2)) || ((s.lastWalletHash == s.wallet2Hash) && (s.lastClusterHash == s.cluster2Hash)))) && (!((s.independentClusters >= 2)) || ((((((s.wallet2Hash >= 1) && (s.wallet2Hash <= maxHash)) && (s.cluster2Hash >= 1)) && (s.cluster2Hash <= maxHash)) && (s.wallet1Hash != s.wallet2Hash)) && (s.cluster1Hash != s.cluster2Hash)))) && (!((s.independentClusters >= 3)) || ((((s.lastWalletHash != s.wallet1Hash) && (s.lastWalletHash != s.wallet2Hash)) && (s.lastClusterHash != s.cluster1Hash)) && (s.lastClusterHash != s.cluster2Hash)))) && (!((s.phase.Confirmed? || s.phase.Exhausted?)) || (s.independentClusters >= minClusters))) && (!((s.phase.Invalidated? && (s.proofWallIndex > 0))) || (s.independentClusters >= minClusters)))
 }
 
 function alwaysProofWallIndexConsistent(s: SwarmFormation): bool
@@ -61,7 +61,7 @@ function alwaysOutcomeConsistency(s: SwarmFormation): bool
 
 function alwaysClockAndWindowValid(s: SwarmFormation): bool
 {
-  (((((s.clock >= 0) && (s.windowSec >= minWindowSec)) && (s.windowSec <= maxWindowSec)) && (!((!s.phase.Quiet?)) || ((s.firstEntryAt >= 0) && (s.firstEntryAt <= s.clock)))) && (!((s.proofWallIndex > 0)) || (s.confirmedAt <= s.clock)))
+  ((((s.windowSec >= minWindowSec) && (s.windowSec <= maxWindowSec)) && (!((!s.phase.Quiet?)) || (((s.firstEntryAt >= 1) && (s.firstEntryAt <= s.lastEntryAt)) && (s.lastEntryAt <= s.clock)))) && (!((s.proofWallIndex > 0)) || (s.confirmedAt <= s.clock)))
 }
 
 function stepClockMonotonic(before: SwarmFormation, after: SwarmFormation): bool
@@ -79,55 +79,56 @@ function stepProofWallWriteOnce(before: SwarmFormation, after: SwarmFormation): 
   ((((((after.proofWallCount >= before.proofWallCount) && (!((before.proofWallIndex > 0)) || (after.proofWallIndex == before.proofWallIndex))) && (!((before.proofWallIndex > 0)) || (after.entryPriceMicroUsd == before.entryPriceMicroUsd))) && (!((before.proofWallIndex > 0)) || (after.confirmedAt == before.confirmedAt))) && (!((before.proofWallIndex > 0)) || (after.signalHash == before.signalHash))) && (!((before.proofWallIndex > 0)) || (after.direction == before.direction)))
 }
 
-function canOpenWatch(s: SwarmFormation, wallet: SmartWallet, now: int): bool
+function canOpenWatch(s: SwarmFormation, wallet: SmartWallet, arrivalVolumeCents: int, tradeTs: int, now: int): bool
 {
-  ((s.phase.Quiet? && validSmartWallet(wallet)) && (now >= s.clock))
+  (((((s.phase.Quiet? && validSmartWallet(wallet)) && (arrivalVolumeCents >= minArrivalVolumeCents)) && (tradeTs >= 1)) && (tradeTs <= now)) && ((now - tradeTs) <= s.windowSec))
 }
 
-function openWatch(s: SwarmFormation, wallet: SmartWallet, dir: SwarmDirection, now: int): SwarmFormation
+function openWatch(s: SwarmFormation, wallet: SmartWallet, dir: SwarmDirection, arrivalVolumeCents: int, tradeTs: int, now: int): SwarmFormation
 {
-  s.(phase := Watching, direction := dir, observedArrivals := 1, independentClusters := 1, sybilFlags := 0, wallet1Hash := wallet.walletHash, wallet2Hash := 0, cluster1Hash := wallet.funderClusterHash, cluster2Hash := 0, lastWalletHash := wallet.walletHash, lastClusterHash := wallet.funderClusterHash, minDecidedTokensSeen := wallet.decidedTokens, minRealizedPnlCentsSeen := wallet.realizedPnlCents, minProfitFactorBpsSeen := wallet.profitFactorBps, maxAnomalousBpsSeen := wallet.anomalousBps, firstEntryAt := now, clock := now)
+  s.(phase := Watching, direction := dir, observedArrivals := 1, independentClusters := 1, sybilFlags := 0, wallet1Hash := wallet.walletHash, wallet2Hash := 0, cluster1Hash := wallet.funderClusterHash, cluster2Hash := 0, lastWalletHash := wallet.walletHash, lastClusterHash := wallet.funderClusterHash, minDecidedTokensSeen := wallet.decidedTokens, minRealizedPnlCentsSeen := wallet.realizedPnlCents, minProfitFactorBpsSeen := wallet.profitFactorBps, maxAnomalousBpsSeen := wallet.anomalousBps, minArrivalVolumeCentsSeen := arrivalVolumeCents, firstEntryAt := tradeTs, lastEntryAt := tradeTs, clock := now)
 }
 
-lemma openWatch_ensures(s: SwarmFormation, wallet: SmartWallet, dir: SwarmDirection, now: int)
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> alwaysQuietClean(openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> alwaysPnLGatedWallets(openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> alwaysClusterCountersConsistent(openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> alwaysProofWallIndexConsistent(openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> alwaysProofWallLiquidityAndToken2022(openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> alwaysOutcomeConsistency(openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> alwaysClockAndWindowValid(openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> stepClockMonotonic(s, openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> stepTerminalImmutable(s, openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> stepProofWallWriteOnce(s, openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> stepEntryRules(s, "openWatch", openWatch(s, wallet, dir, now)))
-  ensures (inv(s) ==> canOpenWatch(s, wallet, now) ==> stepPromoteWritesProofWall(s, "openWatch", openWatch(s, wallet, dir, now)))
+lemma openWatch_ensures(s: SwarmFormation, wallet: SmartWallet, dir: SwarmDirection, arrivalVolumeCents: int, tradeTs: int, now: int)
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysQuietClean(openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysPnLGatedWallets(openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysClusterCountersConsistent(openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysProofWallIndexConsistent(openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysProofWallLiquidityAndToken2022(openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysOutcomeConsistency(openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysClockAndWindowValid(openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepClockMonotonic(s, openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepTerminalImmutable(s, openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepProofWallWriteOnce(s, openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepEntryRules(s, "openWatch", openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canOpenWatch(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepPromoteWritesProofWall(s, "openWatch", openWatch(s, wallet, dir, arrivalVolumeCents, tradeTs, now)))
 {
 }
 
-function canRecordQualifiedEntry(s: SwarmFormation, wallet: SmartWallet, now: int): bool
+function canRecordQualifiedEntry(s: SwarmFormation, wallet: SmartWallet, arrivalVolumeCents: int, tradeTs: int, now: int): bool
 {
-  ((((((((s.phase.Watching? && (s.independentClusters < minClusters)) && validSmartWallet(wallet)) && (wallet.walletHash != s.wallet1Hash)) && (wallet.walletHash != s.wallet2Hash)) && (wallet.funderClusterHash != s.cluster1Hash)) && (wallet.funderClusterHash != s.cluster2Hash)) && (now >= s.clock)) && ((now - s.firstEntryAt) <= s.windowSec))
+  var local_0 := (if (tradeTs < s.firstEntryAt) then tradeTs else s.firstEntryAt);
+  (((((((((((s.phase.Watching? && (s.independentClusters < minClusters)) && validSmartWallet(wallet)) && (arrivalVolumeCents >= minArrivalVolumeCents)) && (wallet.walletHash != s.wallet1Hash)) && (wallet.walletHash != s.wallet2Hash)) && (wallet.funderClusterHash != s.cluster1Hash)) && (wallet.funderClusterHash != s.cluster2Hash)) && (tradeTs >= 1)) && (tradeTs <= now)) && (now >= s.clock)) && ((now - local_0) <= s.windowSec))
 }
 
-function recordQualifiedEntry(s: SwarmFormation, wallet: SmartWallet, now: int): SwarmFormation
+function recordQualifiedEntry(s: SwarmFormation, wallet: SmartWallet, arrivalVolumeCents: int, tradeTs: int, now: int): SwarmFormation
 {
-  s.(observedArrivals := (s.observedArrivals + 1), independentClusters := (s.independentClusters + 1), wallet2Hash := (if (s.independentClusters == 1) then wallet.walletHash else s.wallet2Hash), cluster2Hash := (if (s.independentClusters == 1) then wallet.funderClusterHash else s.cluster2Hash), lastWalletHash := wallet.walletHash, lastClusterHash := wallet.funderClusterHash, minDecidedTokensSeen := (if (wallet.decidedTokens < s.minDecidedTokensSeen) then wallet.decidedTokens else s.minDecidedTokensSeen), minRealizedPnlCentsSeen := (if (wallet.realizedPnlCents < s.minRealizedPnlCentsSeen) then wallet.realizedPnlCents else s.minRealizedPnlCentsSeen), minProfitFactorBpsSeen := (if (wallet.profitFactorBps < s.minProfitFactorBpsSeen) then wallet.profitFactorBps else s.minProfitFactorBpsSeen), maxAnomalousBpsSeen := (if (wallet.anomalousBps > s.maxAnomalousBpsSeen) then wallet.anomalousBps else s.maxAnomalousBpsSeen), clock := now)
+  s.(observedArrivals := (s.observedArrivals + 1), independentClusters := (s.independentClusters + 1), wallet2Hash := (if (s.independentClusters == 1) then wallet.walletHash else s.wallet2Hash), cluster2Hash := (if (s.independentClusters == 1) then wallet.funderClusterHash else s.cluster2Hash), lastWalletHash := wallet.walletHash, lastClusterHash := wallet.funderClusterHash, minDecidedTokensSeen := (if (wallet.decidedTokens < s.minDecidedTokensSeen) then wallet.decidedTokens else s.minDecidedTokensSeen), minRealizedPnlCentsSeen := (if (wallet.realizedPnlCents < s.minRealizedPnlCentsSeen) then wallet.realizedPnlCents else s.minRealizedPnlCentsSeen), minProfitFactorBpsSeen := (if (wallet.profitFactorBps < s.minProfitFactorBpsSeen) then wallet.profitFactorBps else s.minProfitFactorBpsSeen), maxAnomalousBpsSeen := (if (wallet.anomalousBps > s.maxAnomalousBpsSeen) then wallet.anomalousBps else s.maxAnomalousBpsSeen), minArrivalVolumeCentsSeen := (if (arrivalVolumeCents < s.minArrivalVolumeCentsSeen) then arrivalVolumeCents else s.minArrivalVolumeCentsSeen), firstEntryAt := (if (tradeTs < s.firstEntryAt) then tradeTs else s.firstEntryAt), lastEntryAt := (if (tradeTs > s.lastEntryAt) then tradeTs else s.lastEntryAt), clock := now)
 }
 
-lemma recordQualifiedEntry_ensures(s: SwarmFormation, wallet: SmartWallet, now: int)
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> alwaysQuietClean(recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> alwaysPnLGatedWallets(recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> alwaysClusterCountersConsistent(recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> alwaysProofWallIndexConsistent(recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> alwaysProofWallLiquidityAndToken2022(recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> alwaysOutcomeConsistency(recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> alwaysClockAndWindowValid(recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> stepClockMonotonic(s, recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> stepTerminalImmutable(s, recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> stepProofWallWriteOnce(s, recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> stepEntryRules(s, "recordQualifiedEntry", recordQualifiedEntry(s, wallet, now)))
-  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, now) ==> stepPromoteWritesProofWall(s, "recordQualifiedEntry", recordQualifiedEntry(s, wallet, now)))
+lemma recordQualifiedEntry_ensures(s: SwarmFormation, wallet: SmartWallet, arrivalVolumeCents: int, tradeTs: int, now: int)
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysQuietClean(recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysPnLGatedWallets(recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysClusterCountersConsistent(recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysProofWallIndexConsistent(recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysProofWallLiquidityAndToken2022(recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysOutcomeConsistency(recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> alwaysClockAndWindowValid(recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepClockMonotonic(s, recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepTerminalImmutable(s, recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepProofWallWriteOnce(s, recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepEntryRules(s, "recordQualifiedEntry", recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
+  ensures (inv(s) ==> canRecordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now) ==> stepPromoteWritesProofWall(s, "recordQualifiedEntry", recordQualifiedEntry(s, wallet, arrivalVolumeCents, tradeTs, now)))
 {
 }
 
@@ -159,7 +160,7 @@ lemma flagSybilCluster_ensures(s: SwarmFormation, now: int)
 
 function stepEntryRules(before: SwarmFormation, via: string, after: SwarmFormation): bool
 {
-  ((((((((((!((via == "recordQualifiedEntry")) || (after.lastWalletHash != before.lastWalletHash)) && (!((via == "recordQualifiedEntry")) || (after.lastClusterHash != before.lastClusterHash))) && (!((via == "recordQualifiedEntry")) || (after.lastWalletHash != before.wallet1Hash))) && (!((via == "recordQualifiedEntry")) || (after.lastWalletHash != before.wallet2Hash))) && (!((via == "recordQualifiedEntry")) || (after.lastClusterHash != before.cluster1Hash))) && (!((via == "recordQualifiedEntry")) || (after.lastClusterHash != before.cluster2Hash))) && (!((via == "recordQualifiedEntry")) || (after.wallet1Hash == before.wallet1Hash))) && (!((via == "recordQualifiedEntry")) || (after.cluster1Hash == before.cluster1Hash))) && (!((via == "recordQualifiedEntry")) || ((after.clock - after.firstEntryAt) <= after.windowSec))) && (!((via == "flagSybilCluster")) || (after.independentClusters == before.independentClusters)))
+  ((((((((((((!((via == "openWatch")) || ((after.clock - after.firstEntryAt) <= after.windowSec)) && (!((via == "recordQualifiedEntry")) || (after.lastWalletHash != before.lastWalletHash))) && (!((via == "recordQualifiedEntry")) || (after.lastClusterHash != before.lastClusterHash))) && (!((via == "recordQualifiedEntry")) || (after.lastWalletHash != before.wallet1Hash))) && (!((via == "recordQualifiedEntry")) || (after.lastWalletHash != before.wallet2Hash))) && (!((via == "recordQualifiedEntry")) || (after.lastClusterHash != before.cluster1Hash))) && (!((via == "recordQualifiedEntry")) || (after.lastClusterHash != before.cluster2Hash))) && (!((via == "recordQualifiedEntry")) || (after.wallet1Hash == before.wallet1Hash))) && (!((via == "recordQualifiedEntry")) || (after.cluster1Hash == before.cluster1Hash))) && (!((via == "recordQualifiedEntry")) || (after.firstEntryAt <= before.firstEntryAt))) && (!((via == "recordQualifiedEntry")) || ((after.clock - after.firstEntryAt) <= after.windowSec))) && (!((via == "flagSybilCluster")) || (after.independentClusters == before.independentClusters)))
 }
 
 function sometimesWatching(s: SwarmFormation): bool
@@ -172,9 +173,14 @@ function sometimesSybilFlagged(s: SwarmFormation): bool
   (s.phase.Watching? && (s.sybilFlags >= 1))
 }
 
+function sometimesOutOfOrderArrivalAccepted(s: SwarmFormation): bool
+{
+  ((s.phase.Watching? && (s.independentClusters == 2)) && (s.firstEntryAt < s.clock))
+}
+
 function canPromoteSwarm(s: SwarmFormation, gate: LiquidityGate, now: int): bool
 {
-  (((((s.phase.Watching? && (s.independentClusters >= minClusters)) && (s.sybilFlags == 0)) && validLiquidityGate(gate)) && (now >= s.clock)) && ((now - s.firstEntryAt) <= s.windowSec))
+  ((((s.phase.Watching? && (s.independentClusters >= minClusters)) && validLiquidityGate(gate)) && (now >= s.clock)) && ((now - s.firstEntryAt) <= s.windowSec))
 }
 
 function promoteSwarm(s: SwarmFormation, gate: LiquidityGate, now: int): SwarmFormation
@@ -206,6 +212,11 @@ function stepPromoteWritesProofWall(before: SwarmFormation, via: string, after: 
 function sometimesConfirmed(s: SwarmFormation): bool
 {
   ((s.phase.Confirmed? && (s.proofWallIndex == 1)) && (s.independentClusters >= minClusters))
+}
+
+function sometimesConfirmedDespiteSybilNoise(s: SwarmFormation): bool
+{
+  (((s.phase.Confirmed? && (s.proofWallIndex == 1)) && (s.independentClusters >= minClusters)) && (s.sybilFlags >= 1))
 }
 
 function canInvalidateSwarm(s: SwarmFormation, now: int): bool
@@ -304,10 +315,10 @@ function sometimesHaltedAfterConfirm(s: SwarmFormation): bool
 function enabled(current: SwarmFormation, event: Event): bool
 {
   match event {
-    case openWatch(i_event_wallet, i_event_dir, i_event_now) =>
-      canOpenWatch(current, i_event_wallet, i_event_now)
-    case recordQualifiedEntry(i_event_wallet, i_event_now) =>
-      canRecordQualifiedEntry(current, i_event_wallet, i_event_now)
+    case openWatch(i_event_wallet, i_event_dir, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now) =>
+      canOpenWatch(current, i_event_wallet, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now)
+    case recordQualifiedEntry(i_event_wallet, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now) =>
+      canRecordQualifiedEntry(current, i_event_wallet, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now)
     case flagSybilCluster(i_event_now) =>
       canFlagSybilCluster(current, i_event_now)
     case promoteSwarm(i_event_gate, i_event_now) =>
@@ -325,14 +336,14 @@ function step(current: SwarmFormation, event: Event): SwarmFormation
   requires inv(current)
 {
   match event {
-    case openWatch(i_event_wallet, i_event_dir, i_event_now) =>
-      if canOpenWatch(current, i_event_wallet, i_event_now) then
-        openWatch(current, i_event_wallet, i_event_dir, i_event_now)
+    case openWatch(i_event_wallet, i_event_dir, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now) =>
+      if canOpenWatch(current, i_event_wallet, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now) then
+        openWatch(current, i_event_wallet, i_event_dir, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now)
       else
         current
-    case recordQualifiedEntry(i_event_wallet, i_event_now) =>
-      if canRecordQualifiedEntry(current, i_event_wallet, i_event_now) then
-        recordQualifiedEntry(current, i_event_wallet, i_event_now)
+    case recordQualifiedEntry(i_event_wallet, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now) =>
+      if canRecordQualifiedEntry(current, i_event_wallet, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now) then
+        recordQualifiedEntry(current, i_event_wallet, i_event_arrivalVolumeCents, i_event_tradeTs, i_event_now)
       else
         current
     case flagSybilCluster(i_event_now) =>
@@ -370,8 +381,8 @@ lemma step_ensures(current: SwarmFormation, event: Event)
   hide *;
   reveal step, inv;
   match event {
-    case openWatch(i_wallet, i_dir, i_now) => openWatch_ensures(current, i_wallet, i_dir, i_now);
-    case recordQualifiedEntry(i_wallet, i_now) => recordQualifiedEntry_ensures(current, i_wallet, i_now);
+    case openWatch(i_wallet, i_dir, i_arrivalVolumeCents, i_tradeTs, i_now) => openWatch_ensures(current, i_wallet, i_dir, i_arrivalVolumeCents, i_tradeTs, i_now);
+    case recordQualifiedEntry(i_wallet, i_arrivalVolumeCents, i_tradeTs, i_now) => recordQualifiedEntry_ensures(current, i_wallet, i_arrivalVolumeCents, i_tradeTs, i_now);
     case flagSybilCluster(i_now) => flagSybilCluster_ensures(current, i_now);
     case promoteSwarm(i_gate, i_now) => promoteSwarm_ensures(current, i_gate, i_now);
     case invalidateSwarm(i_now) => invalidateSwarm_ensures(current, i_now);
@@ -420,6 +431,8 @@ const minRecentClosedLots14d: int := 1
 
 const maxHeldBagDrawdownBps: int := 5000
 
+const minArrivalVolumeCents: int := 100000
+
 const minClusters: int := 3
 
 const minWindowSec: int := 300
@@ -438,7 +451,7 @@ const minOutcomeReturnBps: int := -10000
 
 const maxOutcomeReturnBps: int := 1000000
 
-const initial: SwarmFormation := SwarmFormation(Quiet, Accumulation, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, defaultWindowSec, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0)
+const initial: SwarmFormation := SwarmFormation(Quiet, Accumulation, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, defaultWindowSec, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0)
 
 const walletA: SmartWallet := SmartWallet(25, 18500000, 21000, 150, false, 3600, 8, 101, 201, ActiveVerified, 9200, 1800, 4, true, 1200)
 

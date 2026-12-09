@@ -5,6 +5,7 @@ import {
   buildValidatedLiquidityGate,
   buildValidatedSmartWallet,
   maxOutcomeReturnBps,
+  minArrivalVolumeCents,
   minLedgerCoverageBps,
   minOutcomeReturnBps,
   minRecentClosedLots14d,
@@ -752,17 +753,28 @@ const program = Effect.gen(function* () {
 
   const baseNow = 1_765_000_000;
   const formationKey = `crucible:${selectedPool.baseTokenMint}`;
-  yield* store.recordWalletArrival(formationKey, validSwarmWallets[0]!, "Accumulation", baseNow);
+  yield* store.recordWalletArrival(
+    formationKey,
+    validSwarmWallets[0]!,
+    "Accumulation",
+    minArrivalVolumeCents,
+    baseNow,
+    baseNow,
+  );
   yield* store.recordWalletArrival(
     formationKey,
     validSwarmWallets[1]!,
     "Accumulation",
+    minArrivalVolumeCents,
+    baseNow + 45,
     baseNow + 45,
   );
   yield* store.recordWalletArrival(
     formationKey,
     validSwarmWallets[2]!,
     "Accumulation",
+    minArrivalVolumeCents,
+    baseNow + 90,
     baseNow + 90,
   );
   const promoted = yield* store.promoteSwarmWithReceipt(
@@ -812,23 +824,36 @@ const program = Effect.gen(function* () {
     g2CurrencyPass: true,
     heldBagDrawdownBps: 1000,
   });
-  yield* store.recordWalletArrival(sybilFormationKey, sybilRoot, "Accumulation", baseNow);
+  yield* store.recordWalletArrival(
+    sybilFormationKey,
+    sybilRoot,
+    "Accumulation",
+    minArrivalVolumeCents,
+    baseNow,
+    baseNow,
+  );
   const sybilSecond = yield* store.recordWalletArrival(
     sybilFormationKey,
     sybilClone,
     "Accumulation",
+    minArrivalVolumeCents,
+    baseNow + 30,
     baseNow + 30,
   );
   yield* store.recordWalletArrival(
     sybilFormationKey,
     validSwarmWallets[1]!,
     "Accumulation",
+    minArrivalVolumeCents,
+    baseNow + 60,
     baseNow + 60,
   );
   yield* store.recordWalletArrival(
     sybilFormationKey,
     validSwarmWallets[2]!,
     "Accumulation",
+    minArrivalVolumeCents,
+    baseNow + 90,
     baseNow + 90,
   );
   const sybilPromoteExit = yield* Effect.exit(

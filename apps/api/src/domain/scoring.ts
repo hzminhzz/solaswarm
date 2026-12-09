@@ -286,6 +286,9 @@ export const KNOWN_SOLANA_CEX_ADDRESSES: ReadonlySet<string> = new Set([
   "5VCwKtCXgCJ6kit5FybXjvriW3xELsFDhYrPSqtJNmcD",
   // Bybit
   "AC5RDfQFmDS1deWZos921JfqscXdByf8BKHs5ACWjtW2",
+  "iGdFcQoyR2MwbXMHQskhmNsqddZ6rinsipHc4TNSdwu", // Bybit Hot Wallet
+  // Jupiter Gasless Relayer
+  "gasTzr94Pmp4Gf8vknQnqxeYxdgwFjbgdJa4msYRpnB",
   // Kraken
   "FWznbcNXWQuHTawe9RxvQ2LdCENssh12dsznf4RiouN5",
   // KuCoin
@@ -1247,7 +1250,11 @@ export function clusterWalletsByFunder(
         sharedCexFunder: false,
       };
     }
-    if (isCexEntity(effectiveFunder) || isCexEntity(entry.funderAddress)) {
+    if (
+      entry.isDynamicHub === true ||
+      isCexEntity(effectiveFunder) ||
+      isCexEntity(entry.funderAddress)
+    ) {
       return {
         effectiveFunder: null as string | null,
         sharedCexFunder: true,

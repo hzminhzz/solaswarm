@@ -216,6 +216,9 @@ export interface ProofWallResponse {
     readonly hitCount: number;
     readonly hitRate: number | null;
     readonly medianReturnBps: number | null;
+    readonly liveCount?: number;
+    readonly seedCount?: number;
+    readonly kpiOrigin?: "live" | "seed";
     readonly formalGuarantee: {
       readonly engine: "Vibestack 0.4.0 (Quint + Dafny)";
       readonly dafnyObligationsProved: number;

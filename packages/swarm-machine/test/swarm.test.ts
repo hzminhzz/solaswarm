@@ -14,6 +14,7 @@ import {
   maxTop1ConcentrationBps,
   maxTradesPerDay,
   maxWindowSec,
+  minArrivalVolumeCents,
   minAvgHoldSec,
   minDecidedTokens,
   minLedgerCoverageBps,
@@ -405,6 +406,8 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
             type: "openWatch",
             wallet: badWallet,
             dir: "Accumulation",
+            arrivalVolumeCents: 250000,
+            tradeTs: 100,
             now: 100,
           }),
         );
@@ -442,17 +445,33 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
       expect(validSmartWallet(w1)).toBe(true);
       expect(sybilOfW1.funderClusterHash).toBe(w1.funderClusterHash);
 
-      const opened = yield* store.recordWalletArrival("token-watch", w1, "Accumulation", 100);
+      const opened = yield* store.recordWalletArrival(
+        "token-watch",
+        w1,
+        "Accumulation",
+        250000,
+        100,
+        100,
+      );
       expect(opened.kind).toBe("opened");
       expect(opened.state.phase).toBe("Watching");
       expect(opened.state.independentClusters).toBe(1);
+      expect(opened.state.minArrivalVolumeCentsSeen).toBe(250000);
       expect(opened.state.wallet1Hash).toBe(w1.walletHash);
       expect(opened.state.cluster1Hash).toBe(w1.funderClusterHash);
 
-      const second = yield* store.recordWalletArrival("token-watch", w2, "Accumulation", 140);
+      const second = yield* store.recordWalletArrival(
+        "token-watch",
+        w2,
+        "Accumulation",
+        150000,
+        140,
+        140,
+      );
       expect(second.kind).toBe("qualified");
       expect(second.state.independentClusters).toBe(2);
       expect(second.state.observedArrivals).toBe(2);
+      expect(second.state.minArrivalVolumeCentsSeen).toBe(150000);
       expect(second.state.wallet2Hash).toBe(w2.walletHash);
       expect(second.state.cluster2Hash).toBe(w2.funderClusterHash);
 
@@ -460,6 +479,8 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
         "token-watch",
         sybilOfW1,
         "Accumulation",
+        100000,
+        160,
         160,
       );
       expect(sybilArrival.kind).toBe("sybil_flagged");
@@ -517,17 +538,23 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
         type: "openWatch",
         wallet: wA,
         dir: "Accumulation",
+        arrivalVolumeCents: 250000,
+        tradeTs: 100,
         now: 100,
       });
       yield* store.send("ping-pong", {
         type: "recordQualifiedEntry",
         wallet: wB,
+        arrivalVolumeCents: 150000,
+        tradeTs: 140,
         now: 140,
       });
       const pingPongAttempt = yield* Effect.exit(
         store.send("ping-pong", {
           type: "recordQualifiedEntry",
           wallet: wA,
+          arrivalVolumeCents: 150000,
+          tradeTs: 180,
           now: 180,
         }),
       );
@@ -539,12 +566,16 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
       yield* store.send("ping-pong", {
         type: "recordQualifiedEntry",
         wallet: wC,
+        arrivalVolumeCents: 100000,
+        tradeTs: 190,
         now: 190,
       });
       const fourthWalletDirect = yield* Effect.exit(
         store.send("ping-pong", {
           type: "recordQualifiedEntry",
           wallet: wD,
+          arrivalVolumeCents: 100000,
+          tradeTs: 200,
           now: 200,
         }),
       );
@@ -558,31 +589,59 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
       expect((yield* store.get("ping-pong")).independentClusters).toBe(3);
 
       // Repeat DCA fill from same walletHash returns duplicate_wallet_noop without poisoning sybilFlags
-      yield* store.recordWalletArrival("dca-token", wA, "Accumulation", 100);
-      yield* store.recordWalletArrival("dca-token", wB, "Accumulation", 140);
+      yield* store.recordWalletArrival("dca-token", wA, "Accumulation", 250000, 100, 100);
+      yield* store.recordWalletArrival("dca-token", wB, "Accumulation", 150000, 140, 140);
 
       // Direction mismatch returns direction_mismatch with state unchanged
-      const mismatch = yield* store.recordWalletArrival("dca-token", wC, "Distribution", 150);
+      const mismatch = yield* store.recordWalletArrival(
+        "dca-token",
+        wC,
+        "Distribution",
+        150000,
+        150,
+        150,
+      );
       expect(mismatch.kind).toBe("direction_mismatch");
       expect(mismatch.state.independentClusters).toBe(2);
       expect(mismatch.state.sybilFlags).toBe(0);
       expect(mismatch.state.direction).toBe("Accumulation");
 
       // Repeat DCA from wA does not increment sybilFlags
-      const dcaRepeat = yield* store.recordWalletArrival("dca-token", wA, "Accumulation", 160);
+      const dcaRepeat = yield* store.recordWalletArrival(
+        "dca-token",
+        wA,
+        "Accumulation",
+        150000,
+        160,
+        160,
+      );
       expect(dcaRepeat.kind).toBe("duplicate_wallet_noop");
       expect(dcaRepeat.state.independentClusters).toBe(2);
       expect(dcaRepeat.state.sybilFlags).toBe(0);
       expect(dcaRepeat.state.observedArrivals).toBe(2);
 
       // Third distinct cluster still allows clean promotion
-      const third = yield* store.recordWalletArrival("dca-token", wC, "Accumulation", 180);
+      const third = yield* store.recordWalletArrival(
+        "dca-token",
+        wC,
+        "Accumulation",
+        100000,
+        180,
+        180,
+      );
       expect(third.kind).toBe("qualified");
       expect(third.state.independentClusters).toBe(3);
       expect(third.state.sybilFlags).toBe(0);
 
       // Fourth distinct cluster after quorum 3 returns quorum_already_reached without mutating independentClusters
-      const fourthArrival = yield* store.recordWalletArrival("dca-token", wD, "Accumulation", 190);
+      const fourthArrival = yield* store.recordWalletArrival(
+        "dca-token",
+        wD,
+        "Accumulation",
+        100000,
+        190,
+        190,
+      );
       expect(fourthArrival.kind).toBe("quorum_already_reached");
       expect(fourthArrival.state.independentClusters).toBe(3);
       expect(fourthArrival.state.observedArrivals).toBe(3);
@@ -607,6 +666,194 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
       const promoted = yield* store.promoteSwarmWithReceipt("dca-token", safeGate, 200);
       expect(promoted.state.phase).toBe("Confirmed");
       expect(promoted.state.proofWallIndex).toBe(1);
+    }).pipe(Effect.provide(SwarmFormationStore.layer));
+
+    await Effect.runPromise(program);
+  });
+
+  it("rejects dust arrivals (< $1,000), accepts out-of-order tradeTs anchoring firstEntryAt, and allows promotion despite Sybil noise", async () => {
+    const program = Effect.gen(function* () {
+      const store = yield* SwarmFormationStore;
+      expect(minArrivalVolumeCents).toBe(100000);
+
+      const w1 = yield* buildValidatedSmartWallet({
+        walletAddress: "DustOosW111111111111111111111111111111111111",
+        funderClusterId: "dust-oos-c1",
+        decidedTokens: 25,
+        realizedPnlCents: 18500000,
+        profitFactorBps: 21000,
+        anomalousBps: 150,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w2 = yield* buildValidatedSmartWallet({
+        walletAddress: "DustOosW222222222222222222222222222222222222",
+        funderClusterId: "dust-oos-c2",
+        decidedTokens: 18,
+        realizedPnlCents: 4200000,
+        profitFactorBps: 15500,
+        anomalousBps: 200,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const w3 = yield* buildValidatedSmartWallet({
+        walletAddress: "DustOosW333333333333333333333333333333333333",
+        funderClusterId: "dust-oos-c3",
+        decidedTokens: 32,
+        realizedPnlCents: 9100000,
+        profitFactorBps: 18200,
+        anomalousBps: 100,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+      const sybilOfW1 = yield* buildValidatedSmartWallet({
+        walletAddress: "DustOosSybil11111111111111111111111111111111",
+        funderClusterId: "dust-oos-c1",
+        decidedTokens: 20,
+        realizedPnlCents: 3100000,
+        profitFactorBps: 14000,
+        anomalousBps: 100,
+        ...CLEAN_BOT_DEFAULTS,
+      });
+
+      // (1) Dust ($0.01 = 1 cent, $999.99 = 99999 cents, and non-integer) rejected before opening watch
+      for (const badVolume of [1, 99999, 100000.5, Number.NaN]) {
+        const dustOpen = yield* Effect.exit(
+          store.recordWalletArrival("dust-check", w1, "Accumulation", badVolume, 60, 100),
+        );
+        expect(Exit.isFailure(dustOpen)).toBe(true);
+        if (Exit.isFailure(dustOpen)) {
+          expect(
+            dustOpen.cause.reasons[0]?._tag === "Fail" && dustOpen.cause.reasons[0].error._tag,
+          ).toBe("Rejected");
+        }
+      }
+      expect((yield* store.get("dust-check")).phase).toBe("Quiet");
+
+      // Exact boundary $1,000.00 (100000 cents) accepted
+      const exactBoundaryOpen = yield* store.recordWalletArrival(
+        "dust-check",
+        w1,
+        "Accumulation",
+        100000,
+        60,
+        100,
+      );
+      expect(exactBoundaryOpen.kind).toBe("opened");
+      expect(exactBoundaryOpen.state.minArrivalVolumeCentsSeen).toBe(100000);
+
+      // Dust from a Sybil wallet is rejected BEFORE even calling flagSybilCluster
+      const dustSybil = yield* Effect.exit(
+        store.recordWalletArrival("dust-check", sybilOfW1, "Accumulation", 99999, 105, 110),
+      );
+      expect(Exit.isFailure(dustSybil)).toBe(true);
+      expect((yield* store.get("dust-check")).sybilFlags).toBe(0);
+      expect((yield* store.get("dust-check")).observedArrivals).toBe(1);
+
+      // Dust from an honest second cluster is also rejected
+      const dustSecond = yield* Effect.exit(
+        store.recordWalletArrival("dust-check", w2, "Accumulation", 1, 105, 110),
+      );
+      expect(Exit.isFailure(dustSecond)).toBe(true);
+      expect((yield* store.get("dust-check")).independentClusters).toBe(1);
+
+      // (2) Out-of-order trade (tradeTs = 10 arriving after tradeTs = 60 at monotonic now = 120)
+      const oooOpen = yield* store.recordWalletArrival(
+        "ooo-token",
+        w1,
+        "Accumulation",
+        250000,
+        60,
+        100,
+      );
+      expect(oooOpen.kind).toBe("opened");
+      expect(oooOpen.state.firstEntryAt).toBe(60);
+      expect(oooOpen.state.lastEntryAt).toBe(60);
+      expect(oooOpen.state.clock).toBe(100);
+
+      // Future-dated tradeTs > now is rejected
+      const futureTrade = yield* Effect.exit(
+        store.recordWalletArrival("ooo-token", w2, "Accumulation", 100000, 150, 120),
+      );
+      expect(Exit.isFailure(futureTrade)).toBe(true);
+
+      const oooSecond = yield* store.recordWalletArrival(
+        "ooo-token",
+        w2,
+        "Accumulation",
+        100000,
+        10,
+        120,
+      );
+      expect(oooSecond.kind).toBe("qualified");
+      expect(oooSecond.state.independentClusters).toBe(2);
+      expect(oooSecond.state.firstEntryAt).toBe(10);
+      expect(oooSecond.state.lastEntryAt).toBe(60);
+      expect(oooSecond.state.clock).toBe(120);
+      expect(oooSecond.state.minArrivalVolumeCentsSeen).toBe(100000);
+
+      // (3) Sybil noise flags without incrementing independentClusters and does NOT brick promotion
+      yield* store.recordWalletArrival("sybil-resilient", w1, "Accumulation", 250000, 10, 10);
+      const sybilNoise = yield* store.recordWalletArrival(
+        "sybil-resilient",
+        sybilOfW1,
+        "Accumulation",
+        100000,
+        50,
+        60,
+      );
+      expect(sybilNoise.kind).toBe("sybil_flagged");
+      expect(sybilNoise.state.independentClusters).toBe(1);
+      expect(sybilNoise.state.sybilFlags).toBe(1);
+      expect(sybilNoise.state.observedArrivals).toBe(2);
+
+      const honest2 = yield* store.recordWalletArrival(
+        "sybil-resilient",
+        w2,
+        "Accumulation",
+        100000,
+        60,
+        60,
+      );
+      expect(honest2.kind).toBe("qualified");
+      expect(honest2.state.independentClusters).toBe(2);
+      expect(honest2.state.sybilFlags).toBe(1);
+
+      const honest3 = yield* store.recordWalletArrival(
+        "sybil-resilient",
+        w3,
+        "Accumulation",
+        150000,
+        120,
+        120,
+      );
+      expect(honest3.kind).toBe("qualified");
+      expect(honest3.state.independentClusters).toBe(3);
+      expect(honest3.state.sybilFlags).toBe(1);
+      expect(honest3.state.observedArrivals).toBe(4);
+
+      const safeGate = yield* buildValidatedLiquidityGate({
+        tokenMint: TOKEN_MINT,
+        poolAddress: POOL_ADDR,
+        direction: "Accumulation",
+        poolReserveCents: 25000000,
+        roundTripImpactBps: 80,
+        token2022: {
+          defaultAccountStateFrozen: false,
+          paused: false,
+          nonTransferable: false,
+          transferHookProgramId: null,
+          transferFeeBps: 0,
+        },
+        entryPriceMicroUsd: 1425000,
+        confirmedAt: 120,
+      });
+      const promotedDespiteSybil = yield* store.promoteSwarmWithReceipt(
+        "sybil-resilient",
+        safeGate,
+        120,
+      );
+      expect(promotedDespiteSybil.state.phase).toBe("Confirmed");
+      expect(promotedDespiteSybil.state.proofWallIndex).toBe(1);
+      expect(promotedDespiteSybil.state.independentClusters).toBe(3);
+      expect(promotedDespiteSybil.state.sybilFlags).toBe(1);
     }).pipe(Effect.provide(SwarmFormationStore.layer));
 
     await Effect.runPromise(program);
@@ -836,15 +1083,15 @@ describe("Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof 
         ...CLEAN_BOT_DEFAULTS,
       });
 
-      yield* store.recordWalletArrival("token-promote", w1, "Accumulation", 100);
-      yield* store.recordWalletArrival("token-promote", w2, "Accumulation", 140);
+      yield* store.recordWalletArrival("token-promote", w1, "Accumulation", 250000, 100, 100);
+      yield* store.recordWalletArrival("token-promote", w2, "Accumulation", 150000, 140, 140);
 
       const prematurePromote = yield* Effect.exit(
         store.promoteSwarmWithReceipt("token-promote", safeGate, 150),
       );
       expect(Exit.isFailure(prematurePromote)).toBe(true);
 
-      yield* store.recordWalletArrival("token-promote", w3, "Accumulation", 180);
+      yield* store.recordWalletArrival("token-promote", w3, "Accumulation", 100000, 180, 180);
 
       const expiredPromote = yield* Effect.exit(
         store.promoteSwarmWithReceipt("token-promote", safeGate, 100 + defaultWindowSec + 1),
@@ -1109,13 +1356,34 @@ describe("Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof 
       });
 
       // (a) 3-cluster formation spanning 9000s (2.5h, inside defaultWindowSec = 14400)
-      yield* store.recordWalletArrival("token-window-4h", w1, "Accumulation", firstEntryAt);
+      yield* store.recordWalletArrival(
+        "token-window-4h",
+        w1,
+        "Accumulation",
+        250000,
+        firstEntryAt,
+        firstEntryAt,
+      );
       const watchSnap = yield* store.snapshotFormation("token-window-4h");
       expect(watchSnap).not.toBeNull();
       expect(watchSnap?.state.windowSec).toBe(14400);
 
-      yield* store.recordWalletArrival("token-window-4h", w2, "Accumulation", firstEntryAt + 4500);
-      yield* store.recordWalletArrival("token-window-4h", w3, "Accumulation", firstEntryAt + 9000);
+      yield* store.recordWalletArrival(
+        "token-window-4h",
+        w2,
+        "Accumulation",
+        150000,
+        firstEntryAt + 4500,
+        firstEntryAt + 4500,
+      );
+      yield* store.recordWalletArrival(
+        "token-window-4h",
+        w3,
+        "Accumulation",
+        100000,
+        firstEntryAt + 9000,
+        firstEntryAt + 9000,
+      );
 
       // (b) Promotion at firstEntryAt + defaultWindowSec + 1 is rejected
       const expiredPromote = yield* Effect.exit(
@@ -1215,7 +1483,7 @@ describe("Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accoun
         confirmedAt: 150,
       });
 
-      yield* store.recordWalletArrival("pre-confirm-invalid", w1, "Accumulation", 10);
+      yield* store.recordWalletArrival("pre-confirm-invalid", w1, "Accumulation", 250000, 10, 10);
       const invalidated = yield* store.send("pre-confirm-invalid", {
         type: "invalidateSwarm",
         now: 1900,
@@ -1224,9 +1492,9 @@ describe("Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accoun
       expect(invalidated.proofWallIndex).toBe(0);
       expect(invalidated.outcomeRecorded).toBe(false);
 
-      yield* store.recordWalletArrival("exhaust-swarm", w1, "Distribution", 10);
-      yield* store.recordWalletArrival("exhaust-swarm", w2, "Distribution", 50);
-      yield* store.recordWalletArrival("exhaust-swarm", w3, "Distribution", 90);
+      yield* store.recordWalletArrival("exhaust-swarm", w1, "Distribution", 250000, 10, 10);
+      yield* store.recordWalletArrival("exhaust-swarm", w2, "Distribution", 150000, 50, 50);
+      yield* store.recordWalletArrival("exhaust-swarm", w3, "Distribution", 100000, 90, 90);
       const confirmed = yield* store.promoteSwarmWithReceipt("exhaust-swarm", gate, 150);
 
       // Out-of-range outcomeReturnBps (-10001 and 1000001) must fail closeSwarmOutcome with Rejected
@@ -1268,9 +1536,9 @@ describe("Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accoun
       );
       expect(Exit.isFailure(postExhaustEdit)).toBe(true);
 
-      yield* store.recordWalletArrival("halt-swarm", w1, "Distribution", 10);
-      yield* store.recordWalletArrival("halt-swarm", w2, "Distribution", 50);
-      yield* store.recordWalletArrival("halt-swarm", w3, "Distribution", 90);
+      yield* store.recordWalletArrival("halt-swarm", w1, "Distribution", 250000, 10, 10);
+      yield* store.recordWalletArrival("halt-swarm", w2, "Distribution", 150000, 50, 50);
+      yield* store.recordWalletArrival("halt-swarm", w3, "Distribution", 100000, 90, 90);
       const confirmedHalt = yield* store.promoteSwarmWithReceipt("halt-swarm", gate, 150);
       const halted = yield* store.send("halt-swarm", {
         type: "haltSwarm",
@@ -1384,23 +1652,23 @@ describe("Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accoun
       });
 
       // Promote key-confirmed so it sits at head of map (oldest entry)
-      yield* store.recordWalletArrival("key-confirmed", w1, "Accumulation", 100);
-      yield* store.recordWalletArrival("key-confirmed", w2, "Accumulation", 120);
-      yield* store.recordWalletArrival("key-confirmed", w3, "Accumulation", 140);
+      yield* store.recordWalletArrival("key-confirmed", w1, "Accumulation", 250000, 100, 100);
+      yield* store.recordWalletArrival("key-confirmed", w2, "Accumulation", 150000, 120, 120);
+      yield* store.recordWalletArrival("key-confirmed", w3, "Accumulation", 100000, 140, 140);
       yield* store.promoteSwarmWithReceipt("key-confirmed", gate, 200);
 
       // Add a Watching key (fills cap=2)
-      yield* store.recordWalletArrival("key-watching", w1, "Accumulation", 210);
+      yield* store.recordWalletArrival("key-watching", w1, "Accumulation", 250000, 210, 210);
 
       // Adding a 3rd key must evict key-watching, NOT key-confirmed
-      yield* store.recordWalletArrival("key-watching-2", w1, "Accumulation", 220);
+      yield* store.recordWalletArrival("key-watching-2", w1, "Accumulation", 250000, 220, 220);
       expect((yield* store.snapshotFormation("key-confirmed"))?.state.phase).toBe("Confirmed");
       expect(yield* store.snapshotFormation("key-watching")).toBeNull();
       expect((yield* store.snapshotFormation("key-watching-2"))?.state.phase).toBe("Watching");
 
       // Promote key-watching-2 and close to Exhausted; now both entries are protected
-      yield* store.recordWalletArrival("key-watching-2", w2, "Accumulation", 230);
-      yield* store.recordWalletArrival("key-watching-2", w3, "Accumulation", 240);
+      yield* store.recordWalletArrival("key-watching-2", w2, "Accumulation", 150000, 230, 230);
+      yield* store.recordWalletArrival("key-watching-2", w3, "Accumulation", 100000, 240, 240);
       yield* store.promoteSwarmWithReceipt("key-watching-2", gate, 250);
       yield* store.send("key-watching-2", {
         type: "closeSwarmOutcome",
@@ -1409,7 +1677,7 @@ describe("Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accoun
       });
 
       // Adding another key when all existing keys are protected must keep both protected keys intact
-      yield* store.recordWalletArrival("key-extra", w1, "Accumulation", 310);
+      yield* store.recordWalletArrival("key-extra", w1, "Accumulation", 250000, 310, 310);
       expect((yield* store.snapshotFormation("key-confirmed"))?.state.phase).toBe("Confirmed");
       expect((yield* store.snapshotFormation("key-watching-2"))?.state.phase).toBe("Exhausted");
       expect((yield* store.snapshotFormation("key-extra"))?.state.phase).toBe("Watching");

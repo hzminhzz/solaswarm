@@ -185,6 +185,7 @@ export interface FirstFunderResult {
   readonly fundingLamports: string | null;
   readonly historyTruncated: boolean;
   readonly signaturesScanned: number;
+  readonly isDynamicHub?: boolean;
   readonly method: "system_instruction" | "balance_delta" | "truncated_mature" | "none";
 }
 
@@ -1208,6 +1209,15 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
             };
           }
 
+          const newestBt = oldestBatch[0]?.blockTime ?? null;
+          const oldestBt = oldestBatch[oldestBatch.length - 1]?.blockTime ?? null;
+          const recentVelocityHub =
+            oldestBatch.length >= 200 &&
+            newestBt !== null &&
+            oldestBt !== null &&
+            Number(newestBt) - Number(oldestBt) >= 0 &&
+            Number(newestBt) - Number(oldestBt) < 3600;
+
           if (historyTruncated) {
             return {
               walletAddress,
@@ -1217,6 +1227,7 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
               fundingLamports: null,
               historyTruncated: true,
               signaturesScanned,
+              ...(recentVelocityHub ? { isDynamicHub: true } : {}),
               method: "truncated_mature" as const,
             };
           }
@@ -1281,7 +1292,7 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
             opts.maxAttempts === undefined
               ? RPC_MAX_ATTEMPTS
               : Math.min(RPC_MAX_ATTEMPTS, Math.max(1, Math.trunc(opts.maxAttempts)));
-          const maxTxInspect = Math.min(3, Math.max(1, Math.trunc(opts.maxTxInspect ?? 3)));
+          const maxTxInspect = Math.min(8, Math.max(1, Math.trunc(opts.maxTxInspect ?? 5)));
 
           const hop1 = yield* traceSingleHopFunder(
             walletAddress,
@@ -1309,12 +1320,20 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
           }
 
           const hop2Result = yield* Effect.result(
-            traceSingleHopFunder(hop1Funder, 1, 1000, maxAttempts, maxTxInspect),
+            traceSingleHopFunder(hop1Funder, 1, 200, maxAttempts, Math.min(maxTxInspect, 2)),
           );
+          if (hop2Result._tag === "Success" && hop2Result.success.isDynamicHub === true) {
+            return {
+              ...hop1,
+              rootFunderAddress: hop1Funder,
+              hopChain: [hop1Funder],
+              isDynamicHub: true,
+            };
+          }
           if (
             hop2Result._tag === "Success" &&
             !hop2Result.success.historyTruncated &&
-            hop2Result.success.signaturesScanned < 1000 &&
+            hop2Result.success.signaturesScanned < 200 &&
             hop2Result.success.funderAddress !== null &&
             hop2Result.success.funderAddress !== walletAddress
           ) {

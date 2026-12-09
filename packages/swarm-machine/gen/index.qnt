@@ -82,7 +82,9 @@ type SwarmFormation = {
   minRealizedPnlCentsSeen: int,
   minProfitFactorBpsSeen: int,
   maxAnomalousBpsSeen: int,
+  minArrivalVolumeCentsSeen: int,
   firstEntryAt: int,
+  lastEntryAt: int,
   windowSec: int,
   poolReserveCents: int,
   roundTripImpactBps: int,
@@ -107,10 +109,14 @@ type SwarmFormation = {
 // verdict, at least 65% (`6500`..`10000` bps) ledger coverage, at most 35%
 // (`0`..`3500` bps) top-1 PnL concentration, at least 1 recent closed lot within
 // 14 days, a passing G2 currency check (`g2CurrencyPass`), and at most 50%
-// (`0`..`5000` bps) held-bag drawdown. Swarm promotion requires 3
-// independent non-Sybil clusters (tracking caps at quorum 3 pairwise-distinct
-// wallets and clusters) inside a 300..86400s window (default
-// 14400s / 4h) for Solana spot accumulation convergence, at least $50,000 (`5000000` cents) pool reserve, at most 250 bps
+// (`0`..`5000` bps) held-bag drawdown. Each qualifying arrival trade must also carry at least
+// $1,000.00 (`100000` cents) of trade volume (`minArrivalVolumeCents`), blocking
+// dust spam from opening watches or advancing cluster counts. Swarm promotion
+// requires 3 independent non-Sybil clusters (tracking caps at quorum 3
+// pairwise-distinct wallets and clusters; Sybil noise is flagged without inflating
+// `independentClusters` and cannot DoS-brick unrelated honest clusters) inside a
+// 300..86400s window (default 14400s / 4h) for Solana spot accumulation
+// convergence, at least $50,000 (`5000000` cents) pool reserve, at most 250 bps
 // round-trip impact, and zero blocking Token-2022 flags.
 
 // ```quint
@@ -125,6 +131,7 @@ pure val minLedgerCoverageBps = 6500
 pure val maxTop1ConcentrationBps = 3500
 pure val minRecentClosedLots14d = 1
 pure val maxHeldBagDrawdownBps = 5000
+pure val minArrivalVolumeCents = 100000
 pure val minClusters = 3
 pure val minWindowSec = 300
 pure val maxWindowSec = 86400
@@ -200,16 +207,20 @@ pure def alwaysQuietClean(s: SwarmFormation): bool =
   (s.phase == Quiet implies s.lastWalletHash == 0) and
   (s.phase == Quiet implies s.lastClusterHash == 0) and
   (s.phase == Quiet implies s.firstEntryAt == 0) and
+  (s.phase == Quiet implies s.lastEntryAt == 0) and
   (s.phase == Quiet implies s.minDecidedTokensSeen == 0) and
   (s.phase == Quiet implies s.minRealizedPnlCentsSeen == 0) and
   (s.phase == Quiet implies s.minProfitFactorBpsSeen == 0) and
-  (s.phase == Quiet implies s.maxAnomalousBpsSeen == 0)
+  (s.phase == Quiet implies s.maxAnomalousBpsSeen == 0) and
+  (s.phase == Quiet implies s.minArrivalVolumeCentsSeen == 0) and
+  (s.phase == Quiet implies s.clock == 0)
 
 pure def alwaysPnLGatedWallets(s: SwarmFormation): bool =
   (s.phase != Quiet implies s.minDecidedTokensSeen >= minDecidedTokens) and
   (s.phase != Quiet implies s.minRealizedPnlCentsSeen >= minRealizedPnlCents) and
   (s.phase != Quiet implies s.minProfitFactorBpsSeen >= minProfitFactorBps) and
   (s.phase != Quiet implies (s.maxAnomalousBpsSeen >= 0 and s.maxAnomalousBpsSeen <= maxAnomalousBps)) and
+  (s.phase != Quiet implies s.minArrivalVolumeCentsSeen >= minArrivalVolumeCents) and
   (s.phase != Quiet implies (s.lastWalletHash >= 1 and s.lastWalletHash <= maxHash)) and
   (s.phase != Quiet implies (s.lastClusterHash >= 1 and s.lastClusterHash <= maxHash))
 
@@ -225,9 +236,7 @@ pure def alwaysClusterCountersConsistent(s: SwarmFormation): bool =
   (s.independentClusters >= 2 implies (s.wallet2Hash >= 1 and s.wallet2Hash <= maxHash and s.cluster2Hash >= 1 and s.cluster2Hash <= maxHash and s.wallet1Hash != s.wallet2Hash and s.cluster1Hash != s.cluster2Hash)) and
   (s.independentClusters >= 3 implies (s.lastWalletHash != s.wallet1Hash and s.lastWalletHash != s.wallet2Hash and s.lastClusterHash != s.cluster1Hash and s.lastClusterHash != s.cluster2Hash)) and
   ((s.phase == Confirmed or s.phase == Exhausted) implies s.independentClusters >= minClusters) and
-  ((s.phase == Confirmed or s.phase == Exhausted) implies s.sybilFlags == 0) and
-  ((s.phase == Invalidated and s.proofWallIndex > 0) implies
-    (s.independentClusters >= minClusters and s.sybilFlags == 0))
+  ((s.phase == Invalidated and s.proofWallIndex > 0) implies s.independentClusters >= minClusters)
 
 pure def alwaysProofWallIndexConsistent(s: SwarmFormation): bool =
   s.proofWallCount == s.proofWallIndex and
@@ -256,10 +265,9 @@ pure def alwaysOutcomeConsistency(s: SwarmFormation): bool =
   (s.outcomeRecorded implies (s.outcomeReturnBps >= minOutcomeReturnBps and s.outcomeReturnBps <= maxOutcomeReturnBps))
 
 pure def alwaysClockAndWindowValid(s: SwarmFormation): bool =
-  s.clock >= 0 and
   s.windowSec >= minWindowSec and
   s.windowSec <= maxWindowSec and
-  (s.phase != Quiet implies (s.firstEntryAt >= 0 and s.firstEntryAt <= s.clock)) and
+  (s.phase != Quiet implies (s.firstEntryAt >= 1 and s.firstEntryAt <= s.lastEntryAt and s.lastEntryAt <= s.clock)) and
   (s.proofWallIndex > 0 implies s.confirmedAt <= s.clock)
 // ```
 
@@ -310,7 +318,9 @@ pure val initial: SwarmFormation = {
   minRealizedPnlCentsSeen: 0,
   minProfitFactorBpsSeen: 0,
   maxAnomalousBpsSeen: 0,
+  minArrivalVolumeCentsSeen: 0,
   firstEntryAt: 0,
+  lastEntryAt: 0,
   windowSec: defaultWindowSec,
   poolReserveCents: 0,
   roundTripImpactBps: 0,
@@ -326,18 +336,29 @@ pure val initial: SwarmFormation = {
 }
 // ```
 
-// ### Opening a watch requires a valid PnL-gated smart wallet
+// ### Opening a watch requires a valid PnL-gated smart wallet, minimum arrival volume, and in-window trade timestamp
 
 // ```quint
-pure def canOpenWatch(s: SwarmFormation, wallet: SmartWallet, now: int): bool =
+pure def canOpenWatch(
+  s: SwarmFormation,
+  wallet: SmartWallet,
+  arrivalVolumeCents: int,
+  tradeTs: int,
+  now: int,
+): bool =
   s.phase == Quiet and
   validSmartWallet(wallet) and
-  now >= s.clock
+  arrivalVolumeCents >= minArrivalVolumeCents and
+  tradeTs >= 1 and
+  tradeTs <= now and
+  now - tradeTs <= s.windowSec
 
 pure def openWatch(
   s: SwarmFormation,
   wallet: SmartWallet,
   dir: SwarmDirection,
+  arrivalVolumeCents: int,
+  tradeTs: int,
   now: int,
 ): SwarmFormation = {
   ...s,
@@ -356,32 +377,43 @@ pure def openWatch(
   minRealizedPnlCentsSeen: wallet.realizedPnlCents,
   minProfitFactorBpsSeen: wallet.profitFactorBps,
   maxAnomalousBpsSeen: wallet.anomalousBps,
-  firstEntryAt: now,
+  minArrivalVolumeCentsSeen: arrivalVolumeCents,
+  firstEntryAt: tradeTs,
+  lastEntryAt: tradeTs,
   clock: now,
 }
 // ```
 
-// ### Recording an independent entry requires below-quorum count, distinct wallet, distinct cluster, and active window
+// ### Recording an independent entry requires below-quorum count, minimum volume, distinct wallet/cluster, and active window
 
 // ```quint
 pure def canRecordQualifiedEntry(
   s: SwarmFormation,
   wallet: SmartWallet,
+  arrivalVolumeCents: int,
+  tradeTs: int,
   now: int,
-): bool =
+): bool = {
+  val effectiveFirst = if (tradeTs < s.firstEntryAt) tradeTs else s.firstEntryAt
   s.phase == Watching and
   s.independentClusters < minClusters and
   validSmartWallet(wallet) and
+  arrivalVolumeCents >= minArrivalVolumeCents and
   wallet.walletHash != s.wallet1Hash and
   wallet.walletHash != s.wallet2Hash and
   wallet.funderClusterHash != s.cluster1Hash and
   wallet.funderClusterHash != s.cluster2Hash and
+  tradeTs >= 1 and
+  tradeTs <= now and
   now >= s.clock and
-  now - s.firstEntryAt <= s.windowSec
+  now - effectiveFirst <= s.windowSec
+}
 
 pure def recordQualifiedEntry(
   s: SwarmFormation,
   wallet: SmartWallet,
+  arrivalVolumeCents: int,
+  tradeTs: int,
   now: int,
 ): SwarmFormation = {
   ...s,
@@ -395,6 +427,9 @@ pure def recordQualifiedEntry(
   minRealizedPnlCentsSeen: if (wallet.realizedPnlCents < s.minRealizedPnlCentsSeen) wallet.realizedPnlCents else s.minRealizedPnlCentsSeen,
   minProfitFactorBpsSeen: if (wallet.profitFactorBps < s.minProfitFactorBpsSeen) wallet.profitFactorBps else s.minProfitFactorBpsSeen,
   maxAnomalousBpsSeen: if (wallet.anomalousBps > s.maxAnomalousBpsSeen) wallet.anomalousBps else s.maxAnomalousBpsSeen,
+  minArrivalVolumeCentsSeen: if (arrivalVolumeCents < s.minArrivalVolumeCentsSeen) arrivalVolumeCents else s.minArrivalVolumeCentsSeen,
+  firstEntryAt: if (tradeTs < s.firstEntryAt) tradeTs else s.firstEntryAt,
+  lastEntryAt: if (tradeTs > s.lastEntryAt) tradeTs else s.lastEntryAt,
   clock: now,
 }
 // ```
@@ -418,6 +453,7 @@ pure def stepEntryRules(
   via: str,
   after: SwarmFormation,
 ): bool =
+  (via == "openWatch" implies after.clock - after.firstEntryAt <= after.windowSec) and
   (via == "recordQualifiedEntry" implies after.lastWalletHash != before.lastWalletHash) and
   (via == "recordQualifiedEntry" implies after.lastClusterHash != before.lastClusterHash) and
   (via == "recordQualifiedEntry" implies after.lastWalletHash != before.wallet1Hash) and
@@ -426,11 +462,12 @@ pure def stepEntryRules(
   (via == "recordQualifiedEntry" implies after.lastClusterHash != before.cluster2Hash) and
   (via == "recordQualifiedEntry" implies after.wallet1Hash == before.wallet1Hash) and
   (via == "recordQualifiedEntry" implies after.cluster1Hash == before.cluster1Hash) and
+  (via == "recordQualifiedEntry" implies after.firstEntryAt <= before.firstEntryAt) and
   (via == "recordQualifiedEntry" implies after.clock - after.firstEntryAt <= after.windowSec) and
   (via == "flagSybilCluster" implies after.independentClusters == before.independentClusters)
 // ```
 
-// ### Multi-cluster watching and Sybil flagging are reachable
+// ### Multi-cluster watching, out-of-order arrivals, and Sybil flagging are reachable
 
 // ```quint
 pure def sometimesWatching(s: SwarmFormation): bool =
@@ -438,6 +475,9 @@ pure def sometimesWatching(s: SwarmFormation): bool =
 
 pure def sometimesSybilFlagged(s: SwarmFormation): bool =
   s.phase == Watching and s.sybilFlags >= 1
+
+pure def sometimesOutOfOrderArrivalAccepted(s: SwarmFormation): bool =
+  s.phase == Watching and s.independentClusters == 2 and s.firstEntryAt < s.clock
 // ```
 
 // ## Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall
@@ -445,9 +485,9 @@ pure def sometimesSybilFlagged(s: SwarmFormation): bool =
 // > As a follower evaluating a swarm signal, I want promotion to `Confirmed` to
 // > require 3 independent non-Sybil clusters inside the window plus a
 // > verified executable-liquidity and Token-2022 safety gate, locking the call on
-// > an append-only Proof Wall.
+// > an append-only Proof Wall even if unrelated Sybil noise was previously flagged.
 
-// ### Promoting a swarm requires cluster quorum, zero Sybil flags, valid liquidity/Token-2022 gate, and unexpired window
+// ### Promoting a swarm requires cluster quorum, valid liquidity/Token-2022 gate, and unexpired window
 
 // ```quint
 pure def canPromoteSwarm(
@@ -457,7 +497,6 @@ pure def canPromoteSwarm(
 ): bool =
   s.phase == Watching and
   s.independentClusters >= minClusters and
-  s.sybilFlags == 0 and
   validLiquidityGate(gate) and
   now >= s.clock and
   now - s.firstEntryAt <= s.windowSec
@@ -490,6 +529,9 @@ pure def stepPromoteWritesProofWall(
 
 pure def sometimesConfirmed(s: SwarmFormation): bool =
   s.phase == Confirmed and s.proofWallIndex == 1 and s.independentClusters >= minClusters
+
+pure def sometimesConfirmedDespiteSybilNoise(s: SwarmFormation): bool =
+  s.phase == Confirmed and s.proofWallIndex == 1 and s.independentClusters >= minClusters and s.sybilFlags >= 1
 // ```
 
 // ## Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting
@@ -777,43 +819,58 @@ pure val walletValues = Set(
 )
 pure val gateValues = Set(safeLiquidityGate, frozenToken2022Gate)
 pure val dirValues = Set(Accumulation, Distribution)
-pure val nowValues = Set(-1, 0, 10, 60, 120, 1900, 14500)
+pure val arrivalVolumeCentsValues = Set(0, 99999, 100000, 150000, 250000)
+pure val tradeTsValues = Set(-1, 0, 1, 10, 50, 60, 120, 14500)
+pure val nowValues = Set(-1, 0, 10, 60, 100, 120, 1900, 14500)
 pure val outcomeReturnBpsValues = Set(-15000, -3500, 0, 2450, 1500000)
 
 pure val eval_witness_sometimesWatching = (
-  ("openWatch", walletA, Accumulation, 10),
-  ("recordQualifiedEntry", walletB, 60),
+  ("openWatch", walletA, Accumulation, 100000, 10, 10),
+  ("recordQualifiedEntry", walletB, 250000, 60, 60),
 )
 
 pure val eval_witness_sometimesSybilFlagged = (
-  ("openWatch", walletA, Accumulation, 10),
+  ("openWatch", walletA, Accumulation, 250000, 10, 10),
   ("flagSybilCluster", 60),
 )
 
+pure val eval_witness_sometimesOutOfOrderArrivalAccepted = (
+  ("openWatch", walletA, Accumulation, 250000, 60, 100),
+  ("recordQualifiedEntry", walletB, 100000, 10, 120),
+)
+
 pure val eval_witness_sometimesConfirmed = (
-  ("openWatch", walletA, Accumulation, 10),
-  ("recordQualifiedEntry", walletB, 60),
-  ("recordQualifiedEntry", walletC, 120),
+  ("openWatch", walletA, Accumulation, 250000, 10, 10),
+  ("recordQualifiedEntry", walletB, 100000, 60, 60),
+  ("recordQualifiedEntry", walletC, 150000, 120, 120),
+  ("promoteSwarm", safeLiquidityGate, 120),
+)
+
+pure val eval_witness_sometimesConfirmedDespiteSybilNoise = (
+  ("openWatch", walletA, Accumulation, 250000, 10, 10),
+  ("flagSybilCluster", 60),
+  ("recordQualifiedEntry", walletB, 100000, 60, 60),
+  ("recordQualifiedEntry", walletC, 150000, 120, 120),
   ("promoteSwarm", safeLiquidityGate, 120),
 )
 
 pure val eval_witness_sometimesInvalidatedBeforeConfirm = (
-  ("openWatch", walletA, Distribution, 10),
+  ("openWatch", walletA, Distribution, 100000, 10, 10),
   ("invalidateSwarm", 1900),
 )
 
 pure val eval_witness_sometimesExhausted = (
-  ("openWatch", walletA, Accumulation, 10),
-  ("recordQualifiedEntry", walletB, 60),
-  ("recordQualifiedEntry", walletC, 120),
+  ("openWatch", walletA, Accumulation, 250000, 10, 10),
+  ("recordQualifiedEntry", walletB, 100000, 60, 60),
+  ("recordQualifiedEntry", walletC, 150000, 120, 120),
   ("promoteSwarm", safeLiquidityGate, 120),
   ("closeSwarmOutcome", 2450, 1900),
 )
 
 pure val eval_witness_sometimesHaltedAfterConfirm = (
-  ("openWatch", walletA, Distribution, 10),
-  ("recordQualifiedEntry", walletB, 60),
-  ("recordQualifiedEntry", walletC, 120),
+  ("openWatch", walletA, Distribution, 250000, 10, 10),
+  ("recordQualifiedEntry", walletB, 100000, 60, 60),
+  ("recordQualifiedEntry", walletC, 150000, 120, 120),
   ("promoteSwarm", safeLiquidityGate, 120),
   ("haltSwarm", -3500, 1900),
 )

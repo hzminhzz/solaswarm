@@ -23,6 +23,7 @@ import {
   maxTop1ConcentrationBps,
   maxTradesPerDay,
   maxWindowSec,
+  minArrivalVolumeCents,
   minAvgHoldSec,
   minClusters,
   minDecidedTokens,
@@ -69,6 +70,7 @@ export {
   maxTop1ConcentrationBps,
   maxTradesPerDay,
   maxWindowSec,
+  minArrivalVolumeCents,
   minAvgHoldSec,
   minClusters,
   minDecidedTokens,
@@ -588,6 +590,8 @@ export interface SwarmFormationStoreShape {
     formationKey: string,
     wallet: ValidSmartWallet,
     dir: SwarmDirection,
+    arrivalVolumeCents: number,
+    tradeTs: number,
     now: number,
   ) => Effect.Effect<WalletArrivalResult, Rejected>;
   readonly rehydrateFormation: (
@@ -761,16 +765,43 @@ export class SwarmFormationStore extends Context.Service<
           formationKey: string,
           wallet: ValidSmartWallet,
           dir: SwarmDirection,
+          arrivalVolumeCents: number,
+          tradeTs: number,
           now: number,
         ): Effect.Effect<WalletArrivalResult, Rejected> =>
           Effect.gen(function* () {
             const entry = yield* getOrCreate(formationKey);
             const current = yield* entry.machine.get();
+            if (
+              !Number.isSafeInteger(arrivalVolumeCents) ||
+              arrivalVolumeCents < minArrivalVolumeCents
+            ) {
+              const rejectedEvent: Event =
+                current.phase === "Quiet"
+                  ? {
+                      type: "openWatch",
+                      wallet,
+                      dir,
+                      arrivalVolumeCents,
+                      tradeTs,
+                      now,
+                    }
+                  : {
+                      type: "recordQualifiedEntry",
+                      wallet,
+                      arrivalVolumeCents,
+                      tradeTs,
+                      now,
+                    };
+              return yield* Effect.fail(new Rejected({ event: rejectedEvent, state: current }));
+            }
             if (current.phase === "Quiet") {
               const opened = yield* sendImpl(formationKey, {
                 type: "openWatch",
                 wallet,
                 dir,
+                arrivalVolumeCents,
+                tradeTs,
                 now,
               });
               return { kind: "opened" as const, state: opened };
@@ -796,6 +827,8 @@ export class SwarmFormationStore extends Context.Service<
             const qualified = yield* sendImpl(formationKey, {
               type: "recordQualifiedEntry",
               wallet,
+              arrivalVolumeCents,
+              tradeTs,
               now,
             });
             return { kind: "qualified" as const, state: qualified };

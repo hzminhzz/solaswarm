@@ -75,7 +75,11 @@ export function ActivityHeatmap({
         }}
       >
         <span>7 × 24 UTC trade execution density</span>
-        <span className="mono">Peak: {maxCount} trades/hr</span>
+        <span className="mono">
+          {maxCount > 0
+            ? `Peak slot: ${maxCount} fills (summed across window)`
+            : "No fills recorded in window"}
+        </span>
       </div>
     </div>
   );
