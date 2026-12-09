@@ -49,10 +49,12 @@ import {
   CG_CHANNEL_ONCHAIN_SIMPLE_TOKEN_PRICE,
   CG_CHANNEL_ONCHAIN_TRADE,
   COINGECKO_WS_UPSTREAM_HTTP_URL,
+  DO_NEON_WATCHLIST_SQL,
+  filterDoFallbackWatchlistWallets,
   g2TradeToOnchainTradeRow,
   g2TradeToTapeRow,
+  isEligibleWatchlistWallet,
   isOriginAllowedForStream,
-  isWatchlistCrucibleOrSwarmVerdict,
   LIVE_INGEST_FLUSH_MS,
   MAX_DEDUPE_TRADE_KEYS,
   MAX_RECENT_LIVE_TRADES,
@@ -60,6 +62,7 @@ import {
   MAX_TRACKED_POOLS,
   MAX_TRACKED_TOKENS,
   parseCoinGeckoWsFrame,
+  parseNeonWatchlistRows,
   parseStreamClientCommand,
   shouldBroadcastG2Trade,
   STREAM_IDLE_CLOSE_MS,
@@ -431,8 +434,7 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
                 "SELECT payload_json FROM swarm_formations ORDER BY updated_at DESC LIMIT 12",
             },
             {
-              query:
-                "SELECT wallet_address, payload_json FROM wallets WHERE origin = 'live' AND epistemic_verdict IN ('ACTIVE_VERIFIED', 'PARTIAL_OFF_DEX') ORDER BY CASE WHEN epistemic_verdict = 'ACTIVE_VERIFIED' THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 250",
+              query: DO_NEON_WATCHLIST_SQL,
             },
           ]);
 
@@ -486,16 +488,10 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
             }
           }
 
-          // 3. Watchlist wallets (ACTIVE_VERIFIED + PARTIAL_OFF_DEX)
+          // 3. Watchlist wallets (live ACTIVE_VERIFIED+proven & PARTIAL_OFF_DEX only)
           this.watchlistWallets.clear();
-          for (const raw of results[2] ?? []) {
-            const w = parseJsonValue<LeaderboardWalletRow>(raw.payload_json);
-            const addr =
-              typeof raw.wallet_address === "string" && raw.wallet_address.length > 0
-                ? raw.wallet_address
-                : w?.walletAddress;
-            if (!w || !addr) continue;
-            this.watchlistWallets.set(addr, { ...w, walletAddress: addr });
+          for (const [addr, w] of parseNeonWatchlistRows(results[2] ?? []).entries()) {
+            this.watchlistWallets.set(addr, w);
           }
         } else {
           // Local / DO SQLite fallback
@@ -523,14 +519,12 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
             }
           }
           this.watchlistWallets.clear();
-          const allLbWallets = [...lbRes.proven, ...lbRes.rejected];
-          const hasLiveLbWallets =
-            lbRes.provenance.liveCount > 0 || allLbWallets.some((w) => w.origin === "live");
-          for (const w of allLbWallets) {
-            if (hasLiveLbWallets && w.origin !== "live") continue;
-            if (isWatchlistCrucibleOrSwarmVerdict(w.epistemicVerdict)) {
-              this.watchlistWallets.set(w.walletAddress, w);
-            }
+          for (const [addr, w] of filterDoFallbackWatchlistWallets(
+            lbRes.proven,
+            lbRes.rejected,
+            lbRes.provenance.liveCount,
+          ).entries()) {
+            this.watchlistWallets.set(addr, w);
           }
         }
 
@@ -932,8 +926,7 @@ export class SolaSwarmCoordinatorDO extends DurableObject<WorkerEnv> {
 
       // Route live ACTIVE_VERIFIED / PARTIAL_OFF_DEX fills into Swarm + 3-day PIT Crucible
       if (
-        wallet !== undefined &&
-        isWatchlistCrucibleOrSwarmVerdict(wallet.epistemicVerdict) &&
+        isEligibleWatchlistWallet(wallet) &&
         poolMeta.tokenMint !== SOL_NATIVE_MINT &&
         parsed.volumeInUsd >= 50
       ) {

@@ -4819,7 +4819,10 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   }
                 }
 
-                const provenCohort = [...state.walletsByAddress.values()].filter((w) => w.proven);
+                const requireLiveDiagnoseCohort = hasLiveWalletCohort(state);
+                const provenCohort = [...state.walletsByAddress.values()].filter(
+                  (w) => isWalletEligibleForLiveSignals(w, requireLiveDiagnoseCohort) && w.proven,
+                );
 
                 // Strictly read-only diagnostic isolation: NEVER mutate wallets, stateRef, or token flows
                 const diagnostic = buildWalletDiagnostic({
@@ -7209,6 +7212,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   ...preEpochAuditCandidates,
                 ];
 
+                let directHolderExistingMap: ReadonlyMap<string, PersistedWalletRecord> = new Map();
                 if (candidates.length < 5) {
                   const topHoldersRes = yield* trySubrequest(
                     coingecko.getTokenTopHolders(targetMint, {
@@ -7220,7 +7224,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   const holderAddrs = (topHoldersRes?.holders ?? [])
                     .map((h) => h.address)
                     .filter((addr) => isAddress(addr) && !seenCandidateAddrs.has(addr));
-                  const directHolderExistingMap =
+                  directHolderExistingMap =
                     holderAddrs.length > 0 && persistence.getWalletsByAddresses
                       ? yield* persistence.getWalletsByAddresses(holderAddrs)
                       : new Map<string, PersistedWalletRecord>();
@@ -7296,12 +7300,46 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       (tapeAppearanceCount.get(row.walletAddress) ?? 0) + 1,
                     );
                   }
+                  const tapeBuyerAddrSet = new Set<string>();
+                  for (const row of stateBefore.tape) {
+                    if (row.isAnomalous || row.kind !== "buy") continue;
+                    const addr = row.walletAddress;
+                    if (!isAddress(addr) || seenCandidateAddrs.has(addr)) continue;
+                    if (KNOWN_SOLANA_CEX_ADDRESSES.has(addr)) continue;
+                    if ((tapeAppearanceCount.get(addr) ?? 0) > 6) continue;
+                    if (!Number.isFinite(row.volumeInUsd) || row.volumeInUsd < 500) continue;
+                    const inMem = stateBefore.walletsByAddress.get(addr);
+                    if (inMem && inMem.origin === "live") continue;
+                    if (directExistingMap.has(addr) || directHolderExistingMap.has(addr)) continue;
+                    tapeBuyerAddrSet.add(addr);
+                  }
+                  const tapeBuyerAddrs = [...tapeBuyerAddrSet];
+                  const directTapeExistingMap =
+                    tapeBuyerAddrs.length > 0 && persistence.getWalletsByAddresses
+                      ? yield* persistence.getWalletsByAddresses(tapeBuyerAddrs)
+                      : new Map<string, PersistedWalletRecord>();
+                  const resolveTapeExisting = (addr: string): LeaderboardWalletRow | undefined => {
+                    const inMem = stateBefore.walletsByAddress.get(addr);
+                    if (inMem && inMem.origin === "live") return inMem;
+                    const fromDb =
+                      directTapeExistingMap.get(addr) ??
+                      directHolderExistingMap.get(addr) ??
+                      directExistingMap.get(addr);
+                    if (fromDb) {
+                      const normalized = normalizeWalletRow(fromDb.wallet, fromDb.origin);
+                      return {
+                        ...normalized,
+                        scoredAt: normalized.scoredAt ?? fromDb.updatedAt,
+                      };
+                    }
+                    return inMem;
+                  };
                   const maxBuyUsdByWallet = new Map<string, number>();
                   for (const row of stateBefore.tape) {
                     if (row.isAnomalous || row.kind !== "buy") continue;
                     const addr = row.walletAddress;
                     if (!isAddress(addr) || seenCandidateAddrs.has(addr)) continue;
-                    const existingWallet = stateBefore.walletsByAddress.get(addr);
+                    const existingWallet = resolveTapeExisting(addr);
                     if (isAlreadyScoredCurrent(existingWallet)) continue;
                     if (KNOWN_SOLANA_CEX_ADDRESSES.has(addr)) continue;
                     if (

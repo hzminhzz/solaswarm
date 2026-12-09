@@ -344,7 +344,9 @@ export function g2TradeToTapeRow(
   poolMeta: StreamTrackedPoolMeta,
   wallet: Pick<LeaderboardWalletRow, "tier" | "proven" | "epistemicVerdict"> | undefined,
 ): TapeTradeRow {
-  const verdict: ApiEpistemicVerdict | null = wallet?.epistemicVerdict ?? null;
+  const rawVerdict: ApiEpistemicVerdict | null = wallet?.epistemicVerdict ?? null;
+  const verdict: ApiEpistemicVerdict | null =
+    rawVerdict === "ACTIVE_VERIFIED" && wallet?.proven !== true ? "UNMEASURED" : rawVerdict;
   const isProven = verdict === "ACTIVE_VERIFIED" && wallet?.proven === true;
   return {
     id: `ws:${frame.txHash}:${frame.poolAddress}:${frame.side}`,
@@ -413,10 +415,110 @@ export function trackedPoolToMegafilterPool(meta: StreamTrackedPoolMeta): Megafi
   };
 }
 
+export const DO_NEON_WATCHLIST_SQL =
+  "SELECT wallet_address, origin, proven, epistemic_verdict, payload_json FROM wallets WHERE origin = 'live' AND ((epistemic_verdict = 'ACTIVE_VERIFIED' AND proven = TRUE) OR epistemic_verdict = 'PARTIAL_OFF_DEX') ORDER BY CASE WHEN epistemic_verdict = 'ACTIVE_VERIFIED' THEN 0 ELSE 1 END ASC, updated_at DESC LIMIT 250";
+
 export function isWatchlistCrucibleOrSwarmVerdict(
   verdict: ApiEpistemicVerdict | null | undefined,
 ): verdict is "ACTIVE_VERIFIED" | "PARTIAL_OFF_DEX" {
   return verdict === "ACTIVE_VERIFIED" || verdict === "PARTIAL_OFF_DEX";
+}
+
+export function isEligibleWatchlistWallet(
+  wallet: Pick<LeaderboardWalletRow, "epistemicVerdict" | "proven"> | undefined,
+): wallet is Pick<LeaderboardWalletRow, "epistemicVerdict" | "proven"> {
+  if (!wallet) return false;
+  if (wallet.epistemicVerdict === "ACTIVE_VERIFIED") {
+    return wallet.proven === true;
+  }
+  return wallet.epistemicVerdict === "PARTIAL_OFF_DEX";
+}
+
+function parseWatchlistPayload(raw: unknown): LeaderboardWalletRow | null {
+  if (raw !== null && raw !== undefined && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as LeaderboardWalletRow;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as LeaderboardWalletRow;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseSqlBoolean(raw: unknown): boolean | null {
+  if (raw === true || raw === "true" || raw === "t" || raw === 1 || raw === "1") return true;
+  if (raw === false || raw === "false" || raw === "f" || raw === 0 || raw === "0") return false;
+  return null;
+}
+
+export function parseNeonWatchlistRows(
+  rows: ReadonlyArray<Record<string, unknown>>,
+): Map<string, LeaderboardWalletRow> {
+  const out = new Map<string, LeaderboardWalletRow>();
+  for (const raw of rows) {
+    const w = parseWatchlistPayload(raw.payload_json);
+    const addr =
+      typeof raw.wallet_address === "string" && raw.wallet_address.trim().length > 0
+        ? raw.wallet_address.trim()
+        : typeof w?.walletAddress === "string"
+          ? w.walletAddress.trim()
+          : "";
+    if (!w || addr.length === 0) continue;
+
+    const sqlOrigin = asNonEmptyString(raw.origin);
+    const effectiveOrigin = sqlOrigin ?? w.origin ?? "seed";
+    if (effectiveOrigin !== "live") continue;
+
+    const sqlVerdict = asNonEmptyString(raw.epistemic_verdict);
+    const verdict =
+      sqlVerdict === "ACTIVE_VERIFIED" ||
+      sqlVerdict === "PARTIAL_OFF_DEX" ||
+      sqlVerdict === "UNMEASURED" ||
+      sqlVerdict === "BOT_OR_ARB" ||
+      sqlVerdict === "FAIL"
+        ? sqlVerdict
+        : w.epistemicVerdict;
+    const sqlProven = parseSqlBoolean(raw.proven);
+    const proven = sqlProven !== null ? sqlProven : w.proven === true;
+
+    if (verdict === "ACTIVE_VERIFIED") {
+      if (!proven) continue;
+    } else if (verdict !== "PARTIAL_OFF_DEX") {
+      continue;
+    }
+
+    out.set(addr, {
+      ...w,
+      walletAddress: addr,
+      origin: "live",
+      proven: verdict === "ACTIVE_VERIFIED",
+      epistemicVerdict: verdict,
+    });
+  }
+  return out;
+}
+
+export function filterDoFallbackWatchlistWallets(
+  proven: ReadonlyArray<LeaderboardWalletRow>,
+  rejected: ReadonlyArray<LeaderboardWalletRow>,
+  liveCountHint: number,
+): Map<string, LeaderboardWalletRow> {
+  const out = new Map<string, LeaderboardWalletRow>();
+  const allLbWallets = [...proven, ...rejected];
+  const hasLiveLbWallets =
+    liveCountHint > 0 || allLbWallets.some((w) => w.origin === "live");
+  for (const w of allLbWallets) {
+    if (hasLiveLbWallets && w.origin !== "live") continue;
+    if (!isEligibleWatchlistWallet(w)) continue;
+    out.set(w.walletAddress, w);
+  }
+  return out;
 }
 
 export function shouldBroadcastG2Trade(
@@ -424,7 +526,7 @@ export function shouldBroadcastG2Trade(
   poolMeta: StreamTrackedPoolMeta,
   wallet: Pick<LeaderboardWalletRow, "epistemicVerdict" | "proven"> | undefined,
 ): boolean {
-  if (wallet && isWatchlistCrucibleOrSwarmVerdict(wallet.epistemicVerdict)) {
+  if (isEligibleWatchlistWallet(wallet)) {
     return frame.volumeInUsd >= 10;
   }
   if (poolMeta.pinnedByClient) {
