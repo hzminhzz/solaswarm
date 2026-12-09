@@ -5,29 +5,48 @@ import {
   COHORT_WINDOW_SECONDS,
   computeDeterministicHash,
   computeFreshnessStatus,
+  computeSellBlockedFromFlags,
   copyGuardExecApply,
   copyGuardExecEnabled,
   copyGuardExecInitial,
   copyGuardExecStep,
   defaultWindowSec,
+  h15mMaxLag,
+  h15mMinLag,
+  h24hMaxLag,
+  h24hMinLag,
+  h4hMaxLag,
+  h4hMinLag,
   isWithinRecencyWindow,
+  maxAnomalousBps,
+  maxExitUsdcRaw,
   maxHash,
   maxOutcomeReturnBps,
   maxPlatformFeeBps,
   maxRoundTripImpactBps,
+  maxTop1ConcentrationBps,
+  maxTradesPerDay,
   maxTransferFeeBps,
   maxWindowSec,
+  minAvgHoldSec,
   minClusters,
   minDecidedTokens,
   minOutcomeReturnBps,
   minProfitFactorBps,
   minRealizedPnlCents,
+  minRecentClosedLots14d,
   minReserveCents,
+  minTradesPerDay,
   minWindowSec,
+  PitCrucibleStore,
   SwarmFormationStore,
+  TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY,
   type CopyGuardExecEvent,
   type CopyGuardExecState,
+  type CrucibleCohort,
   type ExecVerdict,
+  type HorizonStatus,
+  type PitCrucibleState,
   type SettlementAsset,
   type SwarmDirection,
   type SwarmFormation,
@@ -39,8 +58,10 @@ import seedSnapshotJson from "../data/solaswarm-seed.json" with { type: "json" }
 import {
   COINGECKO_ATTRIBUTION,
   SOLASWARM_DISCLAIMER,
+  type ApiEpistemicVerdict,
   type AssetClass,
   type CohortBand,
+  type CohortCrucibleSummary,
   type CohortDefinition,
   type CohortId,
   type CohortMatrixCell,
@@ -69,6 +90,8 @@ import {
   type LeaderboardWalletRow,
   type MarketRegime,
   type OverviewResponse,
+  type PitCrucibleObservationRow,
+  type PitCrucibleResponse,
   type PortfolioHoldingRow,
   type PortfolioResponse,
   type ProofWallResponse,
@@ -78,6 +101,7 @@ import {
   type RegimePulse,
   type RwaAssetRow,
   type RwasResponse,
+  type SeedWalletSnapshotRow,
   type SolaSwarmSeedSnapshot,
   type SwarmFormationRow,
   type SwarmsResponse,
@@ -90,6 +114,8 @@ import {
 import { evaluateCopyGuard } from "../domain/copyguard.ts";
 import { buildWalletDiagnostic } from "../domain/diagnostics.ts";
 import {
+  CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
+  CANONICAL_SETTLEMENT_BY_MINT,
   CURATED_RWA_ALLOWLIST_MINTS,
   CURATED_RWA_ASSETS,
   CURATED_RWA_BY_MINT,
@@ -102,11 +128,13 @@ import {
   isKnownCexLabel,
   KNOWN_SOLANA_CEX_ADDRESSES,
   scoreSmartWallet,
+  toMachineEpistemicVerdict,
   type SmartWalletScore,
 } from "../domain/scoring.ts";
 import {
   SwarmPersistence,
   type PersistedFormationRow,
+  type PersistedPitCrucibleRow,
   type PersistedTokenFlowRow,
   type PersistedWalletRecord,
   type TokenFlowBucket,
@@ -122,6 +150,7 @@ import {
   type OnchainTradeRow,
   type OnchainTradesPage,
   type WalletBalanceRow,
+  type WalletPnlResult,
 } from "./coingecko.ts";
 import {
   JupiterClient,
@@ -176,6 +205,7 @@ export interface SwarmEngineShape {
   readonly getLeaderboard: () => Effect.Effect<LeaderboardResponse>;
   readonly getSwarms: () => Effect.Effect<SwarmsResponse>;
   readonly getProofWall: () => Effect.Effect<ProofWallResponse>;
+  readonly getPitCrucible: () => Effect.Effect<PitCrucibleResponse>;
   readonly getTape: () => Effect.Effect<TapeResponse>;
   readonly getRwas: () => Effect.Effect<RwasResponse>;
   readonly getHeatmap: () => Effect.Effect<HeatmapResponse>;
@@ -217,6 +247,8 @@ interface AlarmMeta {
 interface RwaRefreshMeta {
   readonly updatedAt: string;
   readonly liveMints: ReadonlyArray<string>;
+  readonly auditedAt?: string | null;
+  readonly liveAuditedMints?: ReadonlyArray<string>;
   readonly rows?: ReadonlyArray<RwaAssetRow>;
 }
 
@@ -253,6 +285,8 @@ interface EngineState {
   readonly hotPoolsUpdatedAt: string | null;
   readonly lastRwaRefreshAt: string | null;
   readonly liveRwaMints: ReadonlySet<string>;
+  readonly rwaLiveAuditedAt: string | null;
+  readonly liveAuditedRwaMints: ReadonlySet<string>;
   readonly seedTradeIds: ReadonlySet<string>;
 }
 
@@ -263,16 +297,270 @@ const PORTFOLIO_CACHE_TTL_MS = 30_000;
 const AUTO_RESOLVE_AGE_SEC = 7 * 24 * 60 * 60;
 const MAX_TAPE_ROWS = 120;
 const MAX_SUBREQUESTS_PER_TICK = 18;
-const SCORING_HEURISTIC_EPOCH_ISO = "2026-12-08T04:52:00.000Z";
+const SCORING_HEURISTIC_EPOCH_ISO = "2026-12-08T20:00:00Z";
+
+function normalizeWalletRow(
+  raw: SeedWalletSnapshotRow | LeaderboardWalletRow,
+  originOverride?: DataOrigin,
+): LeaderboardWalletRow {
+  const origin: DataOrigin = originOverride ?? raw.origin ?? "seed";
+  const nonOffDexBotSignals = raw.botSignals.filter((s) => s !== "off_dex_inventory_taint");
+  const hasRealBotSignal = nonOffDexBotSignals.length > 0;
+  const legacyOnlyOffDex =
+    !raw.proven &&
+    !hasRealBotSignal &&
+    (raw.botSignals.includes("off_dex_inventory_taint") ||
+      raw.leakArchetype === "off_dex_inventory_taint");
+
+  const ledgerCoverageBps =
+    typeof raw.ledgerCoverageBps === "number" && Number.isFinite(raw.ledgerCoverageBps)
+      ? Math.min(10_000, Math.max(0, Math.round(raw.ledgerCoverageBps)))
+      : Math.min(10_000, Math.max(0, Math.round((1 - (raw.offDexTaintPct ?? 0)) * 10_000)));
+
+  let epistemicVerdict: ApiEpistemicVerdict;
+  if (raw.epistemicVerdict !== undefined && !(raw.epistemicVerdict === "ACTIVE_VERIFIED" && !raw.proven)) {
+    epistemicVerdict = raw.epistemicVerdict;
+  } else if (raw.proven) {
+    epistemicVerdict = "ACTIVE_VERIFIED";
+  } else if (legacyOnlyOffDex) {
+    epistemicVerdict = "PARTIAL_OFF_DEX";
+  } else if (raw.isMarketMakerOrArb || hasRealBotSignal) {
+    epistemicVerdict = "BOT_OR_ARB";
+  } else if (raw.decidedTokens < minDecidedTokens) {
+    epistemicVerdict = "UNMEASURED";
+  } else {
+    epistemicVerdict = "FAIL";
+  }
+
+  const proven = epistemicVerdict === "ACTIVE_VERIFIED";
+  const isMarketMakerOrArb =
+    epistemicVerdict === "PARTIAL_OFF_DEX" ? false : Boolean(raw.isMarketMakerOrArb);
+  const botSignals =
+    epistemicVerdict === "PARTIAL_OFF_DEX" ? nonOffDexBotSignals : raw.botSignals;
+
+  return {
+    ...raw,
+    origin,
+    proven,
+    isMarketMakerOrArb,
+    botSignals,
+    epistemicVerdict,
+    ledgerCoverageBps,
+    top1ConcentrationBps:
+      typeof raw.top1ConcentrationBps === "number" && Number.isFinite(raw.top1ConcentrationBps)
+        ? Math.min(10_000, Math.max(0, Math.round(raw.top1ConcentrationBps)))
+        : proven
+          ? 1500
+          : 0,
+    recentClosedLots14d:
+      typeof raw.recentClosedLots14d === "number" && Number.isFinite(raw.recentClosedLots14d)
+        ? Math.max(0, Math.trunc(raw.recentClosedLots14d))
+        : proven
+          ? 2
+          : 0,
+    g2CurrencyPass: raw.g2CurrencyPass !== undefined ? Boolean(raw.g2CurrencyPass) : proven,
+    g2CurrencyStatus:
+      raw.g2CurrencyStatus !== undefined ? raw.g2CurrencyStatus : proven ? "PASS" : "UNMEASURED",
+    heldBagDrawdownBps:
+      raw.heldBagDrawdownBps !== undefined ? raw.heldBagDrawdownBps : proven ? 0 : null,
+    heldBagMtmStatus:
+      raw.heldBagMtmStatus !== undefined
+        ? raw.heldBagMtmStatus
+        : proven
+          ? "VERIFIED"
+          : "UNMEASURED",
+    verifiedHeldUnrealizedPnlUsd:
+      raw.verifiedHeldUnrealizedPnlUsd !== undefined
+        ? raw.verifiedHeldUnrealizedPnlUsd
+        : proven
+          ? 0
+          : null,
+    unpricedHeldCostUsd:
+      typeof raw.unpricedHeldCostUsd === "number" && Number.isFinite(raw.unpricedHeldCostUsd)
+        ? raw.unpricedHeldCostUsd
+        : 0,
+    measuredHoldSec:
+      raw.measuredHoldSec !== undefined ? raw.measuredHoldSec : (raw.avgHoldSec ?? null),
+    profitFactor: raw.profitFactor ?? null,
+    avgHoldSec: raw.avgHoldSec ?? null,
+    tradesPerDay: raw.tradesPerDay ?? null,
+  };
+}
+
+function persistedCrucibleRowToState(row: PersistedPitCrucibleRow): PitCrucibleState {
+  const cohort: CrucibleCohort =
+    row.epistemicVerdict === "ACTIVE_VERIFIED" ? "ActiveVerified" : "PartialOffDex";
+  return {
+    phase: row.phase,
+    cohort,
+    signalTs: row.signalTs,
+    t0RecordedAt: row.t0RecordedAt,
+    t0EntryOutRaw: row.t0EntryOutRaw,
+    t0RtImpactBps: row.t0RtImpactBps,
+    h15mStatus: row.h15mStatus,
+    h15mTs: row.h15mStatus === "HPending" ? 0 : (row.h15mTs ?? 0),
+    h15mExitUsdcRaw: row.h15mStatus === "HQuoted" ? (row.h15mExitUsdcRaw ?? 0) : 0,
+    h15mNetReturnBps:
+      row.h15mStatus === "HQuoted"
+        ? (row.h15mNetReturnBps ?? 0)
+        : row.h15mStatus === "HUnroutable"
+          ? -10000
+          : 0,
+    h4hStatus: row.h4hStatus,
+    h4hTs: row.h4hStatus === "HPending" ? 0 : (row.h4hTs ?? 0),
+    h4hExitUsdcRaw: row.h4hStatus === "HQuoted" ? (row.h4hExitUsdcRaw ?? 0) : 0,
+    h4hNetReturnBps:
+      row.h4hStatus === "HQuoted"
+        ? (row.h4hNetReturnBps ?? 0)
+        : row.h4hStatus === "HUnroutable"
+          ? -10000
+          : 0,
+    h24hStatus: row.h24hStatus,
+    h24hTs: row.h24hStatus === "HPending" ? 0 : (row.h24hTs ?? 0),
+    h24hExitUsdcRaw: row.h24hStatus === "HQuoted" ? (row.h24hExitUsdcRaw ?? 0) : 0,
+    h24hNetReturnBps:
+      row.h24hStatus === "HQuoted"
+        ? (row.h24hNetReturnBps ?? 0)
+        : row.h24hStatus === "HUnroutable"
+          ? -10000
+          : 0,
+    clock: row.clock,
+  };
+}
+
+function stateToPersistedCrucibleRow(
+  observationId: string,
+  walletAddress: string,
+  tokenMint: string,
+  tokenSymbol: string,
+  state: PitCrucibleState,
+): PersistedPitCrucibleRow {
+  const epistemicVerdict: "ACTIVE_VERIFIED" | "PARTIAL_OFF_DEX" =
+    state.cohort === "PartialOffDex" ? "PARTIAL_OFF_DEX" : "ACTIVE_VERIFIED";
+  const phase: "Open" | "Complete" = state.phase === "Complete" ? "Complete" : "Open";
+
+  const mapNetReturn = (status: HorizonStatus, bps: number): number | null => {
+    if (status === "HQuoted") return bps;
+    if (status === "HUnroutable") return -10000;
+    return null;
+  };
+  const mapExitRaw = (status: HorizonStatus, raw: number): number | null => {
+    if (status === "HQuoted") return raw;
+    if (status === "HUnroutable") return 0;
+    return null;
+  };
+
+  return {
+    observationId,
+    walletAddress,
+    epistemicVerdict,
+    tokenMint,
+    tokenSymbol,
+    signalTs: state.signalTs,
+    t0RecordedAt: state.t0RecordedAt,
+    t0EntryOutRaw: state.t0EntryOutRaw,
+    t0RtImpactBps: state.t0RtImpactBps,
+    phase,
+    h15mStatus: state.h15mStatus,
+    h15mTs: state.h15mStatus === "HPending" ? null : state.h15mTs,
+    h15mExitUsdcRaw: mapExitRaw(state.h15mStatus, state.h15mExitUsdcRaw),
+    h15mNetReturnBps: mapNetReturn(state.h15mStatus, state.h15mNetReturnBps),
+    h4hStatus: state.h4hStatus,
+    h4hTs: state.h4hStatus === "HPending" ? null : state.h4hTs,
+    h4hExitUsdcRaw: mapExitRaw(state.h4hStatus, state.h4hExitUsdcRaw),
+    h4hNetReturnBps: mapNetReturn(state.h4hStatus, state.h4hNetReturnBps),
+    h24hStatus: state.h24hStatus,
+    h24hTs: state.h24hStatus === "HPending" ? null : state.h24hTs,
+    h24hExitUsdcRaw: mapExitRaw(state.h24hStatus, state.h24hExitUsdcRaw),
+    h24hNetReturnBps: mapNetReturn(state.h24hStatus, state.h24hNetReturnBps),
+    clock: state.clock,
+  };
+}
+
+function toPublicCrucibleRow(row: PersistedPitCrucibleRow): PitCrucibleObservationRow {
+  return {
+    observationId: row.observationId,
+    walletAddress: row.walletAddress,
+    epistemicVerdict: row.epistemicVerdict,
+    tokenMint: row.tokenMint,
+    tokenSymbol: row.tokenSymbol,
+    signalTs: row.signalTs,
+    t0RecordedAt: row.t0RecordedAt,
+    t0EntryOutRaw: row.t0EntryOutRaw,
+    t0RtImpactBps: row.t0RtImpactBps,
+    phase: row.phase,
+    h15mStatus: row.h15mStatus,
+    h15mTs: row.h15mTs,
+    h15mNetReturnBps: row.h15mNetReturnBps,
+    h4hStatus: row.h4hStatus,
+    h4hTs: row.h4hTs,
+    h4hNetReturnBps: row.h4hNetReturnBps,
+    h24hStatus: row.h24hStatus,
+    h24hTs: row.h24hTs,
+    h24hNetReturnBps: row.h24hNetReturnBps,
+  };
+}
+
+function summarizeCrucibleCohort(
+  rows: ReadonlyArray<PitCrucibleObservationRow>,
+): CohortCrucibleSummary {
+  let completeCount = 0;
+  let unroutableCount = 0;
+  const t0Impacts: number[] = [];
+  const r15m: number[] = [];
+  const r4h: number[] = [];
+  const r24h: number[] = [];
+
+  for (const row of rows) {
+    if (row.phase === "Complete") completeCount += 1;
+    if (
+      row.h15mStatus === "HUnroutable" ||
+      row.h4hStatus === "HUnroutable" ||
+      row.h24hStatus === "HUnroutable"
+    ) {
+      unroutableCount += 1;
+    }
+    t0Impacts.push(row.t0RtImpactBps);
+    if (
+      (row.h15mStatus === "HQuoted" || row.h15mStatus === "HUnroutable") &&
+      row.h15mNetReturnBps !== null
+    ) {
+      r15m.push(row.h15mNetReturnBps);
+    }
+    if (
+      (row.h4hStatus === "HQuoted" || row.h4hStatus === "HUnroutable") &&
+      row.h4hNetReturnBps !== null
+    ) {
+      r4h.push(row.h4hNetReturnBps);
+    }
+    if (
+      (row.h24hStatus === "HQuoted" || row.h24hStatus === "HUnroutable") &&
+      row.h24hNetReturnBps !== null
+    ) {
+      r24h.push(row.h24hNetReturnBps);
+    }
+  }
+
+  return {
+    count: rows.length,
+    completeCount,
+    unroutableCount,
+    medianT0RtImpactBps: computeMedianNullable(t0Impacts),
+    median15mNetBps: computeMedianNullable(r15m),
+    median4hNetBps: computeMedianNullable(r4h),
+    median24hNetBps: computeMedianNullable(r24h),
+  };
+}
 
 function isAlreadyScoredCurrent(w: LeaderboardWalletRow | undefined): boolean {
   if (!w || w.origin !== "live") return false;
-  if (w.proven) return true;
   if (w.scoredAt !== undefined && w.scoredAt !== null && w.scoredAt >= SCORING_HEURISTIC_EPOCH_ISO) {
     return true;
   }
+  if (w.proven) return false;
   if (
     w.leakArchetype !== "off_dex_inventory_taint" &&
+    w.epistemicVerdict !== "PARTIAL_OFF_DEX" &&
     !w.botSignals.includes("off_dex_inventory_taint") &&
     !w.botSignals.includes("atomic_arb_bot")
   ) {
@@ -364,7 +652,7 @@ const COHORT_DEFINITIONS: ReadonlyArray<CohortDefinition> = [
     label: "Rejected Bots/MMs",
     shortLabel: "Bots/MMs",
     band: "skill" satisfies CohortBand,
-    description: "Filtered MEV, market-maker, arb, and off-DEX tainted wallets (contrarian counter-signal)",
+    description: "Filtered MEV, market-maker, and arb bot wallets (contrarian counter-signal)",
     isContrarian: true,
   },
   {
@@ -390,18 +678,25 @@ const COHORT_DEFINITIONS: ReadonlyArray<CohortDefinition> = [
   },
 ];
 
+function isBotWallet(w: LeaderboardWalletRow): boolean {
+  if (w.epistemicVerdict === "ACTIVE_VERIFIED" || w.epistemicVerdict === "PARTIAL_OFF_DEX") {
+    return false;
+  }
+  return (
+    w.epistemicVerdict === "BOT_OR_ARB" ||
+    w.isMarketMakerOrArb ||
+    w.leakArchetype === "market_maker_or_arb_bot" ||
+    w.leakArchetype === "mev_or_anomalous_flow"
+  );
+}
+
 function classifyWalletCohorts(w: LeaderboardWalletRow): ReadonlyArray<CohortId> {
   const cohorts: CohortId[] = [];
-  const isBot =
-    !w.proven &&
-    (w.isMarketMakerOrArb ||
-      w.leakArchetype === "market_maker_or_arb_bot" ||
-      w.leakArchetype === "mev_or_anomalous_flow" ||
-      w.leakArchetype === "off_dex_inventory_taint");
+  const isBot = isBotWallet(w);
 
-  if (w.proven && w.tier === "A") {
+  if (w.epistemicVerdict === "ACTIVE_VERIFIED" && w.proven && w.tier === "A") {
     cohorts.push("tier_a");
-  } else if (w.proven && w.tier === "B") {
+  } else if (w.epistemicVerdict === "ACTIVE_VERIFIED" && w.proven && w.tier === "B") {
     cohorts.push("tier_b");
   } else if (isBot) {
     cohorts.push("rejected_bots");
@@ -424,16 +719,13 @@ function classifyWalletCohorts(w: LeaderboardWalletRow): ReadonlyArray<CohortId>
   return cohorts;
 }
 
-function classifyFlowBucket(w: LeaderboardWalletRow | undefined): TokenFlowBucket {
+function classifyFlowBucket(w: LeaderboardWalletRow | undefined): TokenFlowBucket | null {
   if (w === undefined) return "bot";
-  const isBot =
-    !w.proven &&
-    (w.isMarketMakerOrArb ||
-      w.leakArchetype === "market_maker_or_arb_bot" ||
-      w.leakArchetype === "mev_or_anomalous_flow" ||
-      w.leakArchetype === "off_dex_inventory_taint");
-  if (w.proven || (!isBot && w.realizedPnlUsd > 0)) {
+  if (w.epistemicVerdict === "ACTIVE_VERIFIED" && w.proven) {
     return "proven";
+  }
+  if (w.epistemicVerdict === "PARTIAL_OFF_DEX") {
+    return null;
   }
   return "bot";
 }
@@ -675,6 +967,17 @@ function toLeaderboardRow(
     tier: score.tier,
     skillScore: score.skillScore,
     proven: score.proven,
+    epistemicVerdict: score.epistemicVerdict,
+    ledgerCoverageBps: score.ledgerCoverageBps,
+    top1ConcentrationBps: score.top1ConcentrationBps,
+    recentClosedLots14d: score.recentClosedLots14d,
+    g2CurrencyPass: score.g2CurrencyPass,
+    g2CurrencyStatus: score.g2CurrencyStatus,
+    heldBagDrawdownBps: score.heldBagDrawdownBps,
+    heldBagMtmStatus: score.heldBagMtmStatus,
+    verifiedHeldUnrealizedPnlUsd: score.verifiedHeldUnrealizedPnlUsd,
+    unpricedHeldCostUsd: score.unpricedHeldCostUsd,
+    measuredHoldSec: score.measuredHoldSec,
     decidedTokens: score.decidedTokens,
     winningTokens: score.winningTokens,
     losingTokens: score.losingTokens,
@@ -728,7 +1031,7 @@ function computeUniverseFunnel(
   let sybilCollapsed = 0;
 
   for (const w of wallets) {
-    if (w.proven) {
+    if (w.epistemicVerdict === "ACTIVE_VERIFIED" && w.proven) {
       provenTotal += 1;
       if (w.tier === "A") provenTierA += 1;
       else if (w.tier === "B") provenTierB += 1;
@@ -737,14 +1040,13 @@ function computeUniverseFunnel(
       } else {
         provenClusterIds.add(w.funderClusterId);
       }
-    } else if (
-      w.isMarketMakerOrArb ||
-      w.leakArchetype === "market_maker_or_arb_bot" ||
-      w.leakArchetype === "mev_or_anomalous_flow" ||
-      w.leakArchetype === "off_dex_inventory_taint"
-    ) {
+    } else if (isBotWallet(w)) {
       botsRejected += 1;
-    } else if (w.leakArchetype === "insufficient_sample") {
+    } else if (
+      w.epistemicVerdict === "PARTIAL_OFF_DEX" ||
+      w.epistemicVerdict === "UNMEASURED" ||
+      w.leakArchetype === "insufficient_sample"
+    ) {
       insufficientSampleRejected += 1;
     } else {
       negativePnlRejected += 1;
@@ -831,6 +1133,7 @@ function buildPlaceholderRwaRow(
     tokenMint: def.mint,
     symbol: def.symbol,
     verdict,
+    sellBlocked: isBlockedControl,
     reasons: isBlockedControl
       ? ["Token-2022 DefaultAccountState is Frozen (requires issuer KYC allowlist)"]
       : ["Curated RWA issuer controls present (awaiting live refresh)"],
@@ -850,6 +1153,13 @@ function buildPlaceholderRwaRow(
     transferHookProgramId: null,
     scaledUiMultiplier: null,
     curatedRwaAllowlisted: def.curatedRwaAllowlisted,
+    canonicalSettlementAllowlisted: false,
+    dormantHookAuthority: null,
+    transferFeeConfigAuthority: null,
+    pendingScaledUiMultiplier: null,
+    pendingScaledUiEffectiveTs: null,
+    unknownExtensionDiscriminants: [],
+    depthClip10kImpactBps: null,
     poolReserveUsd: null,
     roundTripImpactBps: null,
     routeDexes: [],
@@ -914,6 +1224,7 @@ function persistedToSwarmRow(row: PersistedFormationRow): SwarmFormationRow {
 
 function buildFallbackMintAudit(mint: string): MintAudit {
   const allowlisted = CURATED_RWA_ALLOWLIST_MINTS.has(mint);
+  const canonicalAllowlisted = CANONICAL_SETTLEMENT_ALLOWLIST_MINTS.has(mint);
   const def = CURATED_RWA_BY_MINT.get(mint);
   const frozen = def?.isNegativeControl === true;
   return {
@@ -928,14 +1239,25 @@ function buildFallbackMintAudit(mint: string): MintAudit {
     extensionKinds: frozen ? ["DefaultAccountState"] : [],
     transferFeeBps: 0,
     maxTransferFeeBps: 0,
+    transferFeeConfigAuthority: null,
     permanentDelegate: null,
     pausable: false,
     paused: false,
     defaultAccountStateFrozen: frozen,
     scaledUiMultiplier: null,
+    pendingScaledUiMultiplier: null,
+    pendingScaledUiEffectiveTs: null,
     nonTransferable: false,
     transferHookProgramId: null,
+    dormantHookAuthority: null,
+    mintCloseAuthority: null,
+    interestRateAuthority: null,
+    confidentialTransferMint: false,
+    confidentialMintBurn: false,
+    permissionedBurn: false,
+    unknownExtensionDiscriminants: [],
     curatedRwaAllowlisted: allowlisted,
+    canonicalSettlementAllowlisted: canonicalAllowlisted,
     blockingToken2022Flags: frozen ? 1 : 0,
   };
 }
@@ -1074,6 +1396,8 @@ function toExecVerdict(verdict: CopyGuardVerdict): ExecVerdict {
       return "Safe";
     case "CAUTION":
       return "Caution";
+    case "UNMEASURED":
+      return "Unmeasured";
     case "BLOCKED":
       return "Blocked";
   }
@@ -1087,6 +1411,15 @@ function toSettlementAsset(inputMint: string): SettlementAsset {
   return inputMint === SOL_NATIVE_MINT ? "Sol" : "Usdc";
 }
 
+function parseOptionalFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
 function classifyCopyGuardAuditMachineCode(
   copyGuard: CopyGuardAssessment,
   hasRoute: boolean,
@@ -1094,10 +1427,24 @@ function classifyCopyGuardAuditMachineCode(
   if (copyGuard.verdict === "SAFE") {
     return "PASS_SAFE";
   }
+  if (copyGuard.verdict === "UNMEASURED") {
+    return "PASS_UNMEASURED_DEPTH";
+  }
   if (copyGuard.verdict === "CAUTION") {
+    if (
+      copyGuard.dormantHookAuthority !== null &&
+      copyGuard.dormantHookAuthority !== undefined &&
+      !copyGuard.curatedRwaAllowlisted &&
+      !copyGuard.canonicalSettlementAllowlisted
+    ) {
+      return "CAUTION_DORMANT_HOOK";
+    }
     return copyGuard.curatedRwaAllowlisted
       ? "PASS_CAUTION_ALLOWLISTED_RWA"
       : "PASS_CAUTION_WARN";
+  }
+  if ((copyGuard.unknownExtensionDiscriminants?.length ?? 0) > 0) {
+    return "BLOCK_UNKNOWN_EXTENSION";
   }
   if (copyGuard.defaultAccountStateFrozen) {
     return "BLOCK_FROZEN_DEFAULT";
@@ -1108,11 +1455,22 @@ function classifyCopyGuardAuditMachineCode(
   if (Math.max(copyGuard.transferFeeBps, copyGuard.maxTransferFeeBps) > maxTransferFeeBps) {
     return "BLOCK_TRANSFER_FEE_EXCEEDED";
   }
+  if ((copyGuard.blockingToken2022Flags & TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY) !== 0) {
+    return "BLOCK_MUTABLE_FEE_AUTHORITY";
+  }
   if (copyGuard.blockingToken2022Flags !== 0) {
     return "BLOCK_UNALLOWLISTED_AUTHORITY";
   }
   if (!hasRoute) {
     return "BLOCK_NO_ROUTE";
+  }
+  if (
+    (copyGuard.depthClip10kImpactBps !== null &&
+      copyGuard.depthClip10kImpactBps !== undefined &&
+      copyGuard.depthClip10kImpactBps > 1500) ||
+    copyGuard.reasons.some((r) => r.startsWith("Thin depth cliff:"))
+  ) {
+    return "BLOCK_THIN_DEPTH_CLIFF";
   }
   return "BLOCK_LIQUIDITY_OR_SLIPPAGE";
 }
@@ -1120,12 +1478,18 @@ function classifyCopyGuardAuditMachineCode(
 function buildProofWallSummary(
   entries: ReadonlyArray<ProofWallRow>,
 ): ProofWallResponse["summary"] {
+  const liveEntries = entries.filter((row) => row.origin === "live");
+  const seedCount = entries.length - liveEntries.length;
+  // Quarantine synthetic seed rows from KPIs whenever live Proof Wall entries exist
+  const kpiRows = liveEntries.length > 0 ? liveEntries : entries;
+  const kpiOrigin: "live" | "seed" = liveEntries.length > 0 ? "live" : "seed";
+
   let activeCount = 0;
   let resolvedCount = 0;
   let hitCount = 0;
   const returnsForMedian: number[] = [];
 
-  for (const row of entries) {
+  for (const row of kpiRows) {
     if (row.outcomeRecorded) {
       resolvedCount += 1;
       if (row.outcomeReturnBps > 0) hitCount += 1;
@@ -1136,15 +1500,18 @@ function buildProofWallSummary(
   }
 
   return {
-    totalEntries: entries.length,
+    totalEntries: kpiRows.length,
     activeCount,
     resolvedCount,
     hitCount,
     hitRate: resolvedCount > 0 ? Math.round((hitCount / resolvedCount) * 1000) / 1000 : null,
     medianReturnBps: computeMedianNullable(returnsForMedian),
+    liveCount: liveEntries.length,
+    seedCount,
+    kpiOrigin,
     formalGuarantee: {
       engine: "Vibestack 0.4.0 (Quint + Dafny)",
-      dafnyObligationsProved: 130,
+      dafnyObligationsProved: 168,
       mutantsKilledPct: 100,
       writeOnceSqlTriggers: true,
     },
@@ -1178,6 +1545,9 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
         const persistence = yield* SwarmPersistence;
         const singleFlight = yield* SingleFlight;
         const copyGuardExecStateRef = yield* Ref.make<CopyGuardExecState>(copyGuardExecInitial);
+        const pitCrucibleStore = yield* Effect.gen(function* () {
+          return yield* PitCrucibleStore;
+        }).pipe(Effect.provide(PitCrucibleStore.layer));
 
         const applyCopyGuardExecEvent = <E extends CopyGuardExecEvent>(event: E) =>
           Effect.gen(function* () {
@@ -1227,6 +1597,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           }
         }
 
+        // 2b. Rehydrate persisted PIT Crucible observations into PitCrucibleStore
+        const persistedCrucibleRows = yield* persistence.listPitCrucibleObservations();
+        for (const row of persistedCrucibleRows) {
+          yield* Effect.exit(
+            pitCrucibleStore.rehydrate(row.observationId, persistedCrucibleRowToState(row)),
+          );
+        }
+
         // 3. Hydrate persisted wallets and coordinator metadata (survives DO eviction)
         const [
           persistedWallets,
@@ -1236,6 +1614,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           persistedTape,
           persistedPulse,
           persistedRwaRefresh,
+          persistedProofWallPrices,
         ] = yield* Effect.all([
           persistence.listWallets(),
           persistence.getMeta<AlarmMeta>("alarm_state"),
@@ -1246,18 +1625,22 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           persistence.getMeta<ReadonlyArray<TapeTradeRow>>("recent_tape"),
           persistence.getMeta<RegimePulse>("regime_pulse"),
           persistence.getMeta<RwaRefreshMeta>("rwa_refresh"),
+          persistence.getMeta<{
+            readonly updatedAt: string;
+            readonly prices: Readonly<Record<string, number>>;
+          }>("proof_wall_prices"),
         ]);
 
         // 4. Build initial engine state maps from seed + persisted overlays (live always wins)
         const walletsByAddress = new Map<string, LeaderboardWalletRow>();
         for (const w of seed.wallets) {
-          walletsByAddress.set(w.walletAddress, { ...w, origin: "seed" as const });
+          walletsByAddress.set(w.walletAddress, normalizeWalletRow(w, "seed"));
         }
         for (const rec of persistedWallets) {
-          walletsByAddress.set(rec.wallet.walletAddress, {
-            ...rec.wallet,
-            origin: rec.origin,
-            scoredAt: rec.wallet.scoredAt ?? rec.updatedAt,
+          const normalized = normalizeWalletRow(rec.wallet, rec.origin);
+          walletsByAddress.set(normalized.walletAddress, {
+            ...normalized,
+            scoredAt: normalized.scoredAt ?? rec.updatedAt,
           });
         }
 
@@ -1329,6 +1712,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             }
             const vol = roundUsd2(Math.max(0, t.volumeInUsd));
             if (!Number.isFinite(vol) || vol <= 0) continue;
+            const bucket = classifyFlowBucket(wallet);
+            if (bucket === null) continue;
             seedFlows.push({
               flowId: `seed:tape:${t.id}`,
               walletAddress: t.walletAddress,
@@ -1339,7 +1724,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               blockTs: Math.max(1, parseTimestampSec(t.blockTimestamp, seedFallbackSec)),
               origin: "seed",
               recordedAt: seed.generatedAt,
-              bucket: classifyFlowBucket(wallet),
+              bucket,
             });
           }
           for (const sw of seed.swarms) {
@@ -1358,6 +1743,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             for (const addr of sw.walletAddresses) {
               const wallet = walletsByAddress.get(addr);
               if (!wallet) continue;
+              const bucket = classifyFlowBucket(wallet);
+              if (bucket === null) continue;
               seedFlows.push({
                 flowId: `seed:swarm:${sw.formationKey}:${addr}`,
                 walletAddress: addr,
@@ -1368,7 +1755,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 blockTs,
                 origin: "seed",
                 recordedAt: seed.generatedAt,
-                bucket: classifyFlowBucket(wallet),
+                bucket,
               });
             }
           }
@@ -1385,11 +1772,20 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           Array.isArray(persistedRwaRefresh.rows) &&
           persistedRwaRefresh.rows.length > 0;
         const liveRwaMints = new Set<string>();
+        const liveAuditedRwaMints = new Set<string>();
 
         const marketHoursInit = getUsEquitiesMarketHoursStatus();
         const rwasByMint = new Map<string, RwaAssetRow>();
         for (const rwa of seed.rwas) {
-          rwasByMint.set(rwa.mint, rwa);
+          rwasByMint.set(rwa.mint, {
+            ...rwa,
+            copyGuard: {
+              ...rwa.copyGuard,
+              sellBlocked:
+                rwa.copyGuard.sellBlocked ??
+                computeSellBlockedFromFlags(rwa.copyGuard.blockingToken2022Flags),
+            },
+          });
         }
         for (const def of CURATED_RWA_ASSETS) {
           if (!rwasByMint.has(def.mint)) {
@@ -1402,15 +1798,38 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             persistedRwaRefresh.liveMints.length > 0
               ? new Set(persistedRwaRefresh.liveMints)
               : null;
+          const allowedAuditedMints =
+            Array.isArray(persistedRwaRefresh.liveAuditedMints) &&
+            persistedRwaRefresh.liveAuditedMints.length > 0
+              ? new Set(persistedRwaRefresh.liveAuditedMints)
+              : null;
           for (const liveRow of persistedRwaRefresh.rows) {
-            rwasByMint.set(liveRow.mint, liveRow);
+            rwasByMint.set(liveRow.mint, {
+              ...liveRow,
+              copyGuard: {
+                ...liveRow.copyGuard,
+                sellBlocked:
+                  liveRow.copyGuard.sellBlocked ??
+                  computeSellBlockedFromFlags(liveRow.copyGuard.blockingToken2022Flags),
+              },
+            });
             if (allowedLiveMints === null || allowedLiveMints.has(liveRow.mint)) {
               liveRwaMints.add(liveRow.mint);
+            }
+            if (allowedAuditedMints !== null && allowedAuditedMints.has(liveRow.mint)) {
+              liveAuditedRwaMints.add(liveRow.mint);
             }
           }
         }
         const hydratedLastRwaRefreshAt =
           hasPersistedRwaRows && liveRwaMints.size > 0 ? persistedRwaRefresh.updatedAt : null;
+        const hydratedRwaLiveAuditedAt =
+          hasPersistedRwaRows &&
+          liveAuditedRwaMints.size > 0 &&
+          typeof persistedRwaRefresh.auditedAt === "string" &&
+          persistedRwaRefresh.auditedAt.length > 0
+            ? persistedRwaRefresh.auditedAt
+            : null;
 
         const tokenMetaByMint = new Map<string, TokenMetaRecord>();
         for (const rwa of rwasByMint.values()) {
@@ -1440,16 +1859,73 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           }
         }
         for (const sw of swarmsByKey.values()) {
+          const existingMeta = tokenMetaByMint.get(sw.tokenMint);
+          const swPrice = sw.currentPriceUsd ?? sw.entryPriceMicroUsd / 1_000_000;
+          // Never overwrite fresher live tokenMetaByMint price with stale seed swarm price
+          if (
+            existingMeta !== undefined &&
+            existingMeta.priceUsd !== null &&
+            existingMeta.priceUsd > 0 &&
+            sw.origin === "seed"
+          ) {
+            continue;
+          }
+          const hotPoolsTs = alarmMeta?.hotPoolsUpdatedAt ?? null;
+          const keepExistingPrice =
+            existingMeta !== undefined &&
+            existingMeta.priceUsd !== null &&
+            existingMeta.priceUsd > 0 &&
+            (sw.currentPriceUsd === null || (hotPoolsTs !== null && hotPoolsTs > sw.updatedAt));
           tokenMetaByMint.set(sw.tokenMint, {
             mint: sw.tokenMint,
-            symbol: sw.symbol,
-            name: sw.name,
-            poolAddress: sw.poolAddress,
-            dexId: sw.dexId,
-            priceUsd: sw.currentPriceUsd ?? sw.entryPriceMicroUsd / 1_000_000,
-            reserveInUsd: sw.poolReserveUsd,
-            gtScore: tokenMetaByMint.get(sw.tokenMint)?.gtScore ?? null,
+            symbol: existingMeta?.symbol ?? sw.symbol,
+            name: existingMeta?.name ?? sw.name,
+            poolAddress: existingMeta?.poolAddress ?? sw.poolAddress,
+            dexId: existingMeta?.dexId ?? sw.dexId,
+            priceUsd: keepExistingPrice ? existingMeta.priceUsd : swPrice,
+            reserveInUsd:
+              existingMeta && existingMeta.reserveInUsd > 0
+                ? existingMeta.reserveInUsd
+                : sw.poolReserveUsd,
+            gtScore: existingMeta?.gtScore ?? null,
           });
+        }
+        if (
+          persistedProofWallPrices !== null &&
+          persistedProofWallPrices.prices &&
+          typeof persistedProofWallPrices.prices === "object"
+        ) {
+          const proofPricesTs =
+            typeof persistedProofWallPrices.updatedAt === "string"
+              ? persistedProofWallPrices.updatedAt
+              : null;
+          const hotPoolsTs = alarmMeta?.hotPoolsUpdatedAt ?? null;
+          for (const [mint, livePrice] of Object.entries(persistedProofWallPrices.prices)) {
+            if (typeof livePrice !== "number" || !Number.isFinite(livePrice) || livePrice <= 0) {
+              continue;
+            }
+            const existingMeta = tokenMetaByMint.get(mint);
+            if (
+              existingMeta !== undefined &&
+              existingMeta.priceUsd !== null &&
+              existingMeta.priceUsd > 0 &&
+              hotPoolsTs !== null &&
+              proofPricesTs !== null &&
+              hotPoolsTs > proofPricesTs
+            ) {
+              continue;
+            }
+            tokenMetaByMint.set(mint, {
+              mint,
+              symbol: existingMeta?.symbol ?? mint.slice(0, 6),
+              name: existingMeta?.name ?? null,
+              poolAddress: existingMeta?.poolAddress ?? mint,
+              dexId: existingMeta?.dexId ?? null,
+              priceUsd: livePrice,
+              reserveInUsd: existingMeta?.reserveInUsd ?? 0,
+              gtScore: existingMeta?.gtScore ?? null,
+            });
+          }
         }
 
         const initialFunnel =
@@ -1479,6 +1955,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           hotPoolsUpdatedAt: alarmMeta?.hotPoolsUpdatedAt ?? null,
           lastRwaRefreshAt: hydratedLastRwaRefreshAt,
           liveRwaMints,
+          rwaLiveAuditedAt: hydratedRwaLiveAuditedAt,
+          liveAuditedRwaMints,
           seedTradeIds,
         });
 
@@ -1513,6 +1991,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               }));
             }
             const state = yield* Ref.get(stateRef);
+            const cgExec = yield* Ref.get(copyGuardExecStateRef);
             const usage = yield* persistence.getCreditUsage();
             const proofRows = yield* persistence.listProofWall();
             let proven = 0;
@@ -1590,6 +2069,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               proofWallCount: proofRows.length,
               proofWallLiveCount,
               proofWallSeedCount,
+              copyGuardExec: {
+                auditCount: cgExec.auditCount,
+                blockedRefusalCount: cgExec.blockedRefusalCount,
+                simExecutionCount: cgExec.simExecutionCount,
+                b2bAuditCoingeckoCredits: cgExec.b2bAuditCoingeckoCredits,
+                lastVerdict: cgExec.verdict,
+                lastSellBlocked: cgExec.sellBlocked,
+              },
               attribution: COINGECKO_ATTRIBUTION,
             };
           });
@@ -1597,6 +2084,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
         const getIntelligenceState: SwarmEngineShape["getIntelligenceState"] = () =>
           Effect.gen(function* () {
             const state = yield* Ref.get(stateRef);
+            const cgExec = yield* Ref.get(copyGuardExecStateRef);
             const flows = yield* persistence.listTokenFlows({ limit: 3500 });
 
             let liveWalletCount = 0;
@@ -1659,6 +2147,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               liveFlowCount,
               provenFlowCount,
               botFlowCount,
+              copyGuardExec: {
+                auditCount: cgExec.auditCount,
+                blockedRefusalCount: cgExec.blockedRefusalCount,
+                simExecutionCount: cgExec.simExecutionCount,
+                b2bAuditCoingeckoCredits: cgExec.b2bAuditCoingeckoCredits,
+                lastVerdict: cgExec.verdict,
+                lastSellBlocked: cgExec.sellBlocked,
+              },
               freshness,
             };
           });
@@ -1904,9 +2400,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 hotPool?.volume24hUsd ?? rwa?.volume24hUsd ?? totalFlowUsd,
               );
               const copyGuardVerdict: CopyGuardVerdict =
-                rwa?.copyGuard.verdict ??
-                swarm?.copyGuardVerdict ??
-                (reserveInUsd >= minReserveCents / 100 ? "SAFE" : "CAUTION");
+                rwa?.copyGuard.verdict ?? swarm?.copyGuardVerdict ?? "UNMEASURED";
 
               const symbol =
                 rwa?.symbol ??
@@ -2072,6 +2566,76 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             };
           });
 
+        const getPitCrucible: SwarmEngineShape["getPitCrucible"] = () =>
+          Effect.gen(function* () {
+            const state = yield* Ref.get(stateRef);
+            const persisted = yield* persistence.listPitCrucibleObservations();
+            const observations = persisted.map(toPublicCrucibleRow);
+            const activeRows = observations.filter(
+              (o) => o.epistemicVerdict === "ACTIVE_VERIFIED",
+            );
+            const partialRows = observations.filter(
+              (o) => o.epistemicVerdict === "PARTIAL_OFF_DEX",
+            );
+            let openCount = 0;
+            let completeCount = 0;
+            const liveUpdatedAts: string[] = [];
+            for (const row of observations) {
+              if (row.phase === "Complete") completeCount += 1;
+              else openCount += 1;
+              const latestTs = Math.max(
+                row.t0RecordedAt,
+                row.h15mTs ?? 0,
+                row.h4hTs ?? 0,
+                row.h24hTs ?? 0,
+              );
+              if (latestTs > 0) {
+                liveUpdatedAts.push(new Date(latestTs * 1000).toISOString());
+              }
+            }
+            const nowIso = new Date().toISOString();
+            const updatedAt =
+              liveUpdatedAts.length > 0
+                ? maxIso(liveUpdatedAts, nowIso)
+                : (state.alarmLastTickAt ?? state.seededAt ?? nowIso);
+            return {
+              summary: {
+                totalObservations: observations.length,
+                openCount,
+                completeCount,
+                activeVerified: summarizeCrucibleCohort(activeRows),
+                partialOffDex: summarizeCrucibleCohort(partialRows),
+                preRegisteredBar: {
+                  minLiveEntries: 20,
+                  windowDays: 3,
+                  passMedianNetExcessBps: 150,
+                  killCiUpperBps: 0,
+                },
+                formalGuarantee: {
+                  engine: "Vibestack 0.4.0 (Quint + Dafny)",
+                  dafnyObligationsProved: 168,
+                  pitCrucibleObligations: 26,
+                  mutantsKilledPct: 100,
+                  writeOnceSqlTriggers: true,
+                },
+              },
+              observations,
+              provenance: makeProvenance(
+                "Vibestack Verified PIT Forward Crucible (Jupiter v1 $2K Quoted Horizon Ledger)",
+                updatedAt,
+                "write-once t+0 / t+15m / t+4h / t+24h crucible",
+                observations.length,
+                observations.length,
+                {
+                  dataOrigin: observations.length > 0 ? "live" : "seed",
+                  liveCount: observations.length,
+                  seedCount: 0,
+                  nextRefreshAt: state.nextAlarmAt,
+                },
+              ),
+            };
+          });
+
         const getLeaderboard: SwarmEngineShape["getLeaderboard"] = () =>
           Effect.gen(function* () {
             const state = yield* Ref.get(stateRef);
@@ -2217,8 +2781,11 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             const liveUpdatedAts: string[] = [];
             let seedCount = 0;
             for (const asset of assets) {
-              if (state.lastRwaRefreshAt !== null && state.liveRwaMints.has(asset.mint)) {
-                liveUpdatedAts.push(state.lastRwaRefreshAt);
+              if (
+                state.rwaLiveAuditedAt !== null &&
+                state.liveAuditedRwaMints.has(asset.mint)
+              ) {
+                liveUpdatedAts.push(state.rwaLiveAuditedAt);
               } else {
                 seedCount += 1;
               }
@@ -2403,9 +2970,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               const conviction = Math.min(5, Math.max(1, convScore)) as 1 | 2 | 3 | 4 | 5;
 
               const copyGuardVerdict: CopyGuardVerdict =
-                rwa?.copyGuard.verdict ??
-                swarm?.copyGuardVerdict ??
-                (reserveInUsd >= minReserveCents / 100 ? "SAFE" : "CAUTION");
+                rwa?.copyGuard.verdict ?? swarm?.copyGuardVerdict ?? "UNMEASURED";
 
               rows.push({
                 mint,
@@ -2597,8 +3162,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   : `Executable Solana RWA liquidity with $${Math.round(rwa.reserveInUsd ?? 0).toLocaleString("en-US")} on-chain reserve.`;
               const tweetText = `${headline} · ${rwa.marketHoursStatus} · CopyGuard ${rwa.copyGuard.verdict}.`;
               const rwaIsLive =
-                state.lastRwaRefreshAt !== null && state.liveRwaMints.has(rwa.mint);
-              const rwaTimestamp = rwaIsLive ? state.lastRwaRefreshAt! : seededAt;
+                state.rwaLiveAuditedAt !== null && state.liveAuditedRwaMints.has(rwa.mint);
+              const rwaTimestamp = rwaIsLive ? state.rwaLiveAuditedAt! : seededAt;
 
               taggedCards.push({
                 origin: rwaIsLive ? "live" : "seed",
@@ -2695,7 +3260,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 liveProven.slice(0, 2).map((w) => ({
                   address: w.walletAddress,
                   label: w.label ?? `Tier ${w.tier} Live Whale`,
-                  note: `Tier ${w.tier} live proven (${w.decidedTokens} decided tokens, PF ${w.profitFactor.toFixed(2)}x)`,
+                  note: `Tier ${w.tier} live proven (${w.decidedTokens} decided tokens, PF ${w.profitFactor !== null ? `${w.profitFactor.toFixed(2)}x` : "N/A"})`,
                   tier: w.tier,
                   realizedPnlUsd: w.realizedPnlUsd,
                 }));
@@ -2725,7 +3290,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 address: w.walletAddress,
                 label: w.label ?? `${w.walletAddress.slice(0, 4)}…${w.walletAddress.slice(-4)}`,
                 note: w.proven
-                  ? `Tier ${w.tier} proven edge (${w.profitFactor.toFixed(2)}x PF)`
+                  ? `Tier ${w.tier} proven edge (${w.profitFactor !== null ? `${w.profitFactor.toFixed(2)}x` : "N/A"} PF)`
                   : w.leakArchetype.replaceAll("_", " "),
                 tier: w.tier,
                 realizedPnlUsd: w.realizedPnlUsd,
@@ -2793,6 +3358,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   Effect.result(
                     solanaRpc.auditMints([mint], {
                       curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
+                      canonicalSettlementMints: CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
                     }),
                   ),
                   Effect.result(coingecko.getTokensMulti([mint])),
@@ -2991,7 +3557,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 const state = yield* Ref.get(stateRef);
                 const knownRow = state.walletsByAddress.get(walletAddress) ?? null;
 
-                const [pnlRes, tradesRes, balancesRes, cachedFunder] = yield* Effect.all([
+                const [pnlRes, tradesRes, balancesRes, cachedFunder, rpcHeldRes] = yield* Effect.all([
                   knownRow
                     ? Effect.succeed(null)
                     : Effect.result(
@@ -3014,6 +3580,11 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     }),
                   ),
                   persistence.getFunderCache(walletAddress),
+                  knownRow
+                    ? Effect.succeed(null)
+                    : Effect.result(
+                        solanaRpc.getWalletTokenAccounts(walletAddress, { maxAttempts: 2 }),
+                      ),
                 ]);
 
                 if (pnlRes !== null && pnlRes._tag === "Failure") {
@@ -3025,6 +3596,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     ? tradesRes.success
                     : { trades: [], nextCursor: null };
                 const balances = balancesRes._tag === "Success" ? balancesRes.success : undefined;
+                const rpcHeldBalances =
+                  rpcHeldRes !== null && rpcHeldRes._tag === "Success" ? rpcHeldRes.success : null;
 
                 const nowIso = new Date().toISOString();
                 const funder = cachedFunder;
@@ -3042,7 +3615,17 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       }),
                     );
                   }
-                  const scored = scoreSmartWallet(fetchedPnl, tradesPage, balances, null);
+                  const knownPrices = new Map<string, number>();
+                  for (const [m, meta] of state.tokenMetaByMint.entries()) {
+                    if (meta.priceUsd !== null && meta.priceUsd > 0) knownPrices.set(m, meta.priceUsd);
+                  }
+                  for (const [m, rwa] of state.rwasByMint.entries()) {
+                    if (rwa.priceUsd !== null && rwa.priceUsd > 0) knownPrices.set(m, rwa.priceUsd);
+                  }
+                  const scored = scoreSmartWallet(fetchedPnl, tradesPage, balances, null, {
+                    rpcHeldBalances,
+                    tokenPricesByMint: knownPrices,
+                  });
                   scoreRow = toLeaderboardRow(scored, funder, null, null, "live", nowIso);
                 }
 
@@ -3232,6 +3815,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   readonly balanceRaw: string;
                   readonly balanceUi: number;
                   readonly frozen: boolean;
+                  readonly rawSynthesizedFromUi: boolean;
                 }
 
                 const rawTokens: RawPortfolioToken[] = [];
@@ -3245,6 +3829,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       balanceRaw: acct.amountRaw,
                       balanceUi: acct.uiAmount,
                       frozen: acct.frozen,
+                      rawSynthesizedFromUi: false,
                     });
                   }
                 } else if (cgBalances !== null) {
@@ -3258,12 +3843,13 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                         ? b.decimals
                         : 6;
                     const trimmedRaw = b.balanceRaw?.trim();
-                    const balanceRaw =
+                    const hasValidRaw =
                       trimmedRaw !== undefined &&
                       /^\d+$/.test(trimmedRaw) &&
-                      BigInt(trimmedRaw) > 0n
-                        ? trimmedRaw
-                        : BigInt(Math.max(1, Math.round(b.balanceUi * 10 ** decimals))).toString();
+                      BigInt(trimmedRaw) > 0n;
+                    const balanceRaw = hasValidRaw
+                      ? trimmedRaw
+                      : BigInt(Math.max(1, Math.round(b.balanceUi * 10 ** decimals))).toString();
                     rawTokens.push({
                       mint: b.mint,
                       tokenProgramLabel: "SPL",
@@ -3271,6 +3857,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       balanceRaw,
                       balanceUi: b.balanceUi,
                       frozen: false,
+                      rawSynthesizedFromUi: !hasValidRaw,
                     });
                   }
                 }
@@ -3278,6 +3865,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 const enrichedDrafts = rawTokens.map((t) => {
                   const cg = cgByMint.get(t.mint);
                   const rwaDef = CURATED_RWA_BY_MINT.get(t.mint);
+                  const canonicalDef = CANONICAL_SETTLEMENT_BY_MINT.get(t.mint);
                   const rwaMeta = state.rwasByMint.get(t.mint);
                   const tokenMeta = state.tokenMetaByMint.get(t.mint);
 
@@ -3287,6 +3875,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       : t.mint === SOL_NATIVE_MINT
                         ? "SOL"
                         : (cg?.symbol ??
+                          canonicalDef?.symbol ??
                           rwaDef?.symbol ??
                           rwaMeta?.symbol ??
                           tokenMeta?.symbol ??
@@ -3297,6 +3886,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       : t.mint === SOL_NATIVE_MINT
                         ? (cg?.name ?? "Wrapped SOL")
                         : (cg?.name ??
+                          canonicalDef?.name ??
                           rwaDef?.name ??
                           rwaMeta?.name ??
                           tokenMeta?.name ??
@@ -3348,11 +3938,20 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   const auditRes = yield* Effect.result(
                     solanaRpc.auditMints(topMints, {
                       curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
+                      canonicalSettlementMints: CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
+                      isolateErrors: true,
                       maxAttempts: 2,
                     }),
                   );
                   if (auditRes._tag === "Success") {
                     auditMap = auditRes.success;
+                  }
+                }
+
+                const swarmImpactByMint = new Map<string, number>();
+                for (const sw of state.swarmsByKey.values()) {
+                  if (sw.roundTripImpactBps > 0 && !swarmImpactByMint.has(sw.tokenMint)) {
+                    swarmImpactByMint.set(sw.tokenMint, sw.roundTripImpactBps);
                   }
                 }
 
@@ -3377,6 +3976,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     scaledUiMultiplier: null,
                     defaultAccountStateFrozen: false,
                     blockingToken2022Flags: 0,
+                    sellBlocked: false,
                     canQuickSell: false,
                     isSettlementAsset: true,
                   });
@@ -3403,73 +4003,82 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     rwaMeta?.copyGuard.blockingToken2022Flags ??
                     0;
 
+                  const effectiveDecimals = mintAudit?.decimals ?? token.decimals;
+                  // When falling back to CoinGecko balanceUi without balanceRaw, recover raw base units using on-chain decimals and ScaledUiAmount multiplier
+                  const effectiveMultiplier =
+                    scaledUiMultiplier !== null &&
+                    Number.isFinite(scaledUiMultiplier) &&
+                    scaledUiMultiplier > 0
+                      ? scaledUiMultiplier
+                      : 1;
+                  const needsResynthesis =
+                    token.rawSynthesizedFromUi &&
+                    (effectiveMultiplier !== 1 || effectiveDecimals !== token.decimals);
+                  let effectiveBalanceRaw = token.balanceRaw;
+                  if (needsResynthesis) {
+                    const scaledUnits =
+                      (token.balanceUi / effectiveMultiplier) * 10 ** effectiveDecimals;
+                    if (Number.isFinite(scaledUnits) && scaledUnits > 0) {
+                      effectiveBalanceRaw = BigInt(Math.max(1, Math.round(scaledUnits))).toString();
+                    }
+                  }
+
                   let copyGuardVerdict: CopyGuardVerdict;
+                  let sellBlocked = token.frozen || computeSellBlockedFromFlags(blockingToken2022Flags);
                   if (isSettlementAsset) {
                     copyGuardVerdict = "SAFE";
+                    sellBlocked = false;
                   } else if (mintAudit !== undefined) {
-                    const hasKnownPoolMeta =
-                      rwaMeta !== undefined ||
-                      (tokenMeta !== undefined && tokenMeta.reserveInUsd > 0);
-                    if (hasKnownPoolMeta) {
-                      const assessment = evaluateCopyGuard({
-                        mintAudit,
-                        symbol: draft.symbol,
-                        poolReserveUsd:
-                          rwaMeta?.reserveInUsd ??
-                          (tokenMeta && tokenMeta.reserveInUsd > 0
-                            ? tokenMeta.reserveInUsd
-                            : null),
-                        roundTripImpactBps: rwaMeta?.roundTripImpactBps ?? null,
-                        routeDexes: rwaMeta?.copyGuard.routeDexes ?? [],
-                        gtScore: rwaMeta?.copyGuard.gtScore ?? tokenMeta?.gtScore ?? null,
-                        top10HolderPct: rwaMeta?.copyGuard.top10HolderPct ?? null,
-                        tradeSizeUsd: Math.max(10, draft.valueUsd ?? 1000),
-                      });
-                      if (token.frozen) {
-                        copyGuardVerdict = "BLOCKED";
-                      } else if (
-                        assessment.verdict === "SAFE" &&
-                        mintAudit.transferFeeBps > 0
-                      ) {
-                        copyGuardVerdict = "CAUTION";
-                      } else {
-                        copyGuardVerdict = assessment.verdict;
-                      }
-                    } else if (mintAudit.blockingToken2022Flags > 0 || token.frozen) {
+                    const knownPoolReserveUsd =
+                      rwaMeta?.reserveInUsd ??
+                      (tokenMeta && tokenMeta.reserveInUsd > 0 ? tokenMeta.reserveInUsd : null);
+                    const knownRoundTripImpactBps =
+                      rwaMeta?.roundTripImpactBps ?? swarmImpactByMint.get(token.mint) ?? null;
+                    const assessment = evaluateCopyGuard({
+                      mintAudit,
+                      symbol: draft.symbol,
+                      poolReserveUsd: knownPoolReserveUsd,
+                      roundTripImpactBps: knownRoundTripImpactBps,
+                      routeDexes: rwaMeta?.copyGuard.routeDexes ?? [],
+                      gtScore: rwaMeta?.copyGuard.gtScore ?? tokenMeta?.gtScore ?? null,
+                      top10HolderPct: rwaMeta?.copyGuard.top10HolderPct ?? null,
+                      tradeSizeUsd: Math.max(10, draft.valueUsd ?? 1000),
+                    });
+                    sellBlocked = token.frozen || assessment.sellBlocked;
+                    if (token.frozen) {
                       copyGuardVerdict = "BLOCKED";
                     } else if (
-                      mintAudit.transferFeeBps > 0 ||
-                      mintAudit.permanentDelegate !== null ||
-                      mintAudit.pausable ||
-                      mintAudit.curatedRwaAllowlisted
+                      assessment.verdict === "SAFE" &&
+                      mintAudit.transferFeeBps > 0
                     ) {
                       copyGuardVerdict = "CAUTION";
                     } else {
-                      copyGuardVerdict = "SAFE";
+                      copyGuardVerdict = assessment.verdict;
                     }
                   } else if (token.frozen || blockingToken2022Flags > 0) {
                     copyGuardVerdict = "BLOCKED";
                   } else if (rwaMeta !== undefined) {
                     copyGuardVerdict = rwaMeta.copyGuard.verdict;
+                    sellBlocked = token.frozen || rwaMeta.copyGuard.sellBlocked;
                   } else if (tokenProgramLabel === "Token-2022") {
                     copyGuardVerdict = "CAUTION";
                   } else {
-                    copyGuardVerdict = "SAFE";
+                    copyGuardVerdict = "UNMEASURED";
                   }
 
                   const canQuickSell =
                     !isSettlementAsset &&
-                    copyGuardVerdict !== "BLOCKED" &&
-                    BigInt(token.balanceRaw) > 0n &&
-                    !token.frozen;
+                    !token.frozen &&
+                    !sellBlocked &&
+                    BigInt(effectiveBalanceRaw) > 0n;
 
                   holdings.push({
                     mint: token.mint,
                     symbol: draft.symbol,
                     name: draft.name,
                     tokenProgramLabel,
-                    decimals: token.decimals,
-                    balanceRaw: token.balanceRaw,
+                    decimals: effectiveDecimals,
+                    balanceRaw: effectiveBalanceRaw,
                     balanceUi: token.balanceUi,
                     priceUsd: draft.priceUsd,
                     valueUsd: draft.valueUsd,
@@ -3480,6 +4089,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     scaledUiMultiplier,
                     defaultAccountStateFrozen,
                     blockingToken2022Flags,
+                    sellBlocked,
                     canQuickSell,
                     isSettlementAsset,
                   });
@@ -3513,6 +4123,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 let token2022Count = 0;
                 let safeCount = 0;
                 let cautionCount = 0;
+                let unmeasuredCount = 0;
                 let blockedCount = 0;
                 for (const h of holdings) {
                   if (h.valueUsd !== null && Number.isFinite(h.valueUsd)) {
@@ -3521,6 +4132,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   if (h.tokenProgramLabel === "Token-2022") token2022Count += 1;
                   if (h.copyGuardVerdict === "SAFE") safeCount += 1;
                   else if (h.copyGuardVerdict === "CAUTION") cautionCount += 1;
+                  else if (h.copyGuardVerdict === "UNMEASURED") unmeasuredCount += 1;
                   else blockedCount += 1;
                 }
 
@@ -3535,6 +4147,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   token2022Count,
                   safeCount,
                   cautionCount,
+                  unmeasuredCount,
                   blockedCount,
                   holdings,
                   provenance: makeProvenance(
@@ -3610,11 +4223,19 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     ? tradesRes.success
                     : { trades: [], nextCursor: null };
 
-                const balancesRes = yield* Effect.result(
-                  coingecko.getWalletBalances(walletAddress, {
-                    perPage: 50,
-                    bucket: "diagnose",
-                  }),
+                const [balancesRes, rpcHeldRes] = yield* Effect.all(
+                  [
+                    Effect.result(
+                      coingecko.getWalletBalances(walletAddress, {
+                        perPage: 50,
+                        bucket: "diagnose",
+                      }),
+                    ),
+                    Effect.result(
+                      solanaRpc.getWalletTokenAccounts(walletAddress, { maxAttempts: 2 }),
+                    ),
+                  ],
+                  { concurrency: "unbounded" },
                 );
                 if (
                   balancesRes._tag === "Failure" &&
@@ -3624,6 +4245,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 }
                 const balances =
                   balancesRes._tag === "Success" ? balancesRes.success : undefined;
+                const rpcHeldBalances =
+                  rpcHeldRes._tag === "Success" ? rpcHeldRes.success : null;
 
                 let funder = yield* persistence.getFunderCache(walletAddress);
                 if (funder === null) {
@@ -3643,11 +4266,22 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
 
                 const state = yield* Ref.get(stateRef);
                 const existing = state.walletsByAddress.get(walletAddress);
+                const knownPrices = new Map<string, number>();
+                for (const [m, meta] of state.tokenMetaByMint.entries()) {
+                  if (meta.priceUsd !== null && meta.priceUsd > 0) knownPrices.set(m, meta.priceUsd);
+                }
+                for (const [m, rwa] of state.rwasByMint.entries()) {
+                  if (rwa.priceUsd !== null && rwa.priceUsd > 0) knownPrices.set(m, rwa.priceUsd);
+                }
                 const scored = scoreSmartWallet(
                   pnl,
                   tradesPage,
                   balances,
                   existing?.label ?? null,
+                  {
+                    rpcHeldBalances,
+                    tokenPricesByMint: knownPrices,
+                  },
                 );
                 const nowIso = new Date().toISOString();
                 const scoreRow = toLeaderboardRow(
@@ -3697,87 +4331,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
 
                 const provenCohort = [...state.walletsByAddress.values()].filter((w) => w.proven);
 
-                // Stage-2 bot-check invariant: ONLY persist when getWalletTrades succeeded
-                if (tradesRes._tag === "Success") {
-                  yield* persistence.upsertWallets([
-                    {
-                      wallet: clusteredScoreRow,
-                      origin: "live",
-                      discoveredAt:
-                        existing?.origin === "live" ? (existing.scoredAt ?? nowIso) : nowIso,
-                      updatedAt: nowIso,
-                    },
-                  ]);
-                  yield* Ref.update(stateRef, (prev) => {
-                    const nextWallets = new Map(prev.walletsByAddress);
-                    nextWallets.set(walletAddress, clusteredScoreRow);
-                    return {
-                      ...prev,
-                      walletsByAddress: nextWallets,
-                      funnel: computeUniverseFunnel([...nextWallets.values()]),
-                    };
-                  });
-
-                  const tokenSymbols = new Map<string, string>();
-                  for (const stat of pnl.tokenStats) {
-                    if (stat.symbol) {
-                      tokenSymbols.set(stat.address, stat.symbol);
-                    }
-                  }
-                  const hotPoolByMint = new Map<string, MegafilterPool>();
-                  for (const p of state.hotPools) {
-                    if (!hotPoolByMint.has(p.baseTokenMint)) {
-                      hotPoolByMint.set(p.baseTokenMint, p);
-                    }
-                  }
-                  const nowSec = Math.floor(Date.now() / 1000);
-                  const flowBucket = classifyFlowBucket(clusteredScoreRow);
-                  const diagFlows: PersistedTokenFlowRow[] = [];
-                  for (const trade of tradesPage.trades) {
-                    if (trade.isAnomalous) continue;
-                    if (trade.kind !== "buy" && trade.kind !== "sell") continue;
-                    const tokenMint =
-                      trade.kind === "buy"
-                        ? (trade.toTokenAddress ?? trade.fromTokenAddress)
-                        : (trade.fromTokenAddress ?? trade.toTokenAddress);
-                    if (!tokenMint) continue;
-                    if (
-                      EXCLUDED_HOT_MINTS.has(tokenMint) &&
-                      !CURATED_RWA_BY_MINT.has(tokenMint)
-                    ) {
-                      continue;
-                    }
-                    const vol = roundUsd2(Math.max(0, trade.volumeInUsd));
-                    if (!Number.isFinite(vol) || vol <= 0) continue;
-                    const blockTs = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
-                    const tokenSymbol =
-                      tokenSymbols.get(tokenMint) ??
-                      CURATED_RWA_BY_MINT.get(tokenMint)?.symbol ??
-                      state.tokenMetaByMint.get(tokenMint)?.symbol ??
-                      hotPoolByMint.get(tokenMint)?.baseTokenSymbol ??
-                      tokenMint.slice(0, 6);
-                    const flowId =
-                      trade.id && trade.id.length > 0
-                        ? `live:${trade.id}`
-                        : `live:${walletAddress}:${trade.txHash}:${tokenMint}:${trade.kind}`;
-                    diagFlows.push({
-                      flowId,
-                      walletAddress,
-                      tokenMint,
-                      tokenSymbol,
-                      kind: trade.kind,
-                      volumeUsd: vol,
-                      blockTs,
-                      origin: "live",
-                      recordedAt: nowIso,
-                      bucket: flowBucket,
-                    });
-                  }
-                  if (diagFlows.length > 0) {
-                    yield* persistence.recordTokenFlows(diagFlows);
-                  }
-                }
-
+                // Strictly read-only diagnostic isolation: NEVER mutate wallets, stateRef, or token flows
                 const diagnostic = buildWalletDiagnostic({
                   walletAddress,
                   cached: false,
@@ -3802,10 +4356,94 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   ),
                 });
 
-                yield* persistence.setKv(cacheKey, diagnostic, DIAGNOSE_CACHE_TTL_MS);
+                // Cache in kv_snapshots ONLY when getWalletTrades succeeded (never cache degraded diagnostics)
+                if (tradesRes._tag === "Success") {
+                  yield* persistence.setKv(cacheKey, diagnostic, DIAGNOSE_CACHE_TTL_MS);
+                }
                 return diagnostic;
               }),
             );
+          });
+
+        const resolveLiveSolPriceUsd = (
+          state: EngineState,
+        ): Effect.Effect<number, SwarmEngineError> =>
+          Effect.gen(function* () {
+            if (
+              state.pulse.solPriceUsd !== null &&
+              Number.isFinite(state.pulse.solPriceUsd) &&
+              state.pulse.solPriceUsd > 0
+            ) {
+              return state.pulse.solPriceUsd;
+            }
+            const solQuoteRes = yield* Effect.result(
+              jupiter.quote({
+                inputMint: SOL_NATIVE_MINT,
+                outputMint: USDC_MINT,
+                amountRaw: "1000000000",
+                slippageBps: 50,
+              }),
+            );
+            if (solQuoteRes._tag === "Success") {
+              const quotedPrice = Number(solQuoteRes.success.outAmount) / 1_000_000;
+              if (Number.isFinite(quotedPrice) && quotedPrice > 0) {
+                return quotedPrice;
+              }
+            }
+            return yield* Effect.fail(
+              new SwarmEngineUpstreamError({
+                service: "jupiter",
+                status: 503,
+                message: "Live SOL/USD price unavailable from state and Jupiter quote",
+              }),
+            );
+          });
+
+        const probeDepthClip10k = (
+          tokenMint: string,
+          tradeSizeUsd: number,
+          rtQuote: JupiterRoundTripImpactResult | null,
+          poolReserveUsd: number | null,
+          slippageBps: number,
+        ): Effect.Effect<{
+          readonly depthClip10kImpactBps: number | null;
+          readonly depthClip10kNoRoute: boolean;
+        }> =>
+          Effect.gen(function* () {
+            if (
+              poolReserveUsd !== null ||
+              rtQuote === null ||
+              rtQuote.roundTripImpactBps > maxRoundTripImpactBps ||
+              CANONICAL_SETTLEMENT_ALLOWLIST_MINTS.has(tokenMint) ||
+              CURATED_RWA_ALLOWLIST_MINTS.has(tokenMint)
+            ) {
+              return { depthClip10kImpactBps: null, depthClip10kNoRoute: false };
+            }
+            if (tradeSizeUsd >= 10_000) {
+              return {
+                depthClip10kImpactBps: rtQuote.roundTripImpactBps,
+                depthClip10kNoRoute: false,
+              };
+            }
+            const probeRes = yield* Effect.result(
+              jupiter.quoteRoundTripImpact({
+                tokenMint,
+                usdcAmountUsd: 10_000,
+                inputMint: USDC_MINT,
+                slippageBps,
+                maxRetries: 1,
+              }),
+            );
+            if (probeRes._tag === "Success") {
+              return {
+                depthClip10kImpactBps: probeRes.success.roundTripImpactBps,
+                depthClip10kNoRoute: false,
+              };
+            }
+            if (probeRes.failure._tag === "JupiterNoRoutesError") {
+              return { depthClip10kImpactBps: null, depthClip10kNoRoute: true };
+            }
+            return { depthClip10kImpactBps: null, depthClip10kNoRoute: false };
           });
 
         const simulateCopyGuard: SwarmEngineShape["simulateCopyGuard"] = (req) =>
@@ -3834,6 +4472,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 new SwarmEngineBadRequestError({
                   field: "inputMint",
                   message: "Unsupported inputMint. Only USDC and native SOL are supported.",
+                }),
+              );
+            }
+            if (tokenMint === inputMint) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "tokenMint",
+                  message: "tokenMint and inputMint must be different mints.",
                 }),
               );
             }
@@ -3900,20 +4546,49 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   ? cfg.swapFeeAccountSol
                   : undefined;
             const trimmedFeeAccount = rawFeeAccount?.trim();
-            const feeAccount =
+            const configuredFeeAccount =
               trimmedFeeAccount !== undefined &&
               trimmedFeeAccount.length > 0 &&
               isAddress(trimmedFeeAccount)
                 ? trimmedFeeAccount
                 : undefined;
-            const feeAccountMatched = feeAccount !== undefined;
-            const effectiveFeeBps =
-              (cfg.swapPlatformFeeBps ?? 0) > 0 && feeAccountMatched
-                ? Math.min(maxPlatformFeeBps, Math.trunc(cfg.swapPlatformFeeBps!))
-                : 0;
+
+            let feeAccount: string | undefined;
+            let feeAccountMatched = false;
+            let effectiveFeeBps = 0;
+            if ((cfg.swapPlatformFeeBps ?? 0) > 0 && configuredFeeAccount !== undefined) {
+              const feeCheck = yield* solanaRpc.validateFeeAccount(
+                configuredFeeAccount,
+                inputMint,
+              );
+              if (feeCheck.valid) {
+                if (
+                  inputMint === SOL_NATIVE_MINT &&
+                  userPublicKey !== undefined &&
+                  feeCheck.owner === userPublicKey
+                ) {
+                  return yield* Effect.fail(
+                    new SwarmEngineBadRequestError({
+                      field: "userPublicKey",
+                      message:
+                        "Fee account owner cannot match userPublicKey on native SOL swaps.",
+                    }),
+                  );
+                }
+                feeAccount = configuredFeeAccount;
+                feeAccountMatched = true;
+                effectiveFeeBps = Math.min(
+                  maxPlatformFeeBps,
+                  Math.trunc(cfg.swapPlatformFeeBps!),
+                );
+              }
+            }
 
             const auditMap = yield* solanaRpc
-              .auditMints([tokenMint], { curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS })
+              .auditMints([tokenMint], {
+                curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
+                canonicalSettlementMints: CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
+              })
               .pipe(Effect.mapError(mapSolanaError));
             const mintAudit = auditMap.get(tokenMint);
             if (!mintAudit) {
@@ -3926,68 +4601,30 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               );
             }
 
-            const state = yield* Ref.get(stateRef);
-            const solPriceUsd =
-              state.pulse.solPriceUsd !== null && state.pulse.solPriceUsd > 0
-                ? state.pulse.solPriceUsd
-                : 65;
-            const rtProbeUsd = Math.max(10, req.amountUsd);
-            const inputAmountRaw =
-              inputMint === SOL_NATIVE_MINT
-                ? String(Math.max(1, Math.round((rtProbeUsd / solPriceUsd) * 1_000_000_000)))
-                : String(Math.round(rtProbeUsd * 1_000_000));
-
-            const quoteRes = yield* Effect.result(
-              jupiter.quoteRoundTripImpact({
-                tokenMint,
-                usdcAmountUsd: rtProbeUsd,
-                inputMint,
-                inputAmountRaw,
-                slippageBps,
-              }),
+            const top10HolderPct = yield* solanaRpc.getTop10HolderPct(
+              tokenMint,
+              mintAudit.supplyRaw,
             );
 
-            let rtQuote: JupiterRoundTripImpactResult | null = null;
-
-            if (quoteRes._tag === "Success") {
-              rtQuote = quoteRes.success;
-            } else if (quoteRes.failure._tag === "JupiterRateLimitError") {
-              return yield* Effect.fail(mapJupiterError(quoteRes.failure));
-            } else if (quoteRes.failure._tag === "JupiterRequestError") {
-              return yield* Effect.fail(mapJupiterError(quoteRes.failure));
+            const state = yield* Ref.get(stateRef);
+            const rtProbeUsd = Math.max(10, req.amountUsd);
+            let inputAmountRaw: string;
+            if (inputMint === SOL_NATIVE_MINT) {
+              const solPriceUsd = yield* resolveLiveSolPriceUsd(state);
+              inputAmountRaw = String(
+                Math.max(1, Math.round((rtProbeUsd / solPriceUsd) * 1_000_000_000)),
+              );
+            } else {
+              inputAmountRaw = String(Math.round(rtProbeUsd * 1_000_000));
             }
-            // JupiterNoRoutesError -> rtQuote stays null (e.g. frozen KYC mint or unroutable token)
 
-            const rwaMeta = state.rwasByMint.get(tokenMint);
-            const tokenMeta = state.tokenMetaByMint.get(tokenMint);
-            const rwaDef = CURATED_RWA_BY_MINT.get(tokenMint);
-            const poolReserveUsd =
-              rwaMeta?.reserveInUsd ??
-              (tokenMeta && tokenMeta.reserveInUsd > 0 ? tokenMeta.reserveInUsd : null);
-            const gtScore = rwaMeta?.copyGuard.gtScore ?? tokenMeta?.gtScore ?? null;
-            const symbol = rwaDef?.symbol ?? rwaMeta?.symbol ?? tokenMeta?.symbol ?? null;
+            const hardSellBlocked = computeSellBlockedFromFlags(mintAudit.blockingToken2022Flags);
+            const isExactRawSell = side === "sell" && tokenAmountRaw !== undefined;
 
-            const copyGuard = evaluateCopyGuard({
-              mintAudit,
-              symbol,
-              poolReserveUsd,
-              roundTripImpactBps: rtQuote?.roundTripImpactBps ?? null,
-              routeDexes: rtQuote?.routeDexes ?? [],
-              gtScore,
-              top10HolderPct: null,
-              tradeSizeUsd: req.amountUsd,
-            });
-
-            const execVerdict = toExecVerdict(copyGuard.verdict);
-            const execSide = toTradeSide(side);
-            const execSettlement = toSettlementAsset(inputMint);
-
+            // Decoupled exact-raw sell: quote actual raw sell size FIRST so impact is evaluated honestly
             let exactSellQuote: JupiterQuoteResponse | null = null;
-            if (
-              side === "sell" &&
-              tokenAmountRaw !== undefined &&
-              copyGuard.verdict !== "BLOCKED"
-            ) {
+            let sellPriceImpactBps: number | null = null;
+            if (side === "sell" && tokenAmountRaw !== undefined && !hardSellBlocked) {
               const exactSellRes = yield* Effect.result(
                 jupiter.quote({
                   inputMint: tokenMint,
@@ -4000,96 +4637,201 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               );
               if (exactSellRes._tag === "Success") {
                 exactSellQuote = exactSellRes.success;
+                const rawImpact = parseOptionalFiniteNumber(exactSellQuote.priceImpactPct);
+                sellPriceImpactBps =
+                  rawImpact !== null ? Math.round(Math.abs(rawImpact) * 10_000) : null;
               } else if (
                 exactSellRes.failure._tag === "JupiterRateLimitError" ||
                 exactSellRes.failure._tag === "JupiterRequestError"
               ) {
                 return yield* Effect.fail(mapJupiterError(exactSellRes.failure));
               }
-              // JupiterNoRoutesError -> exactSellQuote stays null cleanly without 500
             }
 
+            const quoteRes = yield* Effect.result(
+              jupiter.quoteRoundTripImpact({
+                tokenMint,
+                usdcAmountUsd: rtProbeUsd,
+                inputMint,
+                inputAmountRaw,
+                slippageBps,
+                ...(userPublicKey !== undefined && effectiveFeeBps === 0 && !isExactRawSell
+                  ? { bypassCache: true }
+                  : {}),
+              }),
+            );
+
+            let rtQuote: JupiterRoundTripImpactResult | null = null;
+            if (quoteRes._tag === "Success") {
+              rtQuote = quoteRes.success;
+            } else if (quoteRes.failure._tag === "JupiterRateLimitError") {
+              return yield* Effect.fail(mapJupiterError(quoteRes.failure));
+            } else if (quoteRes.failure._tag === "JupiterRequestError") {
+              return yield* Effect.fail(mapJupiterError(quoteRes.failure));
+            }
+
+            const rwaMeta = state.rwasByMint.get(tokenMint);
+            const tokenMeta = state.tokenMetaByMint.get(tokenMint);
+            const rwaDef = CURATED_RWA_BY_MINT.get(tokenMint);
+            const canonicalDef = CANONICAL_SETTLEMENT_BY_MINT.get(tokenMint);
+            const poolReserveUsd =
+              rwaMeta?.reserveInUsd ??
+              (tokenMeta && tokenMeta.reserveInUsd > 0 ? tokenMeta.reserveInUsd : null);
+            const gtScore = rwaMeta?.copyGuard.gtScore ?? tokenMeta?.gtScore ?? null;
+            const symbol =
+              canonicalDef?.symbol ?? rwaDef?.symbol ?? rwaMeta?.symbol ?? tokenMeta?.symbol ?? null;
+
+            const depthProbe =
+              side === "buy"
+                ? yield* probeDepthClip10k(
+                    tokenMint,
+                    rtProbeUsd,
+                    rtQuote,
+                    poolReserveUsd,
+                    slippageBps,
+                  )
+                : { depthClip10kImpactBps: null, depthClip10kNoRoute: false };
+
+            const exactSellRouteDexes =
+              exactSellQuote !== null
+                ? [
+                    ...new Set(
+                      (exactSellQuote.routePlan ?? [])
+                        .map((leg) => leg.swapInfo?.label)
+                        .filter(
+                          (label): label is string =>
+                            typeof label === "string" && label.length > 0,
+                        ),
+                    ),
+                  ]
+                : [];
+
+            const noRoute = isExactRawSell
+              ? !hardSellBlocked && exactSellQuote === null
+              : rtQuote === null;
+
+            const copyGuard = evaluateCopyGuard({
+              mintAudit,
+              symbol,
+              poolReserveUsd,
+              roundTripImpactBps: rtQuote?.roundTripImpactBps ?? null,
+              sellPriceImpactBps,
+              depthClip10kImpactBps: depthProbe.depthClip10kImpactBps,
+              depthClip10kNoRoute: depthProbe.depthClip10kNoRoute,
+              noRoute,
+              routeDexes:
+                rtQuote !== null && rtQuote.routeDexes.length > 0
+                  ? rtQuote.routeDexes
+                  : exactSellRouteDexes,
+              gtScore,
+              top10HolderPct,
+              tradeSizeUsd: req.amountUsd,
+            });
+
+            const execVerdict = toExecVerdict(copyGuard.verdict);
+            const execSide = toTradeSide(side);
+            const execSettlement = toSettlementAsset(inputMint);
+
+            const gateAllowsExec =
+              side === "sell" ? !copyGuard.sellBlocked : copyGuard.verdict !== "BLOCKED";
+            const hasExecutableQuote = isExactRawSell
+              ? exactSellQuote !== null
+              : rtQuote !== null;
+
+            let canExecute = gateAllowsExec && hasExecutableQuote;
             let simulation: CopyGuardSimulateResponse["simulation"] = null;
-            const canSimulate =
-              userPublicKey !== undefined &&
-              (side === "sell" && tokenAmountRaw !== undefined
-                ? exactSellQuote !== null
-                : rtQuote !== null);
-            if (copyGuard.verdict === "BLOCKED") {
+
+            if (!gateAllowsExec) {
+              canExecute = false;
               yield* Effect.result(
                 applyCopyGuardExecEvent({
                   type: "refuseBlockedSwap",
                   side: execSide,
                   settlement: execSettlement,
                   verdict: execVerdict,
+                  sellBlocked: copyGuard.sellBlocked,
                 }),
               );
-            } else if (canSimulate) {
-              const execGate = yield* Effect.result(
-                applyCopyGuardExecEvent({
-                  type: "prepareGatedSwap",
-                  side: execSide,
-                  settlement: execSettlement,
-                  verdict: execVerdict,
-                  feeBps: effectiveFeeBps,
-                  feeAccountMatched,
-                }),
-              );
+            } else if (userPublicKey !== undefined && hasExecutableQuote) {
+              const execInMint = side === "buy" ? inputMint : tokenMint;
+              const execOutMint = side === "buy" ? tokenMint : inputMint;
+              const execAmtRaw =
+                side === "buy"
+                  ? rtQuote!.inputAmountRaw || inputAmountRaw
+                  : tokenAmountRaw ?? rtQuote!.entryOutAmountRaw;
 
-              if (execGate._tag === "Success") {
-                const execInMint = side === "buy" ? inputMint : tokenMint;
-                const execOutMint = side === "buy" ? tokenMint : inputMint;
-                const execAmtRaw =
-                  side === "buy"
-                    ? rtQuote!.inputAmountRaw || inputAmountRaw
-                    : tokenAmountRaw ?? rtQuote!.entryOutAmountRaw;
+              const execQuote =
+                isExactRawSell && exactSellQuote !== null
+                  ? exactSellQuote
+                  : effectiveFeeBps > 0
+                    ? yield* jupiter
+                        .quote({
+                          inputMint: execInMint,
+                          outputMint: execOutMint,
+                          amountRaw: execAmtRaw,
+                          slippageBps,
+                          bypassCache: true,
+                          platformFeeBps: effectiveFeeBps,
+                        })
+                        .pipe(Effect.mapError(mapJupiterError))
+                    : side === "buy"
+                      ? rtQuote!.buyQuote
+                      : rtQuote!.sellQuote;
 
-                const execQuote =
-                  side === "sell" && tokenAmountRaw !== undefined && exactSellQuote !== null
-                    ? exactSellQuote
-                    : effectiveFeeBps > 0
-                      ? yield* jupiter
-                          .quote({
-                            inputMint: execInMint,
-                            outputMint: execOutMint,
-                            amountRaw: execAmtRaw,
-                            slippageBps,
-                            bypassCache: true,
-                            platformFeeBps: effectiveFeeBps,
-                          })
-                          .pipe(Effect.mapError(mapJupiterError))
-                      : side === "buy"
-                        ? rtQuote!.buyQuote
-                        : rtQuote!.sellQuote;
+              const builtSwap = yield* jupiter
+                .buildSwap({
+                  quoteResponse: execQuote,
+                  userPublicKey,
+                  ...(effectiveFeeBps > 0 && feeAccount !== undefined ? { feeAccount } : {}),
+                })
+                .pipe(Effect.mapError(mapJupiterError));
 
-                const builtSwap = yield* jupiter
-                  .buildSwap({
-                    quoteResponse: execQuote,
-                    userPublicKey,
-                    ...(effectiveFeeBps > 0 && feeAccount !== undefined ? { feeAccount } : {}),
-                  })
-                  .pipe(Effect.mapError(mapJupiterError));
+              const sim = yield* solanaRpc
+                .simulateSwapTransaction({
+                  swapTransactionBase64: builtSwap.swapTransaction,
+                  walletAddress: userPublicKey,
+                  outputMint: side === "buy" ? tokenMint : inputMint,
+                  outputTokenProgram:
+                    side === "buy" ? mintAudit.tokenProgram : SPL_TOKEN_PROGRAM_ADDRESS,
+                })
+                .pipe(Effect.mapError(mapSolanaError));
 
-                const sim = yield* solanaRpc
-                  .simulateSwapTransaction({
-                    swapTransactionBase64: builtSwap.swapTransaction,
-                    walletAddress: userPublicKey,
-                    outputMint: side === "buy" ? tokenMint : inputMint,
-                    outputTokenProgram:
-                      side === "buy" ? mintAudit.tokenProgram : SPL_TOKEN_PROGRAM_ADDRESS,
-                  })
-                  .pipe(Effect.mapError(mapSolanaError));
+              simulation = {
+                destAta: sim.destAta,
+                destTokenProgram: sim.destTokenProgram,
+                err: sim.err,
+                unitsConsumed: sim.unitsConsumed,
+                destAtaDeltaRaw: sim.destAtaDeltaRaw.toString(),
+                logsPreview: sim.logsPreview,
+                unsignedSwapTransaction: builtSwap.swapTransaction,
+                lastValidBlockHeight: builtSwap.lastValidBlockHeight,
+              };
 
-                simulation = {
-                  destAta: sim.destAta,
-                  destTokenProgram: sim.destTokenProgram,
-                  err: sim.err,
-                  unitsConsumed: sim.unitsConsumed,
-                  destAtaDeltaRaw: sim.destAtaDeltaRaw.toString(),
-                  logsPreview: sim.logsPreview,
-                  unsignedSwapTransaction: builtSwap.swapTransaction,
-                  lastValidBlockHeight: builtSwap.lastValidBlockHeight,
-                };
+              // Enforce prepareGatedSwap ONLY after simulation succeeds (sim.err === null)
+              if (sim.err !== null) {
+                canExecute = false;
+                yield* Effect.result(
+                  applyCopyGuardExecEvent({
+                    type: "refuseBlockedSwap",
+                    side: execSide,
+                    settlement: execSettlement,
+                    verdict: "Blocked",
+                    sellBlocked: side === "sell" ? true : copyGuard.sellBlocked,
+                  }),
+                );
+              } else {
+                const execGate = yield* Effect.result(
+                  applyCopyGuardExecEvent({
+                    type: "prepareGatedSwap",
+                    side: execSide,
+                    settlement: execSettlement,
+                    verdict: execVerdict,
+                    sellBlocked: copyGuard.sellBlocked,
+                    feeBps: effectiveFeeBps,
+                    feeAccountMatched,
+                  }),
+                );
+                canExecute = execGate._tag === "Success";
               }
             }
 
@@ -4107,21 +4849,13 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               mode: effectiveFeeBps > 0 ? "active_fee" : "hackathon_preview_0bps",
             };
 
-            const exactSellRouteDexes =
-              exactSellQuote !== null
-                ? [...new Set(
-                    (exactSellQuote.routePlan ?? [])
-                      .map((leg) => leg.swapInfo?.label)
-                      .filter((label): label is string => typeof label === "string" && label.length > 0),
-                  )]
-                : [];
-
             return {
               tokenMint,
               inputMint,
               side,
               amountUsd: req.amountUsd,
               slippageBps,
+              canExecute,
               copyGuard,
               executionFee,
               quote:
@@ -4130,11 +4864,10 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       inputAmountRaw: tokenAmountRaw,
                       estimatedOutAmountRaw: exactSellQuote.outAmount,
                       exitUsdcAmountRaw:
-                        inputMint === USDC_MINT
-                          ? exactSellQuote.outAmount
-                          : (rtQuote?.exitUsdcAmountRaw ?? null),
+                        inputMint === USDC_MINT ? exactSellQuote.outAmount : null,
                       roundTripImpactBps: rtQuote?.roundTripImpactBps ?? null,
                       buyPriceImpactPct: rtQuote?.buyPriceImpactPct ?? null,
+                      sellPriceImpactPct: parseOptionalFiniteNumber(exactSellQuote.priceImpactPct),
                       routeDexes:
                         rtQuote !== null && rtQuote.routeDexes.length > 0
                           ? rtQuote.routeDexes
@@ -4145,17 +4878,21 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       ? {
                           inputAmountRaw: rtQuote.entryOutAmountRaw,
                           estimatedOutAmountRaw: rtQuote.exitUsdcAmountRaw,
-                          exitUsdcAmountRaw: rtQuote.exitUsdcAmountRaw,
+                          exitUsdcAmountRaw:
+                            inputMint === USDC_MINT ? rtQuote.exitUsdcAmountRaw : null,
                           roundTripImpactBps: rtQuote.roundTripImpactBps,
                           buyPriceImpactPct: rtQuote.buyPriceImpactPct,
+                          sellPriceImpactPct: rtQuote.sellPriceImpactPct,
                           routeDexes: rtQuote.routeDexes,
                         }
                       : {
                           inputAmountRaw: rtQuote.inputAmountRaw || inputAmountRaw,
                           estimatedOutAmountRaw: rtQuote.entryOutAmountRaw,
-                          exitUsdcAmountRaw: rtQuote.exitUsdcAmountRaw,
+                          exitUsdcAmountRaw:
+                            inputMint === USDC_MINT ? rtQuote.exitUsdcAmountRaw : null,
                           roundTripImpactBps: rtQuote.roundTripImpactBps,
                           buyPriceImpactPct: rtQuote.buyPriceImpactPct,
+                          sellPriceImpactPct: rtQuote.sellPriceImpactPct,
                           routeDexes: rtQuote.routeDexes,
                         }
                     : null,
@@ -4195,6 +4932,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 }),
               );
             }
+            if (tokenMint === inputMint) {
+              return yield* Effect.fail(
+                new SwarmEngineBadRequestError({
+                  field: "tokenMint",
+                  message: "tokenMint and inputMint must be different mints.",
+                }),
+              );
+            }
 
             const tradeSizeUsd = req.tradeSizeUsd ?? 2000;
             if (!Number.isFinite(tradeSizeUsd) || tradeSizeUsd < 10 || tradeSizeUsd > 100_000) {
@@ -4211,9 +4956,12 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               Math.max(1, Math.trunc(req.slippageBps ?? 100)),
             );
 
-            // ZERO CoinGecko calls: only Solana RPC mint audit + Jupiter round-trip impact quote
+            // ZERO CoinGecko calls: Solana RPC mint audit + largest holders + Jupiter round-trip impact quote
             const auditMap = yield* solanaRpc
-              .auditMints([tokenMint], { curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS })
+              .auditMints([tokenMint], {
+                curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
+                canonicalSettlementMints: CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
+              })
               .pipe(Effect.mapError(mapSolanaError));
             const mintAudit = auditMap.get(tokenMint);
             if (!mintAudit) {
@@ -4226,15 +4974,21 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               );
             }
 
+            const top10HolderPct = yield* solanaRpc.getTop10HolderPct(
+              tokenMint,
+              mintAudit.supplyRaw,
+            );
+
             const state = yield* Ref.get(stateRef);
-            const solPriceUsd =
-              state.pulse.solPriceUsd !== null && state.pulse.solPriceUsd > 0
-                ? state.pulse.solPriceUsd
-                : 65;
-            const inputAmountRaw =
-              inputMint === SOL_NATIVE_MINT
-                ? String(Math.max(1, Math.round((tradeSizeUsd / solPriceUsd) * 1_000_000_000)))
-                : String(Math.round(tradeSizeUsd * 1_000_000));
+            let inputAmountRaw: string;
+            if (inputMint === SOL_NATIVE_MINT) {
+              const solPriceUsd = yield* resolveLiveSolPriceUsd(state);
+              inputAmountRaw = String(
+                Math.max(1, Math.round((tradeSizeUsd / solPriceUsd) * 1_000_000_000)),
+              );
+            } else {
+              inputAmountRaw = String(Math.round(tradeSizeUsd * 1_000_000));
+            }
 
             const quoteRes = yield* Effect.result(
               jupiter.quoteRoundTripImpact({
@@ -4258,38 +5012,40 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             const rwaMeta = state.rwasByMint.get(tokenMint);
             const tokenMeta = state.tokenMetaByMint.get(tokenMint);
             const rwaDef = CURATED_RWA_BY_MINT.get(tokenMint);
+            const canonicalDef = CANONICAL_SETTLEMENT_BY_MINT.get(tokenMint);
             const poolReserveUsd =
               rwaMeta?.reserveInUsd ??
               (tokenMeta && tokenMeta.reserveInUsd > 0 ? tokenMeta.reserveInUsd : null);
             const gtScore = rwaMeta?.copyGuard.gtScore ?? tokenMeta?.gtScore ?? null;
-            const symbol = rwaDef?.symbol ?? rwaMeta?.symbol ?? tokenMeta?.symbol ?? null;
+            const symbol =
+              canonicalDef?.symbol ?? rwaDef?.symbol ?? rwaMeta?.symbol ?? tokenMeta?.symbol ?? null;
 
-            const baseCopyGuard = evaluateCopyGuard({
+            const depthProbe = yield* probeDepthClip10k(
+              tokenMint,
+              tradeSizeUsd,
+              rtQuote,
+              poolReserveUsd,
+              slippageBps,
+            );
+
+            const copyGuard = evaluateCopyGuard({
               mintAudit,
               symbol,
               poolReserveUsd,
               roundTripImpactBps: rtQuote?.roundTripImpactBps ?? null,
+              depthClip10kImpactBps: depthProbe.depthClip10kImpactBps,
+              depthClip10kNoRoute: depthProbe.depthClip10kNoRoute,
+              noRoute: rtQuote === null,
               routeDexes: rtQuote?.routeDexes ?? [],
               gtScore,
-              top10HolderPct: null,
+              top10HolderPct,
               tradeSizeUsd,
             });
-
-            const copyGuard: CopyGuardAssessment =
-              rtQuote === null && baseCopyGuard.verdict !== "BLOCKED"
-                ? {
-                    ...baseCopyGuard,
-                    verdict: "BLOCKED",
-                    reasons: [
-                      ...baseCopyGuard.reasons,
-                      "No tradable Jupiter swap route available for this mint",
-                    ],
-                  }
-                : baseCopyGuard;
 
             const execProven = yield* applyCopyGuardExecEvent({
               type: "recordB2bAudit",
               verdict: toExecVerdict(copyGuard.verdict),
+              sellBlocked: copyGuard.sellBlocked,
               cgCreditsUsed: 0,
             }).pipe(
               Effect.mapError(
@@ -4328,7 +5084,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 plannedUnitPriceUsd: 0.005,
                 coingeckoCreditsUsed: 0,
                 dataSources: [
-                  "Solana RPC (getMultipleAccounts)",
+                  "Solana RPC (getMultipleAccounts + getTokenLargestAccounts)",
                   "Jupiter Swap API v1 (round-trip quote)",
                 ],
               },
@@ -4346,6 +5102,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             readonly remainingSubrequests?: () => number;
             readonly consumeSubrequests?: (n: number) => boolean;
             readonly attemptedPromotions?: Set<string>;
+            readonly pitCapturesThisTick?: { count: number };
+            readonly allowPitCapture?: boolean;
             readonly skipFlowPersistence?: boolean;
             readonly alarmRetryCap?: boolean;
           },
@@ -4355,6 +5113,15 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             const nowSec = Math.floor(Date.now() / 1000);
             const symbol = pool.baseTokenSymbol ?? pool.baseTokenMint.slice(0, 6);
             const attemptedPromotions = opts?.attemptedPromotions ?? new Set<string>();
+            const pitCapturesThisTick = opts?.pitCapturesThisTick ?? { count: 0 };
+
+            const existingPitRows = yield* persistence.listPitCrucibleObservations();
+            const existingPitIds = new Set(existingPitRows.map((r) => r.observationId));
+            const openPitPairs = new Set(
+              existingPitRows
+                .filter((r) => r.phase === "Open")
+                .map((r) => `${r.walletAddress}:${r.tokenMint}`),
+            );
 
             const sortedTrades = [...trades].sort(
               (a, b) =>
@@ -4414,6 +5181,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 walletAddress: trade.txFromAddress,
                 walletTier: wallet?.tier ?? null,
                 walletProven: wallet?.proven ?? false,
+                walletEpistemicVerdict: wallet?.epistemicVerdict ?? null,
                 kind: trade.kind,
                 volumeInUsd: Math.round(trade.volumeInUsd * 100) / 100,
                 priceUsd,
@@ -4429,222 +5197,337 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 (!EXCLUDED_HOT_MINTS.has(pool.baseTokenMint) ||
                   CURATED_RWA_BY_MINT.has(pool.baseTokenMint))
               ) {
-                const flowTsSec = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
-                const flowId =
-                  trade.id && trade.id.length > 0
-                    ? `live:${trade.id}`
-                    : `live:${trade.txFromAddress}:${trade.txHash}:${pool.baseTokenMint}:${trade.kind}`;
-                liveFlows.push({
-                  flowId,
-                  walletAddress: trade.txFromAddress,
-                  tokenMint: pool.baseTokenMint,
-                  tokenSymbol: symbol,
-                  kind: trade.kind,
-                  volumeUsd: roundUsd2(trade.volumeInUsd),
-                  blockTs: flowTsSec,
-                  origin: "live",
-                  recordedAt: nowIso,
-                  bucket: classifyFlowBucket(wallet),
-                });
+                const flowBucket = classifyFlowBucket(wallet);
+                if (flowBucket !== null) {
+                  const flowTsSec = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
+                  const flowId =
+                    trade.id && trade.id.length > 0
+                      ? `live:${trade.id}`
+                      : `live:${trade.txFromAddress}:${trade.txHash}:${pool.baseTokenMint}:${trade.kind}`;
+                  liveFlows.push({
+                    flowId,
+                    walletAddress: trade.txFromAddress,
+                    tokenMint: pool.baseTokenMint,
+                    tokenSymbol: symbol,
+                    kind: trade.kind,
+                    volumeUsd: roundUsd2(trade.volumeInUsd),
+                    blockTs: flowTsSec,
+                    origin: "live",
+                    recordedAt: nowIso,
+                    bucket: flowBucket,
+                  });
+                }
               }
 
-              if (wallet && wallet.proven && !trade.isAnomalous) {
+              let promotedRtQuoteForTrade: JupiterRoundTripImpactResult | null = null;
+
+              if (
+                wallet &&
+                wallet.epistemicVerdict === "ACTIVE_VERIFIED" &&
+                wallet.proven &&
+                !trade.isAnomalous
+              ) {
                 const tsSec = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
-                if (tsSec < nowSec - defaultWindowSec || tsSec > nowSec + 300) {
-                  continue;
-                }
-                const direction: SwarmDirection =
-                  trade.kind === "buy" ? "Accumulation" : "Distribution";
-                const formationKey = resolveLiveFormationKey(
-                  pool.baseTokenMint,
-                  direction,
-                  tsSec,
-                );
-
-                const validWalletRes = yield* Effect.result(
-                  buildValidatedSmartWallet({
-                    walletAddress: wallet.walletAddress,
-                    funderClusterId: wallet.funderClusterId,
-                    decidedTokens: wallet.decidedTokens,
-                    realizedPnlCents: Math.round(wallet.realizedPnlUsd * 100),
-                    profitFactorBps: Math.round(wallet.profitFactor * 10_000),
-                    anomalousBps: wallet.anomalousBps,
-                    isMarketMakerOrArb: wallet.isMarketMakerOrArb,
-                    avgHoldSec: wallet.avgHoldSec,
-                    tradesPerDay: wallet.tradesPerDay,
-                  }),
-                );
-
-                if (validWalletRes._tag === "Success") {
-                  const arrivalRes = yield* Effect.result(
-                    store.recordWalletArrival(
-                      formationKey,
-                      validWalletRes.success,
-                      direction,
-                      tsSec,
-                    ),
+                if (tsSec >= nowSec - defaultWindowSec && tsSec <= nowSec + 300) {
+                  const direction: SwarmDirection =
+                    trade.kind === "buy" ? "Accumulation" : "Distribution";
+                  const formationKey = resolveLiveFormationKey(
+                    pool.baseTokenMint,
+                    direction,
+                    tsSec,
                   );
-                  if (arrivalRes._tag === "Success") {
-                    const prevRow = updatedSwarms.get(formationKey);
-                    if (
-                      prevRow !== undefined &&
-                      arrivalRes.success.kind !== "qualified" &&
-                      arrivalRes.success.kind !== "sybil_flagged"
-                    ) {
-                      continue;
-                    }
-                    let snap = yield* store.snapshotFormation(formationKey);
-                    if (snap) {
-                      const existingAddrs = new Set(prevRow?.walletAddresses ?? []);
-                      existingAddrs.add(wallet.walletAddress);
-                      let copyGuardVerdict: CopyGuardVerdict =
-                        prevRow?.copyGuardVerdict ?? "CAUTION";
 
-                      if (
-                        arrivalRes.success.kind === "qualified" &&
-                        snap.state.phase === "Watching" &&
-                        snap.state.independentClusters >= minClusters &&
-                        snap.state.sybilFlags === 0 &&
-                        !attemptedPromotions.has(formationKey)
-                      ) {
-                        const hasBudget = opts?.consumeSubrequests
-                          ? opts.consumeSubrequests(4)
-                          : opts?.remainingSubrequests
-                            ? opts.remainingSubrequests() >= 4
-                            : true;
-                        if (hasBudget) {
-                          attemptedPromotions.add(formationKey);
-                          const [auditRes, rtRes] = yield* Effect.all([
-                            Effect.result(
-                              solanaRpc.auditMints([pool.baseTokenMint], {
-                                curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
-                                ...(opts?.alarmRetryCap ? { maxAttempts: 1 } : {}),
-                              }),
-                            ),
-                            Effect.result(
-                              jupiter.quoteRoundTripImpact({
-                                tokenMint: pool.baseTokenMint,
-                                usdcAmountUsd: 2000,
-                                ...(opts?.alarmRetryCap ? { maxRetries: 0 } : {}),
-                              }),
-                            ),
-                          ]);
+                  const validWalletRes = yield* Effect.result(
+                    buildValidatedSmartWallet({
+                      walletAddress: wallet.walletAddress,
+                      funderClusterId: wallet.funderClusterId,
+                      decidedTokens: wallet.decidedTokens,
+                      realizedPnlCents: Math.round(wallet.realizedPnlUsd * 100),
+                      profitFactorBps:
+                        wallet.profitFactor !== null
+                          ? Math.round(wallet.profitFactor * 10_000)
+                          : -1,
+                      anomalousBps: wallet.anomalousBps,
+                      isMarketMakerOrArb: wallet.isMarketMakerOrArb,
+                      avgHoldSec: wallet.avgHoldSec ?? -1,
+                      tradesPerDay: wallet.tradesPerDay ?? -1,
+                      epistemicVerdict: toMachineEpistemicVerdict(wallet.epistemicVerdict),
+                      ledgerCoverageBps: wallet.ledgerCoverageBps,
+                      top1ConcentrationBps: wallet.top1ConcentrationBps,
+                      recentClosedLots14d: wallet.recentClosedLots14d,
+                      g2CurrencyPass: wallet.g2CurrencyPass,
+                      heldBagDrawdownBps: wallet.heldBagDrawdownBps ?? -1,
+                    }),
+                  );
 
-                          const mintAudit =
-                            auditRes._tag === "Success"
-                              ? (auditRes.success.get(pool.baseTokenMint) ?? null)
-                              : null;
-                          const rtQuote = rtRes._tag === "Success" ? rtRes.success : null;
+                  if (validWalletRes._tag === "Success") {
+                    const arrivalRes = yield* Effect.result(
+                      store.recordWalletArrival(
+                        formationKey,
+                        validWalletRes.success,
+                        direction,
+                        tsSec,
+                      ),
+                    );
+                    if (arrivalRes._tag === "Success") {
+                      const prevRow = updatedSwarms.get(formationKey);
+                      const shouldSkipSwarmPersist =
+                        prevRow !== undefined &&
+                        arrivalRes.success.kind !== "qualified" &&
+                        arrivalRes.success.kind !== "sybil_flagged";
+                      if (!shouldSkipSwarmPersist) {
+                        let snap = yield* store.snapshotFormation(formationKey);
+                        if (snap) {
+                          const existingAddrs = new Set(prevRow?.walletAddresses ?? []);
+                          existingAddrs.add(wallet.walletAddress);
+                          let copyGuardVerdict: CopyGuardVerdict =
+                            prevRow?.copyGuardVerdict ?? "CAUTION";
 
-                          if (mintAudit !== null && rtQuote !== null) {
-                            const cgEval = evaluateCopyGuard({
-                              mintAudit,
-                              symbol,
-                              poolReserveUsd: pool.reserveInUsd,
-                              roundTripImpactBps: rtQuote.roundTripImpactBps,
-                              routeDexes: rtQuote.routeDexes,
-                              tradeSizeUsd: 2000,
-                            });
-                            copyGuardVerdict = cgEval.verdict;
+                          if (
+                            arrivalRes.success.kind === "qualified" &&
+                            snap.state.phase === "Watching" &&
+                            snap.state.independentClusters >= minClusters &&
+                            snap.state.sybilFlags === 0 &&
+                            !attemptedPromotions.has(formationKey)
+                          ) {
+                            const hasBudget = opts?.consumeSubrequests
+                              ? opts.consumeSubrequests(4)
+                              : opts?.remainingSubrequests
+                                ? opts.remainingSubrequests() >= 4
+                                : true;
+                            if (hasBudget) {
+                              attemptedPromotions.add(formationKey);
+                              const [auditRes, rtRes] = yield* Effect.all([
+                                Effect.result(
+                                  solanaRpc.auditMints([pool.baseTokenMint], {
+                                    curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
+                                    canonicalSettlementMints: CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
+                                    ...(opts?.alarmRetryCap ? { maxAttempts: 1 } : {}),
+                                  }),
+                                ),
+                                Effect.result(
+                                  jupiter.quoteRoundTripImpact({
+                                    tokenMint: pool.baseTokenMint,
+                                    usdcAmountUsd: 2000,
+                                    ...(opts?.alarmRetryCap ? { maxRetries: 0 } : {}),
+                                  }),
+                                ),
+                              ]);
 
-                            const entryPrice =
-                              priceUsd !== null && priceUsd > 0
-                                ? priceUsd
-                                : pool.baseTokenPriceUsd !== null && pool.baseTokenPriceUsd > 0
-                                  ? pool.baseTokenPriceUsd
-                                  : 0;
-                            const promoteNow = Math.max(tsSec, snap.state.clock);
-                            const entryPriceMicroUsd = Math.max(
-                              1,
-                              Math.round(entryPrice * 1_000_000),
-                            );
+                              const mintAudit =
+                                auditRes._tag === "Success"
+                                  ? (auditRes.success.get(pool.baseTokenMint) ?? null)
+                                  : null;
+                              const rtQuote = rtRes._tag === "Success" ? rtRes.success : null;
+                              if (rtQuote !== null) {
+                                promotedRtQuoteForTrade = rtQuote;
+                              }
 
-                            if (entryPrice > 0) {
-                              const gateRes = yield* Effect.result(
-                                buildValidatedLiquidityGate({
-                                  tokenMint: pool.baseTokenMint,
-                                  poolAddress: pool.poolAddress,
-                                  direction,
-                                  poolReserveCents: Math.round(pool.reserveInUsd * 100),
+                              if (mintAudit !== null && rtQuote !== null) {
+                                const cgEval = evaluateCopyGuard({
+                                  mintAudit,
+                                  symbol,
+                                  poolReserveUsd: pool.reserveInUsd,
                                   roundTripImpactBps: rtQuote.roundTripImpactBps,
-                                  token2022: {
-                                    defaultAccountStateFrozen: mintAudit.defaultAccountStateFrozen,
-                                    paused: mintAudit.paused,
-                                    pausable: mintAudit.pausable,
-                                    nonTransferable: mintAudit.nonTransferable,
-                                    transferHookProgramId: mintAudit.transferHookProgramId,
-                                    transferFeeBps: mintAudit.transferFeeBps,
-                                    maxTransferFeeBps: mintAudit.maxTransferFeeBps,
-                                    permanentDelegate: mintAudit.permanentDelegate,
-                                    freezeAuthority: mintAudit.freezeAuthority,
-                                    mintAuthority: mintAudit.mintAuthority,
-                                    curatedRwaAllowlisted: mintAudit.curatedRwaAllowlisted,
-                                  },
-                                  entryPriceMicroUsd,
-                                  confirmedAt: promoteNow,
-                                }),
-                              );
+                                  routeDexes: rtQuote.routeDexes,
+                                  tradeSizeUsd: 2000,
+                                });
+                                copyGuardVerdict = cgEval.verdict;
 
-                              if (gateRes._tag === "Success") {
-                                const promotedRes = yield* Effect.result(
-                                  store.promoteSwarmWithReceipt(
-                                    formationKey,
-                                    gateRes.success,
-                                    promoteNow,
-                                  ),
+                                const entryPrice =
+                                  priceUsd !== null && priceUsd > 0
+                                    ? priceUsd
+                                    : pool.baseTokenPriceUsd !== null && pool.baseTokenPriceUsd > 0
+                                      ? pool.baseTokenPriceUsd
+                                      : 0;
+                                const promoteNow = Math.max(tsSec, snap.state.clock);
+                                const entryPriceMicroUsd = Math.max(
+                                  1,
+                                  Math.round(entryPrice * 1_000_000),
                                 );
-                                if (promotedRes._tag === "Success") {
-                                  const promotedSnap = yield* store.snapshotFormation(formationKey);
-                                  if (promotedSnap) {
-                                    snap = promotedSnap;
-                                  }
-                                  const promotedState = promotedRes.success.state;
-                                  yield* Effect.result(
-                                    persistence.insertProofWallEntry({
-                                      formationKey,
-                                      origin: "live",
+
+                                if (entryPrice > 0) {
+                                  const gateRes = yield* Effect.result(
+                                    buildValidatedLiquidityGate({
                                       tokenMint: pool.baseTokenMint,
-                                      symbol,
-                                      direction: promotedState.direction,
-                                      entryPriceMicroUsd: promotedState.entryPriceMicroUsd,
-                                      currentPriceUsd: entryPrice,
-                                      confirmedAt: promotedState.confirmedAt,
-                                      signalHash: promotedState.signalHash,
-                                      independentClusters: promotedState.independentClusters,
-                                      poolReserveUsd: promotedState.poolReserveCents / 100,
-                                      roundTripImpactBps: promotedState.roundTripImpactBps,
-                                      phase: promotedState.phase,
-                                      outcomeRecorded: false,
-                                      outcomeReturnBps: 0,
-                                      unrealizedReturnBps: 0,
-                                      resolvedAt: null,
+                                      poolAddress: pool.poolAddress,
+                                      direction,
+                                      poolReserveCents: Math.round(pool.reserveInUsd * 100),
+                                      roundTripImpactBps: rtQuote.roundTripImpactBps,
+                                      token2022: {
+                                        defaultAccountStateFrozen: mintAudit.defaultAccountStateFrozen,
+                                        paused: mintAudit.paused,
+                                        pausable: mintAudit.pausable,
+                                        nonTransferable: mintAudit.nonTransferable,
+                                        transferHookProgramId: mintAudit.transferHookProgramId,
+                                        transferFeeBps: mintAudit.transferFeeBps,
+                                        maxTransferFeeBps: mintAudit.maxTransferFeeBps,
+                                        permanentDelegate: mintAudit.permanentDelegate,
+                                        freezeAuthority: mintAudit.freezeAuthority,
+                                        mintAuthority: mintAudit.mintAuthority,
+                                        curatedRwaAllowlisted: mintAudit.curatedRwaAllowlisted,
+                                        canonicalSettlementAllowlisted:
+                                          mintAudit.canonicalSettlementAllowlisted,
+                                        unknownExtensionDiscriminants:
+                                          mintAudit.unknownExtensionDiscriminants,
+                                        transferFeeConfigAuthority:
+                                          mintAudit.transferFeeConfigAuthority,
+                                        mintCloseAuthority: mintAudit.mintCloseAuthority,
+                                        confidentialMintBurn: mintAudit.confidentialMintBurn,
+                                        permissionedBurn: mintAudit.permissionedBurn,
+                                      },
+                                      entryPriceMicroUsd,
+                                      confirmedAt: promoteNow,
                                     }),
                                   );
+
+                                  if (gateRes._tag === "Success") {
+                                    const promotedRes = yield* Effect.result(
+                                      store.promoteSwarmWithReceipt(
+                                        formationKey,
+                                        gateRes.success,
+                                        promoteNow,
+                                      ),
+                                    );
+                                    if (promotedRes._tag === "Success") {
+                                      const promotedSnap = yield* store.snapshotFormation(formationKey);
+                                      if (promotedSnap) {
+                                        snap = promotedSnap;
+                                      }
+                                      const promotedState = promotedRes.success.state;
+                                      yield* Effect.result(
+                                        persistence.insertProofWallEntry({
+                                          formationKey,
+                                          origin: "live",
+                                          tokenMint: pool.baseTokenMint,
+                                          symbol,
+                                          direction: promotedState.direction,
+                                          entryPriceMicroUsd: promotedState.entryPriceMicroUsd,
+                                          currentPriceUsd: entryPrice,
+                                          confirmedAt: promotedState.confirmedAt,
+                                          signalHash: promotedState.signalHash,
+                                          independentClusters: promotedState.independentClusters,
+                                          poolReserveUsd: promotedState.poolReserveCents / 100,
+                                          roundTripImpactBps: promotedState.roundTripImpactBps,
+                                          phase: promotedState.phase,
+                                          outcomeRecorded: false,
+                                          outcomeReturnBps: 0,
+                                          unrealizedReturnBps: 0,
+                                          resolvedAt: null,
+                                        }),
+                                      );
+                                    }
+                                  }
                                 }
                               }
                             }
                           }
+
+                          const persisted: PersistedFormationRow = {
+                            formationKey,
+                            tokenMint: pool.baseTokenMint,
+                            symbol,
+                            name: pool.baseTokenName,
+                            poolAddress: pool.poolAddress,
+                            dexId: pool.dexId,
+                            state: snap.state,
+                            seenWalletHashes: snap.seenWalletHashes,
+                            seenClusterHashes: snap.seenClusterHashes,
+                            walletAddresses: [...existingAddrs],
+                            currentPriceUsd: priceUsd ?? pool.baseTokenPriceUsd,
+                            copyGuardVerdict,
+                            updatedAt: nowIso,
+                          };
+                          yield* persistence.saveFormation(persisted);
+                          updatedSwarms.set(formationKey, persistedToSwarmRow(persisted));
+                          swarmsMutated = true;
                         }
                       }
+                    }
+                  }
+                }
+              }
 
-                      const persisted: PersistedFormationRow = {
-                        formationKey,
-                        tokenMint: pool.baseTokenMint,
+              // Zero-extra-CG-credit t+0 PIT Crucible observation capture for BOTH ACTIVE_VERIFIED and PARTIAL_OFF_DEX buys
+              if (
+                opts?.allowPitCapture !== false &&
+                pitCapturesThisTick.count < 2 &&
+                trade.kind === "buy" &&
+                !trade.isAnomalous &&
+                wallet !== undefined &&
+                (wallet.epistemicVerdict === "ACTIVE_VERIFIED" ||
+                  wallet.epistemicVerdict === "PARTIAL_OFF_DEX") &&
+                !EXCLUDED_HOT_MINTS.has(pool.baseTokenMint) &&
+                isAddress(pool.baseTokenMint)
+              ) {
+                const signalTs = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
+                const openPairKey = `${wallet.walletAddress}:${pool.baseTokenMint}`;
+                const tradeRef = trade.txHash || trade.id || String(signalTs);
+                const observationId = `pit:${wallet.walletAddress}:${pool.baseTokenMint}:${tradeRef}`;
+                if (
+                  signalTs >= nowSec - defaultWindowSec &&
+                  signalTs <= nowSec + 300 &&
+                  !existingPitIds.has(observationId) &&
+                  !openPitPairs.has(openPairKey)
+                ) {
+                  let pitQuote: JupiterRoundTripImpactResult | null = promotedRtQuoteForTrade;
+                  if (pitQuote === null) {
+                    const remaining = opts?.remainingSubrequests
+                      ? opts.remainingSubrequests()
+                      : MAX_SUBREQUESTS_PER_TICK;
+                    if (remaining >= 4 && (opts?.consumeSubrequests ? opts.consumeSubrequests(2) : true)) {
+                      const rtRes = yield* Effect.result(
+                        jupiter.quoteRoundTripImpact({
+                          tokenMint: pool.baseTokenMint,
+                          usdcAmountUsd: 2000,
+                          inputMint: USDC_MINT,
+                          ...(opts?.alarmRetryCap ? { maxRetries: 0 } : {}),
+                        }),
+                      );
+                      if (rtRes._tag === "Success") {
+                        pitQuote = rtRes.success;
+                      }
+                    }
+                  }
+
+                  if (
+                    pitQuote !== null &&
+                    pitQuote.entryOutAmountRaw.trim().length > 0 &&
+                    Number.isSafeInteger(pitQuote.roundTripImpactBps) &&
+                    pitQuote.roundTripImpactBps >= 0 &&
+                    pitQuote.roundTripImpactBps <= 10_000
+                  ) {
+                    const cohort: CrucibleCohort =
+                      wallet.epistemicVerdict === "ACTIVE_VERIFIED"
+                        ? "ActiveVerified"
+                        : "PartialOffDex";
+                    const t0Now = Math.max(nowSec, signalTs);
+                    const openRes = yield* Effect.result(
+                      pitCrucibleStore.send(observationId, {
+                        type: "openObservation",
+                        cohort,
+                        signalTs,
+                        now: t0Now,
+                        entryOutRaw: pitQuote.entryOutAmountRaw,
+                        t0RtImpactBps: pitQuote.roundTripImpactBps,
+                      }),
+                    );
+                    if (openRes._tag === "Success") {
+                      const persistedObs = stateToPersistedCrucibleRow(
+                        observationId,
+                        wallet.walletAddress,
+                        pool.baseTokenMint,
                         symbol,
-                        name: pool.baseTokenName,
-                        poolAddress: pool.poolAddress,
-                        dexId: pool.dexId,
-                        state: snap.state,
-                        seenWalletHashes: snap.seenWalletHashes,
-                        seenClusterHashes: snap.seenClusterHashes,
-                        walletAddresses: [...existingAddrs],
-                        currentPriceUsd: priceUsd ?? pool.baseTokenPriceUsd,
-                        copyGuardVerdict,
-                        updatedAt: nowIso,
-                      };
-                      yield* persistence.saveFormation(persisted);
-                      updatedSwarms.set(formationKey, persistedToSwarmRow(persisted));
-                      swarmsMutated = true;
+                        openRes.success,
+                      );
+                      const insertRes = yield* Effect.result(
+                        persistence.insertPitCrucibleObservation(persistedObs),
+                      );
+                      if (insertRes._tag === "Success") {
+                        pitCapturesThisTick.count += 1;
+                        existingPitIds.add(observationId);
+                        openPitPairs.add(openPairKey);
+                      }
                     }
                   }
                 }
@@ -4691,6 +5574,230 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             }
           });
 
+        const countDuePitQuotes = (nowSec: number): Effect.Effect<number> =>
+          Effect.gen(function* () {
+            const rows = yield* persistence.listPitCrucibleObservations();
+            let due = 0;
+            for (const row of rows) {
+              if (row.phase !== "Open") continue;
+              const lag = nowSec - row.t0RecordedAt;
+              if (
+                row.h15mStatus === "HPending" &&
+                row.h4hStatus === "HPending" &&
+                lag >= h15mMinLag &&
+                lag <= h15mMaxLag
+              ) {
+                due += 1;
+              } else if (
+                row.h4hStatus === "HPending" &&
+                lag >= h4hMinLag &&
+                lag <= h4hMaxLag
+              ) {
+                due += 1;
+              } else if (
+                row.h24hStatus === "HPending" &&
+                lag >= h24hMinLag &&
+                lag <= h24hMaxLag
+              ) {
+                due += 1;
+              }
+              if (due >= 2) break;
+            }
+            return due;
+          });
+
+        const resolveDuePitCrucibleHorizons = (
+          nowSec: number,
+          opts: {
+            readonly remainingSubrequests: () => number;
+            readonly consumeSubrequests: (n: number) => boolean;
+            readonly alarmRetryCap?: boolean;
+          },
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const rows = yield* persistence.listPitCrucibleObservations();
+            const openObs = rows
+              .filter((r) => r.phase === "Open")
+              .sort((a, b) => a.t0RecordedAt - b.t0RecordedAt);
+
+            let quotesUsed = 0;
+            const MAX_QUOTES = 2;
+
+            for (const obs of openObs) {
+              let current = yield* pitCrucibleStore.get(obs.observationId);
+              if (current.phase === "Pending") {
+                const rehyd = yield* Effect.exit(
+                  pitCrucibleStore.rehydrate(obs.observationId, persistedCrucibleRowToState(obs)),
+                );
+                if (Exit.isFailure(rehyd)) continue;
+                current = rehyd.value;
+              }
+              if (current.phase !== "Open") continue;
+
+              const tryResolveHorizon = (
+                eventType: "resolveHorizon15m" | "resolveHorizon4h" | "resolveHorizon24h",
+                minLag: number,
+                maxLag: number,
+              ): Effect.Effect<boolean> =>
+                Effect.gen(function* () {
+                  const effNow = Math.max(nowSec, current.clock);
+                  const lag = effNow - current.t0RecordedAt;
+                  if (lag > maxLag) {
+                    const missRes = yield* Effect.result(
+                      pitCrucibleStore.send(obs.observationId, {
+                        type: eventType,
+                        now: effNow,
+                        status: "HMissed",
+                        exitUsdcRaw: 0,
+                      }),
+                    );
+                    if (missRes._tag === "Success") {
+                      current = missRes.success;
+                      yield* Effect.result(
+                        persistence.updatePitCrucibleObservation(
+                          stateToPersistedCrucibleRow(
+                            obs.observationId,
+                            obs.walletAddress,
+                            obs.tokenMint,
+                            obs.tokenSymbol,
+                            current,
+                          ),
+                        ),
+                      );
+                      return true;
+                    }
+                    return false;
+                  }
+
+                  if (lag < minLag) return false;
+                  if (quotesUsed >= MAX_QUOTES || opts.remainingSubrequests() < 1) {
+                    return false;
+                  }
+                  if (!opts.consumeSubrequests(1)) return false;
+                  quotesUsed += 1;
+
+                  const quoteRes = yield* Effect.result(
+                    jupiter.quote({
+                      inputMint: obs.tokenMint,
+                      outputMint: USDC_MINT,
+                      amountRaw: obs.t0EntryOutRaw,
+                      slippageBps: 100,
+                      bypassCache: true,
+                      ...(opts.alarmRetryCap ? { maxRetries: 0 } : {}),
+                    }),
+                  );
+
+                  if (quoteRes._tag === "Success") {
+                    const outStr = quoteRes.success.outAmount.trim();
+                    let parsedOutBig: bigint | null = null;
+                    if (/^\d+$/.test(outStr)) {
+                      parsedOutBig = BigInt(outStr);
+                    }
+                    if (parsedOutBig !== null && parsedOutBig === 0n) {
+                      const unroutableZeroRes = yield* Effect.result(
+                        pitCrucibleStore.send(obs.observationId, {
+                          type: eventType,
+                          now: effNow,
+                          status: "HUnroutable",
+                          exitUsdcRaw: 0,
+                        }),
+                      );
+                      if (unroutableZeroRes._tag === "Success") {
+                        current = unroutableZeroRes.success;
+                        yield* Effect.result(
+                          persistence.updatePitCrucibleObservation(
+                            stateToPersistedCrucibleRow(
+                              obs.observationId,
+                              obs.walletAddress,
+                              obs.tokenMint,
+                              obs.tokenSymbol,
+                              current,
+                            ),
+                          ),
+                        );
+                        return true;
+                      }
+                      return false;
+                    }
+                    const clampedExitUsdcRaw =
+                      parsedOutBig !== null && parsedOutBig > 0n
+                        ? parsedOutBig > BigInt(maxExitUsdcRaw)
+                          ? maxExitUsdcRaw
+                          : Number(parsedOutBig)
+                        : null;
+                    if (
+                      clampedExitUsdcRaw !== null &&
+                      Number.isSafeInteger(clampedExitUsdcRaw) &&
+                      clampedExitUsdcRaw > 0 &&
+                      clampedExitUsdcRaw <= maxExitUsdcRaw
+                    ) {
+                      const quotedRes = yield* Effect.result(
+                        pitCrucibleStore.send(obs.observationId, {
+                          type: eventType,
+                          now: effNow,
+                          status: "HQuoted",
+                          exitUsdcRaw: clampedExitUsdcRaw,
+                        }),
+                      );
+                      if (quotedRes._tag === "Success") {
+                        current = quotedRes.success;
+                        yield* Effect.result(
+                          persistence.updatePitCrucibleObservation(
+                            stateToPersistedCrucibleRow(
+                              obs.observationId,
+                              obs.walletAddress,
+                              obs.tokenMint,
+                              obs.tokenSymbol,
+                              current,
+                            ),
+                          ),
+                        );
+                        return true;
+                      }
+                    }
+                    return false;
+                  }
+
+                  if (quoteRes.failure._tag === "JupiterNoRoutesError") {
+                    const unroutableRes = yield* Effect.result(
+                      pitCrucibleStore.send(obs.observationId, {
+                        type: eventType,
+                        now: effNow,
+                        status: "HUnroutable",
+                        exitUsdcRaw: 0,
+                      }),
+                    );
+                    if (unroutableRes._tag === "Success") {
+                      current = unroutableRes.success;
+                      yield* Effect.result(
+                        persistence.updatePitCrucibleObservation(
+                          stateToPersistedCrucibleRow(
+                            obs.observationId,
+                            obs.walletAddress,
+                            obs.tokenMint,
+                            obs.tokenSymbol,
+                            current,
+                          ),
+                        ),
+                      );
+                      return true;
+                    }
+                  }
+                  return false;
+                });
+
+              if (current.h15mStatus === "HPending" && current.h4hStatus === "HPending") {
+                yield* tryResolveHorizon("resolveHorizon15m", h15mMinLag, h15mMaxLag);
+              }
+              if (current.phase === "Open" && current.h4hStatus === "HPending") {
+                yield* tryResolveHorizon("resolveHorizon4h", h4hMinLag, h4hMaxLag);
+              }
+              if (current.phase === "Open" && current.h24hStatus === "HPending") {
+                yield* tryResolveHorizon("resolveHorizon24h", h24hMinLag, h24hMaxLag);
+              }
+            }
+          });
+
         const runAlarmTick: SwarmEngineShape["runAlarmTick"] = (opts) =>
           Effect.gen(function* () {
             const stateBefore = yield* Ref.get(stateRef);
@@ -4702,6 +5809,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             let subrequests = 0;
             let tapeUpdated = false;
             const attemptedPromotions = new Set<string>();
+            const pitCapturesThisTick = { count: 0 };
 
             const ingestOpts = {
               remainingSubrequests: () => Math.max(0, MAX_SUBREQUESTS_PER_TICK - subrequests),
@@ -4711,6 +5819,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 return true;
               },
               attemptedPromotions,
+              pitCapturesThisTick,
               alarmRetryCap: true,
             };
 
@@ -4731,7 +5840,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               const megafilterSort = cycle % 2 === 0 ? "h6_trending" : "h24_trending";
               const pools = yield* trySubrequest(
                 coingecko.getMegafilterPools({
-                  checks: "good_gt_score,no_honeypot",
+                  checks: "good_gt_score",
                   reserveInUsdMin: 50_000,
                   h24VolumeUsdMin: 25_000,
                   sort: megafilterSort,
@@ -4856,17 +5965,71 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 }
               }
 
+              // Credit-free live RWA + active Proof Wall on-chain audit in ONE batched RPC call
+              const activeMintsToAudit = [...new Set(activeConfirmed.map((e) => e.tokenMint))];
+              const combinedPhase1AuditMints = [
+                ...new Set([
+                  ...CURATED_RWA_ASSETS.map((a) => a.mint),
+                  ...activeMintsToAudit,
+                ]),
+              ].slice(0, 100);
+              let combinedPhase1Audits: Map<string, MintAudit> | null = null;
+              if (combinedPhase1AuditMints.length > 0 && subrequests + 2 <= MAX_SUBREQUESTS_PER_TICK) {
+                subrequests += 1; // Reserve 2 total subrequests with trySubrequest (getEpochInfo + getMultipleAccounts)
+                combinedPhase1Audits = yield* trySubrequest(
+                  solanaRpc.auditMints(combinedPhase1AuditMints, {
+                    curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
+                    canonicalSettlementMints: CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
+                    isolateErrors: true,
+                    maxAttempts: 1,
+                  }),
+                );
+              }
+              const rwaAuditMap: Map<string, MintAudit> | null = combinedPhase1Audits;
+              const rwaRtQuotes = new Map<string, JupiterRoundTripImpactResult | null>();
+              if (rwaAuditMap !== null && rwaAuditMap.size > 0) {
+                // Rotate up to 2 RWAs per Phase 1 tick (2 subrequests each, 0 CG credits) to stay well within Worker subrequest caps
+                const rotatingRwas: CuratedRwaDefinition[] = [];
+                const totalRwas = CURATED_RWA_ASSETS.length;
+                const startIdx = (cycle * 2) % totalRwas;
+                for (let k = 0; k < totalRwas && rotatingRwas.length < 2; k++) {
+                  const candidate = CURATED_RWA_ASSETS[(startIdx + k) % totalRwas]!;
+                  if (rwaAuditMap.has(candidate.mint)) {
+                    rotatingRwas.push(candidate);
+                  }
+                }
+                for (const def of rotatingRwas) {
+                  if (subrequests + 4 > MAX_SUBREQUESTS_PER_TICK) break;
+                  subrequests += 1; // Reserve 2 total subrequests (buy + sell leg)
+                  const rtRes = yield* trySubrequest(
+                    jupiter.quoteRoundTripImpact({
+                      tokenMint: def.mint,
+                      usdcAmountUsd: 2000,
+                      maxRetries: 0,
+                    }),
+                  );
+                  rwaRtQuotes.set(def.mint, rtRes);
+                }
+              }
+
               const priceByMint = new Map<string, number>();
               const reserveByMint = new Map<string, number>();
               let rwaRefreshedThisTick = false;
+              let rwaAuditedThisTick = false;
               let latestLiveRwaMints: ReadonlyArray<string> = [];
+              let latestLiveAuditedRwaMints: ReadonlyArray<string> = [];
               let latestLiveRwaRows: ReadonlyArray<RwaAssetRow> = [];
-              if ((multiRows && multiRows.length > 0) || rwaChangeBySymbol.size > 0) {
+              if (
+                (multiRows && multiRows.length > 0) ||
+                rwaChangeBySymbol.size > 0 ||
+                (rwaAuditMap !== null && rwaAuditMap.size > 0)
+              ) {
                 const marketHours = getUsEquitiesMarketHoursStatus();
                 const updatedState = yield* Ref.updateAndGet(stateRef, (prev) => {
                   const nextRwas = new Map(prev.rwasByMint);
                   const nextMeta = new Map(prev.tokenMetaByMint);
                   const nextLiveRwaMints = new Set(prev.liveRwaMints);
+                  const nextLiveAuditedRwaMints = new Set(prev.liveAuditedRwaMints);
 
                   for (const row of multiRows ?? []) {
                     if (row.priceUsd !== null && row.priceUsd > 0) {
@@ -4927,29 +6090,93 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     }
                   }
 
+                  if (rwaAuditMap !== null && rwaAuditMap.size > 0) {
+                    for (const [mint, mintAudit] of rwaAuditMap.entries()) {
+                      const existingRwa = nextRwas.get(mint);
+                      if (!existingRwa) continue;
+                      const probedRt = rwaRtQuotes.get(mint);
+                      const hasProbedRt = rwaRtQuotes.has(mint);
+                      const liveImpactBps =
+                        probedRt !== undefined && probedRt !== null
+                          ? probedRt.roundTripImpactBps
+                          : existingRwa.roundTripImpactBps;
+                      const liveRouteDexes =
+                        probedRt !== undefined && probedRt !== null
+                          ? probedRt.routeDexes
+                          : existingRwa.copyGuard.routeDexes;
+                      const assessed = evaluateCopyGuard({
+                        mintAudit,
+                        symbol: existingRwa.symbol,
+                        poolReserveUsd:
+                          existingRwa.reserveInUsd ?? existingRwa.copyGuard.poolReserveUsd,
+                        roundTripImpactBps: liveImpactBps,
+                        noRoute: hasProbedRt && probedRt === null && existingRwa.isNegativeControl,
+                        routeDexes: liveRouteDexes,
+                        gtScore: existingRwa.copyGuard.gtScore,
+                        top10HolderPct: existingRwa.copyGuard.top10HolderPct,
+                        tradeSizeUsd: 2000,
+                      });
+                      nextLiveRwaMints.add(mint);
+                      nextLiveAuditedRwaMints.add(mint);
+                      rwaRefreshedThisTick = true;
+                      rwaAuditedThisTick = true;
+                      nextRwas.set(mint, {
+                        ...existingRwa,
+                        roundTripImpactBps: liveImpactBps,
+                        marketHoursStatus:
+                          existingRwa.category === "treasury" ? "24/7 Treasury" : marketHours,
+                        copyGuard: assessed,
+                      });
+                    }
+                  }
+
                   return {
                     ...prev,
                     rwasByMint: nextRwas,
                     tokenMetaByMint: nextMeta,
                     liveRwaMints: nextLiveRwaMints,
+                    liveAuditedRwaMints: nextLiveAuditedRwaMints,
                     lastRwaRefreshAt: rwaRefreshedThisTick ? nowIso : prev.lastRwaRefreshAt,
+                    rwaLiveAuditedAt: rwaAuditedThisTick ? nowIso : prev.rwaLiveAuditedAt,
                   };
                 });
                 latestLiveRwaMints = [...updatedState.liveRwaMints];
+                latestLiveAuditedRwaMints = [...updatedState.liveAuditedRwaMints];
                 latestLiveRwaRows = [...updatedState.rwasByMint.values()].filter((r) =>
                   updatedState.liveRwaMints.has(r.mint),
                 );
               }
               if (rwaRefreshedThisTick && latestLiveRwaRows.length > 0) {
+                const latestStateForRwa = yield* Ref.get(stateRef);
                 yield* persistence.setMeta(
                   "rwa_refresh",
                   {
                     updatedAt: nowIso,
                     liveMints: latestLiveRwaMints,
+                    auditedAt: latestStateForRwa.rwaLiveAuditedAt,
+                    liveAuditedMints: latestLiveAuditedRwaMints,
                     rows: latestLiveRwaRows,
                   } satisfies RwaRefreshMeta,
                   nowIso,
                 );
+              }
+              if (activeConfirmed.length > 0 && priceByMint.size > 0) {
+                const liveProofPrices: Record<string, number> = {};
+                let proofPriceCount = 0;
+                for (const entry of activeConfirmed) {
+                  const p = priceByMint.get(entry.tokenMint);
+                  if (p !== undefined && Number.isFinite(p) && p > 0) {
+                    liveProofPrices[entry.tokenMint] = p;
+                    proofPriceCount += 1;
+                  }
+                }
+                if (proofPriceCount > 0) {
+                  yield* persistence.setMeta(
+                    "proof_wall_prices",
+                    { updatedAt: nowIso, prices: liveProofPrices },
+                    nowIso,
+                  );
+                }
               }
 
               const syncFormationFromStore = (
@@ -4998,20 +6225,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               }
 
               // 1b. Check active Confirmed Proof Wall entries for rug/pause halt or auto-resolve strictly via machine
-              const activeMintsToAudit = [...new Set(activeConfirmed.map((e) => e.tokenMint))].slice(
-                0,
-                100,
-              );
-              let activeAudits: Map<string, MintAudit> | null = null;
-              if (activeMintsToAudit.length > 0 && subrequests + 2 <= MAX_SUBREQUESTS_PER_TICK) {
-                subrequests += 1; // Reserve 2 total subrequests with trySubrequest (getEpochInfo + getMultipleAccounts)
-                activeAudits = yield* trySubrequest(
-                  solanaRpc.auditMints(activeMintsToAudit, {
-                    curatedRwaMints: CURATED_RWA_ALLOWLIST_MINTS,
-                    maxAttempts: 1,
-                  }),
-                );
-              }
+              const activeAudits: Map<string, MintAudit> | null = combinedPhase1Audits;
 
               const currentStateForProof = yield* Ref.get(stateRef);
               for (const entry of activeConfirmed) {
@@ -5095,6 +6309,9 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 }));
                 yield* persistence.setMeta("regime_pulse", updatedPulseState.pulse, nowIso);
               }
+
+              // Bounded PIT horizon resolution at end of Phase 1 (<= 2 Jupiter quotes, 0 CG credits)
+              yield* resolveDuePitCrucibleHorizons(nowSec, ingestOpts);
             } else if (phase === 2) {
               // Phase 2 (11-12 CG credits + <=2 conditional RPC): interleaved proven-active / alpha / liquid-hot discovery + co-holder fallback + partitioned flows + bonus arrival path
               const isExcludedDiscoveryEntry = (
@@ -5365,12 +6582,25 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 }
 
                 const newlyScoredRaw: Array<{
-                  readonly scored: SmartWalletScore;
+                  scored: SmartWalletScore;
+                  readonly pnl: WalletPnlResult;
                   funder: FirstFunderResult | null;
                   readonly label: string | null;
                   readonly tradesPage: OnchainTradesPage;
                   readonly tokenSymbols: ReadonlyMap<string, string>;
                 }> = [];
+
+                const knownPricesPhase2 = new Map<string, number>();
+                for (const [m, meta] of stateBefore.tokenMetaByMint.entries()) {
+                  if (meta.priceUsd !== null && meta.priceUsd > 0) {
+                    knownPricesPhase2.set(m, meta.priceUsd);
+                  }
+                }
+                for (const [m, rwa] of stateBefore.rwasByMint.entries()) {
+                  if (rwa.priceUsd !== null && rwa.priceUsd > 0) {
+                    knownPricesPhase2.set(m, rwa.priceUsd);
+                  }
+                }
 
                 for (const candidate of candidates) {
                   if (subrequests + 2 > MAX_SUBREQUESTS_PER_TICK) break;
@@ -5385,7 +6615,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   const tradesPage = yield* trySubrequest(
                     coingecko.getWalletTrades(candidate.address, {
                       includeAnomalous: true,
-                      perPage: 50,
+                      perPage: 100,
                       bucket: "global",
                       maxRetries: 0,
                     }),
@@ -5393,7 +6623,11 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   if (tradesPage === null) continue;
 
                   const label = candidate.label ?? candidate.name ?? null;
-                  const scored = scoreSmartWallet(pnl, tradesPage, undefined, label);
+                  const scored = scoreSmartWallet(pnl, tradesPage, undefined, label, {
+                    rpcHeldBalances: null,
+                    tokenPricesByMint: knownPricesPhase2,
+                    nowSec,
+                  });
                   const funder = yield* persistence.getFunderCache(candidate.address);
 
                   const tokenSymbols = new Map<string, string>();
@@ -5403,17 +6637,79 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     }
                   }
 
-                  newlyScoredRaw.push({ scored, funder, label, tradesPage, tokenSymbols });
+                  newlyScoredRaw.push({ scored, pnl, funder, label, tradesPage, tokenSymbols });
                 }
 
-                // Resolve live funder hops after scoring all candidates so RPC lookups never starve Candidate #5
+                // Reserve headroom for due PIT horizon resolution (<= 2 Jupiter quotes) before RPC passes
+                const duePitQuotesPhase2 = yield* countDuePitQuotes(nowSec);
                 let funderRpcLookupsThisTick = 0;
-                for (const item of newlyScoredRaw) {
+
+                // Post-CG RPC pass: prioritize candidates passing ALL non-MTM quantitative gates for RPC held-bag MTM (+2 RPC)
+                // and first-funder lookup (+4 RPC), then spend any remaining headroom on other UNMEASURED MTM candidates,
+                // while keeping subrequests <= 18.
+                const passesNonMtmGates = (s: SmartWalletScore): boolean =>
+                  s.epistemicVerdict === "UNMEASURED" &&
+                  s.heldBagMtmStatus === "UNMEASURED" &&
+                  s.avgHoldSec !== null &&
+                  s.avgHoldSec >= minAvgHoldSec &&
+                  s.tradesPerDay !== null &&
+                  s.tradesPerDay >= minTradesPerDay &&
+                  s.tradesPerDay <= maxTradesPerDay &&
+                  s.profitFactor !== null &&
+                  s.profitFactorBps >= minProfitFactorBps &&
+                  s.g2CurrencyStatus === "PASS" &&
+                  s.decidedTokens >= minDecidedTokens &&
+                  s.realizedPnlCents >= minRealizedPnlCents &&
+                  s.top1ConcentrationBps <= maxTop1ConcentrationBps &&
+                  s.recentClosedLots14d >= minRecentClosedLots14d &&
+                  s.anomalousBps <= maxAnomalousBps;
+
+                const prioritizedForRpc = [...newlyScoredRaw].sort(
+                  (a, b) =>
+                    (passesNonMtmGates(b.scored) ? 1 : 0) -
+                    (passesNonMtmGates(a.scored) ? 1 : 0),
+                );
+
+                for (const item of prioritizedForRpc) {
+                  const needsOnlyRpcMtm =
+                    item.scored.epistemicVerdict === "UNMEASURED" &&
+                    item.scored.heldBagMtmStatus === "UNMEASURED" &&
+                    item.scored.avgHoldSec !== null &&
+                    item.scored.tradesPerDay !== null &&
+                    item.scored.profitFactor !== null &&
+                    item.scored.g2CurrencyStatus === "PASS" &&
+                    item.scored.decidedTokens >= minDecidedTokens;
+
+                  if (
+                    needsOnlyRpcMtm &&
+                    subrequests + 2 + duePitQuotesPhase2 <= MAX_SUBREQUESTS_PER_TICK
+                  ) {
+                    subrequests += 1; // Reserve 2 total subrequests (SPL + Token-2022)
+                    const rpcHeld = yield* trySubrequest(
+                      solanaRpc.getWalletTokenAccounts(item.scored.walletAddress, {
+                        maxAttempts: 1,
+                      }),
+                    );
+                    if (rpcHeld !== null) {
+                      item.scored = scoreSmartWallet(
+                        item.pnl,
+                        item.tradesPage,
+                        undefined,
+                        item.label,
+                        {
+                          rpcHeldBalances: rpcHeld,
+                          tokenPricesByMint: knownPricesPhase2,
+                          nowSec,
+                        },
+                      );
+                    }
+                  }
+
                   if (
                     item.funder === null &&
-                    item.scored.proven &&
+                    item.scored.epistemicVerdict === "ACTIVE_VERIFIED" &&
                     funderRpcLookupsThisTick < 2 &&
-                    subrequests + 4 <= MAX_SUBREQUESTS_PER_TICK
+                    subrequests + 4 + duePitQuotesPhase2 <= MAX_SUBREQUESTS_PER_TICK
                   ) {
                     funderRpcLookupsThisTick += 1;
                     subrequests += 3; // Reserve realistic multi-hop RPC headroom (4 total with trySubrequest)
@@ -5519,6 +6815,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       item.scored.walletAddress,
                     );
                     const flowBucket = classifyFlowBucket(scoredRow);
+                    if (flowBucket === null) continue;
                     for (const trade of item.tradesPage.trades) {
                       if (trade.isAnomalous) continue;
                       if (trade.kind !== "buy" && trade.kind !== "sell") continue;
@@ -5565,10 +6862,15 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     yield* persistence.recordTokenFlows(phase2Flows);
                   }
 
-                  // Zero-extra-credit bonus arrival path from proven wallets' already-fetched trades
+                  // Zero-extra-credit bonus arrival & PIT Crucible path from ACTIVE_VERIFIED and PARTIAL_OFF_DEX trades
                   const bonusTradesByMint = new Map<string, OnchainTradeRow[]>();
                   for (const item of newlyScoredRaw) {
-                    if (!item.scored.proven) continue;
+                    if (
+                      item.scored.epistemicVerdict !== "ACTIVE_VERIFIED" &&
+                      item.scored.epistemicVerdict !== "PARTIAL_OFF_DEX"
+                    ) {
+                      continue;
+                    }
                     for (const trade of item.tradesPage.trades) {
                       if (trade.isAnomalous) continue;
                       if (trade.kind !== "buy" && trade.kind !== "sell") continue;
@@ -5641,8 +6943,11 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                   }
                 }
               }
+
+              // Bounded PIT horizon resolution at end of Phase 2 (<= 2 Jupiter quotes, 0 CG credits)
+              yield* resolveDuePitCrucibleHorizons(nowSec, ingestOpts);
             } else {
-              // Phase 3 (9 CG credits + 1 RPC): 2 rotating hot pools + 6 rotating proven whale wallets + 1 batched token metadata hydration + epoch/slot + recompute pulse & funnel
+              // Phase 3 (9 CG credits + 1 RPC): 2 rotating hot pools + 6 rotating ACTIVE_VERIFIED/PARTIAL_OFF_DEX wallets + 1 batched token metadata hydration + epoch/slot + PIT horizon resolution
               const nextPools = selectRotatingPools(stateBefore.hotPools, cycle * 6 + 4, 2);
               for (const pool of nextPools) {
                 const page = yield* trySubrequest(
@@ -5665,27 +6970,54 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 }
               }
 
-              const provenWallets = [...stateBefore.walletsByAddress.values()]
-                .filter((w) => w.proven)
-                .sort(
-                  (a, b) =>
-                    (b.tradesPerDay > 1 ? 1 : 0) - (a.tradesPerDay > 1 ? 1 : 0) ||
-                    b.tradesPerDay - a.tradesPerDay ||
-                    (b.scoredAt ?? "").localeCompare(a.scoredAt ?? "") ||
-                    b.skillScore - a.skillScore ||
-                    a.walletAddress.localeCompare(b.walletAddress),
-                );
-              const selectedProvenWallets: LeaderboardWalletRow[] = [];
-              if (provenWallets.length > 0) {
-                const walletCount = Math.min(6, provenWallets.length);
-                const startIdx =
-                  (((cycle * 6) % provenWallets.length) + provenWallets.length) %
-                  provenWallets.length;
-                for (let i = 0; i < walletCount; i++) {
-                  selectedProvenWallets.push(
-                    provenWallets[(startIdx + i) % provenWallets.length]!,
-                  );
+              const sortRadarWallet = (a: LeaderboardWalletRow, b: LeaderboardWalletRow): number =>
+                ((b.tradesPerDay ?? 0) > 1 ? 1 : 0) - ((a.tradesPerDay ?? 0) > 1 ? 1 : 0) ||
+                (b.tradesPerDay ?? 0) - (a.tradesPerDay ?? 0) ||
+                (b.scoredAt ?? "").localeCompare(a.scoredAt ?? "") ||
+                b.skillScore - a.skillScore ||
+                a.walletAddress.localeCompare(b.walletAddress);
+
+              const activeVerifiedWallets = [...stateBefore.walletsByAddress.values()]
+                .filter((w) => w.epistemicVerdict === "ACTIVE_VERIFIED" && w.proven)
+                .sort(sortRadarWallet);
+              const partialOffDexWallets = [...stateBefore.walletsByAddress.values()]
+                .filter((w) => w.epistemicVerdict === "PARTIAL_OFF_DEX")
+                .sort(sortRadarWallet);
+
+              const pickRotating = (
+                list: ReadonlyArray<LeaderboardWalletRow>,
+                count: number,
+                offsetMult: number,
+              ): LeaderboardWalletRow[] => {
+                if (list.length === 0 || count <= 0) return [];
+                const take = Math.min(count, list.length);
+                const start = (((cycle * offsetMult) % list.length) + list.length) % list.length;
+                const out: LeaderboardWalletRow[] = [];
+                for (let i = 0; i < take; i++) {
+                  out.push(list[(start + i) % list.length]!);
                 }
+                return out;
+              };
+
+              const selectedRadarWallets: LeaderboardWalletRow[] = [];
+              const selectedRadarSet = new Set<string>();
+              const pushRadarWallet = (w: LeaderboardWalletRow) => {
+                if (selectedRadarWallets.length >= 6 || selectedRadarSet.has(w.walletAddress)) {
+                  return;
+                }
+                selectedRadarSet.add(w.walletAddress);
+                selectedRadarWallets.push(w);
+              };
+
+              if (activeVerifiedWallets.length > 0 && partialOffDexWallets.length > 0) {
+                for (const w of pickRotating(activeVerifiedWallets, 4, 4)) pushRadarWallet(w);
+                for (const w of pickRotating(partialOffDexWallets, 2, 2)) pushRadarWallet(w);
+                for (const w of pickRotating(activeVerifiedWallets, 6, 4)) pushRadarWallet(w);
+                for (const w of pickRotating(partialOffDexWallets, 6, 2)) pushRadarWallet(w);
+              } else if (activeVerifiedWallets.length > 0) {
+                for (const w of pickRotating(activeVerifiedWallets, 6, 6)) pushRadarWallet(w);
+              } else {
+                for (const w of pickRotating(partialOffDexWallets, 6, 6)) pushRadarWallet(w);
               }
 
               const stateForRadar = yield* Ref.get(stateRef);
@@ -5712,7 +7044,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               }> = [];
               const mintsToHydrateSet = new Set<string>();
 
-              for (const w of selectedProvenWallets) {
+              for (const w of selectedRadarWallets) {
                 const page = yield* trySubrequest(
                   coingecko.getWalletTrades(w.walletAddress, {
                     includeAnomalous: true,
@@ -5819,7 +7151,8 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
 
                 const blockTs = Math.max(1, parseTimestampSec(trade.blockTimestamp, nowSec));
                 const vol = roundUsd2(Math.max(0, trade.volumeInUsd));
-                if (Number.isFinite(vol) && vol > 0) {
+                const radarFlowBucket = classifyFlowBucket(wallet);
+                if (radarFlowBucket !== null && Number.isFinite(vol) && vol > 0) {
                   const flowId =
                     trade.id && trade.id.length > 0
                       ? `live:${trade.id}`
@@ -5834,7 +7167,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                     blockTs,
                     origin: "live",
                     recordedAt: nowIso,
-                    bucket: "proven",
+                    bucket: radarFlowBucket,
                   });
                 }
 
@@ -5846,6 +7179,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 }
 
                 if (
+                  wallet.epistemicVerdict === "ACTIVE_VERIFIED" &&
                   trade.kind === "buy" &&
                   !EXCLUDED_HOT_MINTS.has(tokenMint) &&
                   !EXCLUDED_HOT_SYMBOLS.has(tokenSymbol.trim().toUpperCase())
@@ -5958,6 +7292,9 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 ),
                 funnel: computeUniverseFunnel([...prev.walletsByAddress.values()]),
               }));
+
+              // Bounded PIT horizon resolution at end of Phase 3 (<= 2 Jupiter quotes, 0 CG credits)
+              yield* resolveDuePitCrucibleHorizons(nowSec, ingestOpts);
             }
 
             const nextAlarmAt =
@@ -6002,6 +7339,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           getLeaderboard,
           getSwarms,
           getProofWall,
+          getPitCrucible,
           getTape,
           getRwas,
           getHeatmap,

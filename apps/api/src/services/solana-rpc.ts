@@ -15,7 +15,9 @@ import {
 import {
   AccountState,
   findAssociatedTokenPda as findToken2022AssociatedTokenPda,
+  getExtensionDecoder as getToken2022ExtensionDecoder,
   getMintDecoder as getToken2022MintDecoder,
+  type Extension as Token2022Extension,
 } from "@solana-program/token-2022";
 import { computeBlockingToken2022Flags } from "@solaswarm/swarm-machine";
 import { Context, Data, Duration, Effect, Layer } from "effect";
@@ -24,6 +26,10 @@ import { AppConfig } from "../config.ts";
 export const SYSTEM_PROGRAM_ADDRESS = "11111111111111111111111111111111" as const;
 export const SPL_TOKEN_PROGRAM_ADDRESS = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" as const;
 export const TOKEN_2022_PROGRAM_ADDRESS = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" as const;
+const SOL_NATIVE_MINT_ADDR = "So11111111111111111111111111111111111111112" as const;
+const MAX_KNOWN_TOKEN_2022_DISCRIMINANT = 28;
+const TOKEN_2022_TLV_START_OFFSET = 166;
+const TOKEN_2022_ACCOUNT_TYPE_MINT = 1;
 
 const LAMPORTS_PER_SOL = 1_000_000_000;
 const RPC_MAX_ATTEMPTS = 4;
@@ -88,20 +94,38 @@ export interface MintAudit {
   readonly extensionKinds: ReadonlyArray<string>;
   readonly transferFeeBps: number;
   readonly maxTransferFeeBps: number;
+  readonly transferFeeConfigAuthority: string | null;
   readonly permanentDelegate: string | null;
   readonly pausable: boolean;
   readonly paused: boolean;
   readonly defaultAccountStateFrozen: boolean;
   readonly scaledUiMultiplier: number | null;
+  readonly pendingScaledUiMultiplier: number | null;
+  readonly pendingScaledUiEffectiveTs: number | null;
   readonly nonTransferable: boolean;
   readonly transferHookProgramId: string | null;
+  readonly dormantHookAuthority: string | null;
+  readonly mintCloseAuthority: string | null;
+  readonly interestRateAuthority: string | null;
+  readonly confidentialTransferMint: boolean;
+  readonly confidentialMintBurn: boolean;
+  readonly permissionedBurn: boolean;
+  readonly unknownExtensionDiscriminants: ReadonlyArray<number>;
   readonly curatedRwaAllowlisted: boolean;
+  readonly canonicalSettlementAllowlisted: boolean;
   readonly blockingToken2022Flags: number;
 }
 
 export interface AuditMintsOptions {
   readonly curatedRwaMints?: ReadonlySet<string>;
+  readonly canonicalSettlementMints?: ReadonlySet<string>;
+  readonly isolateErrors?: boolean;
   readonly maxAttempts?: number;
+}
+
+export interface FeeAccountValidationResult {
+  readonly valid: boolean;
+  readonly owner: string | null;
 }
 
 export interface EpochAndSlotResult {
@@ -179,6 +203,14 @@ export interface SolanaRpcClientShape {
     mints: ReadonlyArray<string>,
     opts?: AuditMintsOptions,
   ) => Effect.Effect<Map<string, MintAudit>, SolanaError>;
+  readonly getTop10HolderPct: (
+    mint: string,
+    supplyRaw: string,
+  ) => Effect.Effect<number | null>;
+  readonly validateFeeAccount: (
+    feeAccount: string,
+    expectedMint: string,
+  ) => Effect.Effect<FeeAccountValidationResult>;
   readonly findFirstSolFunder: (
     walletAddress: string,
     opts?: FirstFunderOptions,
@@ -407,6 +439,405 @@ export function extractFirstFunderFromParsedTransaction(
   return { funderAddress: null, fundingLamports: null, method: "none" };
 }
 
+export function parseTokenAccountsByOwnerEntries(
+  entries: ReadonlyArray<unknown>,
+  programId: string,
+  label: "SPL" | "Token-2022",
+): ReadonlyArray<WalletTokenAccountRow> {
+  const aggregated = new Map<
+    string,
+    {
+      mint: string;
+      tokenProgram: string;
+      tokenProgramLabel: "SPL" | "Token-2022";
+      amountRaw: bigint;
+      decimals: number;
+      uiAmount: number;
+      frozen: boolean;
+      ataCount: number;
+    }
+  >();
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const accountObj = (entry as Record<string, unknown>).account;
+    if (!accountObj || typeof accountObj !== "object") continue;
+    const dataObj = (accountObj as Record<string, unknown>).data;
+    if (!dataObj || typeof dataObj !== "object") continue;
+    const parsedObj = (dataObj as Record<string, unknown>).parsed;
+    if (!parsedObj || typeof parsedObj !== "object") continue;
+    const infoObj = (parsedObj as Record<string, unknown>).info;
+    if (!infoObj || typeof infoObj !== "object") continue;
+
+    const info = infoObj as Record<string, unknown>;
+    const mint = typeof info.mint === "string" ? info.mint.trim() : "";
+    if (mint.length === 0) continue;
+
+    const tokenAmountObj = info.tokenAmount;
+    if (!tokenAmountObj || typeof tokenAmountObj !== "object") continue;
+    const tokenAmount = tokenAmountObj as Record<string, unknown>;
+
+    const rawAmountField = tokenAmount.amount;
+    const rawAmountStr =
+      typeof rawAmountField === "string"
+        ? rawAmountField.trim()
+        : typeof rawAmountField === "bigint" || typeof rawAmountField === "number"
+          ? String(rawAmountField)
+          : "";
+    if (!/^\d+$/.test(rawAmountStr)) continue;
+
+    const amountBig = BigInt(rawAmountStr);
+    if (amountBig <= 0n) continue;
+
+    const rawDecimals = Number(tokenAmount.decimals);
+    const decimals =
+      Number.isInteger(rawDecimals) && rawDecimals >= 0 && rawDecimals <= 18
+        ? rawDecimals
+        : 0;
+    const frozen = info.state === "frozen";
+
+    // Preserve RPC jsonParsed ScaledUiAmount (uiAmount / uiAmountString) instead of recomputing raw / 10^decimals
+    let entryUiAmount: number | null = null;
+    if (typeof tokenAmount.uiAmount === "number" && Number.isFinite(tokenAmount.uiAmount)) {
+      entryUiAmount = tokenAmount.uiAmount;
+    } else if (typeof tokenAmount.uiAmountString === "string") {
+      const parsedUi = Number(tokenAmount.uiAmountString);
+      if (Number.isFinite(parsedUi)) {
+        entryUiAmount = parsedUi;
+      }
+    }
+    if (entryUiAmount === null) {
+      const divisor = 10 ** decimals;
+      entryUiAmount =
+        Number.isFinite(divisor) && divisor > 0
+          ? Number(amountBig) / divisor
+          : Number(amountBig);
+    }
+
+    const key = `${mint}:${programId}`;
+    const existing = aggregated.get(key);
+    if (existing) {
+      existing.amountRaw += amountBig;
+      existing.uiAmount += entryUiAmount;
+      existing.ataCount += 1;
+      existing.frozen = existing.frozen || frozen;
+    } else {
+      aggregated.set(key, {
+        mint,
+        tokenProgram: programId,
+        tokenProgramLabel: label,
+        amountRaw: amountBig,
+        decimals,
+        uiAmount: entryUiAmount,
+        frozen,
+        ataCount: 1,
+      });
+    }
+  }
+
+  const rows: WalletTokenAccountRow[] = [];
+  for (const item of aggregated.values()) {
+    rows.push({
+      mint: item.mint,
+      tokenProgram: item.tokenProgram,
+      tokenProgramLabel: item.tokenProgramLabel,
+      amountRaw: item.amountRaw.toString(),
+      decimals: item.decimals,
+      uiAmount: item.uiAmount,
+      frozen: item.frozen,
+      ataCount: item.ataCount,
+    });
+  }
+  return rows;
+}
+
+function preWalkToken2022MintTlvs(rawBytes: Uint8Array): {
+  readonly unknownDiscriminants: ReadonlyArray<number>;
+  readonly knownTlvSlices: ReadonlyArray<Uint8Array>;
+} {
+  if (
+    rawBytes.length <= TOKEN_2022_TLV_START_OFFSET ||
+    rawBytes[TOKEN_2022_TLV_START_OFFSET - 1] !== TOKEN_2022_ACCOUNT_TYPE_MINT
+  ) {
+    return { unknownDiscriminants: [], knownTlvSlices: [] };
+  }
+
+  const view = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+  const unknownDiscriminants: number[] = [];
+  const knownTlvSlices: Uint8Array[] = [];
+  let offset = TOKEN_2022_TLV_START_OFFSET;
+
+  while (offset + 4 <= rawBytes.length) {
+    const extType = view.getUint16(offset, true);
+    const extLen = view.getUint16(offset + 2, true);
+    if (extType === 0) {
+      break;
+    }
+    const end = offset + 4 + extLen;
+    if (end > rawBytes.length) {
+      if (!unknownDiscriminants.includes(extType)) {
+        unknownDiscriminants.push(extType);
+      }
+      break;
+    }
+    if (extType > MAX_KNOWN_TOKEN_2022_DISCRIMINANT) {
+      if (!unknownDiscriminants.includes(extType)) {
+        unknownDiscriminants.push(extType);
+      }
+    } else {
+      knownTlvSlices.push(rawBytes.subarray(offset, end));
+    }
+    offset = end;
+  }
+
+  return { unknownDiscriminants, knownTlvSlices };
+}
+
+export interface DecodeMintAccountOptions {
+  readonly currentEpoch: bigint;
+  readonly nowSec: bigint;
+  readonly curatedRwaMints?: ReadonlySet<string>;
+  readonly canonicalSettlementMints?: ReadonlySet<string>;
+}
+
+const SHARED_SPL_MINT_DECODER = getSplMintDecoder();
+const SHARED_T22_MINT_DECODER = getToken2022MintDecoder();
+const SHARED_T22_EXT_DECODER = getToken2022ExtensionDecoder();
+
+export function decodeMintAccountBytes(
+  mint: string,
+  owner: string,
+  rawBytes: Uint8Array,
+  opts: DecodeMintAccountOptions,
+): MintAudit {
+  const tokenProgramLabel: "SPL" | "Token-2022" =
+    owner === TOKEN_2022_PROGRAM_ADDRESS ? "Token-2022" : "SPL";
+  const { currentEpoch, nowSec } = opts;
+
+  let decimals = 0;
+  let supplyRaw = "0";
+  let isInitialized = false;
+  let mintAuthority: string | null = null;
+  let freezeAuthority: string | null = null;
+  const extensionKinds: string[] = [];
+  let transferFeeBps = 0;
+  let maxTransferFeeBps = 0;
+  let transferFeeConfigAuthority: string | null = null;
+  let permanentDelegate: string | null = null;
+  let pausable = false;
+  let paused = false;
+  let defaultAccountStateFrozen = false;
+  let scaledUiMultiplier: number | null = null;
+  let pendingScaledUiMultiplier: number | null = null;
+  let pendingScaledUiEffectiveTs: number | null = null;
+  let nonTransferable = false;
+  let transferHookProgramId: string | null = null;
+  let dormantHookAuthority: string | null = null;
+  let mintCloseAuthority: string | null = null;
+  let interestRateAuthority: string | null = null;
+  let confidentialTransferMint = false;
+  let confidentialMintBurn = false;
+  let permissionedBurn = false;
+  let unknownExtensionDiscriminants: ReadonlyArray<number> = [];
+
+  if (tokenProgramLabel === "SPL") {
+    const decoded = SHARED_SPL_MINT_DECODER.decode(rawBytes);
+    decimals = decoded.decimals;
+    supplyRaw = decoded.supply.toString();
+    isInitialized = decoded.isInitialized;
+    mintAuthority = isSome(decoded.mintAuthority) ? String(decoded.mintAuthority.value) : null;
+    freezeAuthority = isSome(decoded.freezeAuthority)
+      ? String(decoded.freezeAuthority.value)
+      : null;
+  } else {
+    // Raw TLV pre-walk before t22MintDecoder.decode so unknown discriminants >= 29 fail-closed without crashing
+    const preWalk = preWalkToken2022MintTlvs(rawBytes);
+    unknownExtensionDiscriminants = preWalk.unknownDiscriminants;
+
+    let extensions: ReadonlyArray<Token2022Extension> = [];
+    if (unknownExtensionDiscriminants.length === 0) {
+      const decoded = SHARED_T22_MINT_DECODER.decode(rawBytes);
+      decimals = decoded.decimals;
+      supplyRaw = decoded.supply.toString();
+      isInitialized = decoded.isInitialized;
+      mintAuthority = isSome(decoded.mintAuthority) ? String(decoded.mintAuthority.value) : null;
+      freezeAuthority = isSome(decoded.freezeAuthority)
+        ? String(decoded.freezeAuthority.value)
+        : null;
+      if (isSome(decoded.extensions)) {
+        extensions = decoded.extensions.value;
+      }
+    } else {
+      const baseDecoded = SHARED_SPL_MINT_DECODER.decode(rawBytes.subarray(0, 82));
+      decimals = baseDecoded.decimals;
+      supplyRaw = baseDecoded.supply.toString();
+      isInitialized = baseDecoded.isInitialized;
+      mintAuthority = isSome(baseDecoded.mintAuthority)
+        ? String(baseDecoded.mintAuthority.value)
+        : null;
+      freezeAuthority = isSome(baseDecoded.freezeAuthority)
+        ? String(baseDecoded.freezeAuthority.value)
+        : null;
+
+      const parsedKnown: Token2022Extension[] = [];
+      for (const slice of preWalk.knownTlvSlices) {
+        try {
+          parsedKnown.push(SHARED_T22_EXT_DECODER.decode(slice));
+        } catch {
+          // Malformed known TLV alongside unknown discriminant -> already fail-closed via unknownExtensionDiscriminants
+        }
+      }
+      extensions = parsedKnown;
+    }
+
+    for (const ext of extensions) {
+      extensionKinds.push(ext.__kind);
+      switch (ext.__kind) {
+        case "TransferFeeConfig": {
+          const olderBps = ext.olderTransferFee.transferFeeBasisPoints;
+          const newerBps = ext.newerTransferFee.transferFeeBasisPoints;
+          const epochActivated = currentEpoch >= ext.newerTransferFee.epoch;
+          transferFeeBps = epochActivated ? newerBps : olderBps;
+          maxTransferFeeBps = epochActivated ? newerBps : Math.max(olderBps, newerBps);
+          const cfgAuth = String(ext.transferFeeConfigAuthority);
+          transferFeeConfigAuthority = cfgAuth === SYSTEM_PROGRAM_ADDRESS ? null : cfgAuth;
+          break;
+        }
+        case "PermanentDelegate": {
+          const delegateAddr = String(ext.delegate);
+          permanentDelegate = delegateAddr === SYSTEM_PROGRAM_ADDRESS ? null : delegateAddr;
+          break;
+        }
+        case "PausableConfig": {
+          pausable =
+            isSome(ext.authority) && String(ext.authority.value) !== SYSTEM_PROGRAM_ADDRESS;
+          paused = Boolean(ext.paused);
+          break;
+        }
+        case "DefaultAccountState": {
+          defaultAccountStateFrozen = ext.state === AccountState.Frozen;
+          break;
+        }
+        case "ScaledUiAmountConfig": {
+          const effTs = ext.newMultiplierEffectiveTimestamp;
+          if (nowSec >= effTs) {
+            scaledUiMultiplier = ext.newMultiplier;
+            pendingScaledUiMultiplier = null;
+            pendingScaledUiEffectiveTs = null;
+          } else {
+            scaledUiMultiplier = ext.multiplier;
+            if (ext.newMultiplier !== ext.multiplier) {
+              pendingScaledUiMultiplier = ext.newMultiplier;
+              pendingScaledUiEffectiveTs = Number(effTs);
+            }
+          }
+          break;
+        }
+        case "NonTransferable": {
+          nonTransferable = true;
+          break;
+        }
+        case "TransferHook": {
+          const hookId = String(ext.programId);
+          transferHookProgramId = hookId === SYSTEM_PROGRAM_ADDRESS ? null : hookId;
+          const hookAuth = String(ext.authority);
+          dormantHookAuthority =
+            transferHookProgramId === null && hookAuth !== SYSTEM_PROGRAM_ADDRESS
+              ? hookAuth
+              : null;
+          break;
+        }
+        case "MintCloseAuthority": {
+          const closeAuth = String(ext.closeAuthority);
+          mintCloseAuthority = closeAuth === SYSTEM_PROGRAM_ADDRESS ? null : closeAuth;
+          break;
+        }
+        case "InterestBearingConfig": {
+          const rateAuth = String(ext.rateAuthority);
+          interestRateAuthority = rateAuth === SYSTEM_PROGRAM_ADDRESS ? null : rateAuth;
+          break;
+        }
+        case "ConfidentialTransferMint": {
+          confidentialTransferMint = true;
+          break;
+        }
+        case "ConfidentialMintBurn": {
+          confidentialMintBurn = true;
+          break;
+        }
+        case "PermissionedBurn": {
+          permissionedBurn =
+            isSome(ext.authority) && String(ext.authority.value) !== SYSTEM_PROGRAM_ADDRESS;
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    for (const disc of unknownExtensionDiscriminants) {
+      extensionKinds.push(`UnknownExtension(${disc})`);
+    }
+  }
+
+  const curatedRwaAllowlisted = opts.curatedRwaMints?.has(mint) === true;
+  const canonicalSettlementAllowlisted = opts.canonicalSettlementMints?.has(mint) === true;
+
+  const blockingToken2022Flags = computeBlockingToken2022Flags({
+    defaultAccountStateFrozen,
+    pausable,
+    paused,
+    nonTransferable,
+    transferHookProgramId,
+    transferFeeBps,
+    maxTransferFeeBps,
+    permanentDelegate,
+    freezeAuthority,
+    mintAuthority,
+    curatedRwaAllowlisted,
+    canonicalSettlementAllowlisted,
+    unknownExtensionDiscriminants,
+    transferFeeConfigAuthority,
+    mintCloseAuthority,
+    confidentialMintBurn,
+    permissionedBurn,
+  });
+
+  return {
+    mint,
+    tokenProgram: owner,
+    tokenProgramLabel,
+    decimals,
+    supplyRaw,
+    isInitialized,
+    mintAuthority,
+    freezeAuthority,
+    extensionKinds,
+    transferFeeBps,
+    maxTransferFeeBps,
+    transferFeeConfigAuthority,
+    permanentDelegate,
+    pausable,
+    paused,
+    defaultAccountStateFrozen,
+    scaledUiMultiplier,
+    pendingScaledUiMultiplier,
+    pendingScaledUiEffectiveTs,
+    nonTransferable,
+    transferHookProgramId,
+    dormantHookAuthority,
+    mintCloseAuthority,
+    interestRateAuthority,
+    confidentialTransferMint,
+    confidentialMintBurn,
+    permissionedBurn,
+    unknownExtensionDiscriminants,
+    curatedRwaAllowlisted,
+    canonicalSettlementAllowlisted,
+    blockingToken2022Flags,
+  };
+}
+
 export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcClientShape>()(
   "@solaswarm/api/SolanaRpcClient",
 ) {
@@ -415,8 +846,10 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
     Effect.gen(function* () {
       const cfg = yield* AppConfig;
       const rpc = createSolanaRpc(cfg.solanaRpcUrl);
-      const splMintDecoder = getSplMintDecoder();
-      const t22MintDecoder = getToken2022MintDecoder();
+      const feeAccountCache = new Map<
+        string,
+        { readonly result: FeeAccountValidationResult; readonly expiresAtMs: number }
+      >();
 
       const getEpochAndSlot: SolanaRpcClientShape["getEpochAndSlot"] = (opts) =>
         withRpcRetry("getEpochInfo", () => rpc.getEpochInfo().send(), opts?.maxAttempts).pipe(
@@ -462,98 +895,13 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
                   .send(),
               opts?.maxAttempts,
             ).pipe(
-              Effect.map((resp) => {
-                const aggregated = new Map<
-                  string,
-                  {
-                    mint: string;
-                    tokenProgram: string;
-                    tokenProgramLabel: "SPL" | "Token-2022";
-                    amountRaw: bigint;
-                    decimals: number;
-                    frozen: boolean;
-                    ataCount: number;
-                  }
-                >();
-
-                const entries = Array.isArray(resp.value) ? resp.value : [];
-                for (const entry of entries) {
-                  if (!entry || typeof entry !== "object") continue;
-                  const accountObj = (entry as Record<string, unknown>).account;
-                  if (!accountObj || typeof accountObj !== "object") continue;
-                  const dataObj = (accountObj as Record<string, unknown>).data;
-                  if (!dataObj || typeof dataObj !== "object") continue;
-                  const parsedObj = (dataObj as Record<string, unknown>).parsed;
-                  if (!parsedObj || typeof parsedObj !== "object") continue;
-                  const infoObj = (parsedObj as Record<string, unknown>).info;
-                  if (!infoObj || typeof infoObj !== "object") continue;
-
-                  const info = infoObj as Record<string, unknown>;
-                  const mint = typeof info.mint === "string" ? info.mint.trim() : "";
-                  if (mint.length === 0) continue;
-
-                  const tokenAmountObj = info.tokenAmount;
-                  if (!tokenAmountObj || typeof tokenAmountObj !== "object") continue;
-                  const tokenAmount = tokenAmountObj as Record<string, unknown>;
-
-                  const rawAmountField = tokenAmount.amount;
-                  const rawAmountStr =
-                    typeof rawAmountField === "string"
-                      ? rawAmountField.trim()
-                      : typeof rawAmountField === "bigint" || typeof rawAmountField === "number"
-                        ? String(rawAmountField)
-                        : "";
-                  if (!/^\d+$/.test(rawAmountStr)) continue;
-
-                  const amountBig = BigInt(rawAmountStr);
-                  if (amountBig <= 0n) continue;
-
-                  const rawDecimals = Number(tokenAmount.decimals);
-                  const decimals =
-                    Number.isInteger(rawDecimals) && rawDecimals >= 0 && rawDecimals <= 18
-                      ? rawDecimals
-                      : 0;
-                  const frozen = info.state === "frozen";
-
-                  const key = `${mint}:${programId}`;
-                  const existing = aggregated.get(key);
-                  if (existing) {
-                    existing.amountRaw += amountBig;
-                    existing.ataCount += 1;
-                    existing.frozen = existing.frozen || frozen;
-                  } else {
-                    aggregated.set(key, {
-                      mint,
-                      tokenProgram: programId,
-                      tokenProgramLabel: label,
-                      amountRaw: amountBig,
-                      decimals,
-                      frozen,
-                      ataCount: 1,
-                    });
-                  }
-                }
-
-                const rows: WalletTokenAccountRow[] = [];
-                for (const item of aggregated.values()) {
-                  const divisor = 10 ** item.decimals;
-                  const uiAmount =
-                    Number.isFinite(divisor) && divisor > 0
-                      ? Number(item.amountRaw) / divisor
-                      : Number(item.amountRaw);
-                  rows.push({
-                    mint: item.mint,
-                    tokenProgram: item.tokenProgram,
-                    tokenProgramLabel: item.tokenProgramLabel,
-                    amountRaw: item.amountRaw.toString(),
-                    decimals: item.decimals,
-                    uiAmount,
-                    frozen: item.frozen,
-                    ataCount: item.ataCount,
-                  });
-                }
-                return rows;
-              }),
+              Effect.map((resp) =>
+                parseTokenAccountsByOwnerEntries(
+                  Array.isArray(resp.value) ? resp.value : [],
+                  programId,
+                  label,
+                ),
+              ),
             );
 
           const [splRes, t22Res] = yield* Effect.all(
@@ -585,10 +933,20 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
             return result;
           }
 
+          const isolateErrors = opts.isolateErrors === true;
           const uniqueMints = [...new Set(mints)];
+          const validMints: string[] = [];
           const parsedAddresses: Address[] = [];
           for (const mint of uniqueMints) {
+            if (isolateErrors && !isAddress(mint)) {
+              continue;
+            }
             parsedAddresses.push(yield* validateAddress(mint, "mint"));
+            validMints.push(mint);
+          }
+
+          if (parsedAddresses.length === 0) {
+            return result;
           }
 
           const epochInfo = yield* withRpcRetry(
@@ -601,7 +959,7 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
 
           for (let offset = 0; offset < parsedAddresses.length; offset += 100) {
             const addrChunk = parsedAddresses.slice(offset, offset + 100);
-            const mintChunk = uniqueMints.slice(offset, offset + 100);
+            const mintChunk = validMints.slice(offset, offset + 100);
 
             const multiResp = yield* withRpcRetry(
               "getMultipleAccounts",
@@ -613,6 +971,7 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
               const mint = mintChunk[i]!;
               const acct = multiResp.value[i];
               if (!acct) {
+                if (isolateErrors) continue;
                 return yield* Effect.fail(
                   new SolanaRpcError({
                     method: "auditMints",
@@ -626,6 +985,7 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
                 owner !== SPL_TOKEN_PROGRAM_ADDRESS &&
                 owner !== TOKEN_2022_PROGRAM_ADDRESS
               ) {
+                if (isolateErrors) continue;
                 return yield* Effect.fail(
                   new SolanaRpcError({
                     method: "auditMints",
@@ -638,152 +998,150 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
                 owner === TOKEN_2022_PROGRAM_ADDRESS ? "Token-2022" : "SPL";
               const rawBytes = decodeBase64(acct.data[0]);
 
-              const audit = yield* Effect.try({
-                try: (): MintAudit => {
-                  let decimals = 0;
-                  let supplyRaw = "0";
-                  let isInitialized = false;
-                  let mintAuthority: string | null = null;
-                  let freezeAuthority: string | null = null;
-                  const extensionKinds: string[] = [];
-                  let transferFeeBps = 0;
-                  let maxTransferFeeBps = 0;
-                  let permanentDelegate: string | null = null;
-                  let pausable = false;
-                  let paused = false;
-                  let defaultAccountStateFrozen = false;
-                  let scaledUiMultiplier: number | null = null;
-                  let nonTransferable = false;
-                  let transferHookProgramId: string | null = null;
+              const auditExit = yield* Effect.result(
+                Effect.try({
+                  try: (): MintAudit =>
+                    decodeMintAccountBytes(mint, owner, rawBytes, {
+                      currentEpoch,
+                      nowSec,
+                      ...(opts.curatedRwaMints !== undefined
+                        ? { curatedRwaMints: opts.curatedRwaMints }
+                        : {}),
+                      ...(opts.canonicalSettlementMints !== undefined
+                        ? { canonicalSettlementMints: opts.canonicalSettlementMints }
+                        : {}),
+                    }),
+                  catch: (cause) =>
+                    new SolanaRpcError({
+                      method: "auditMints",
+                      message: `Failed to decode ${tokenProgramLabel} mint data for ${mint}`,
+                      cause,
+                    }),
+                }),
+              );
 
-                  if (tokenProgramLabel === "SPL") {
-                    const decoded = splMintDecoder.decode(rawBytes);
-                    decimals = decoded.decimals;
-                    supplyRaw = decoded.supply.toString();
-                    isInitialized = decoded.isInitialized;
-                    mintAuthority = isSome(decoded.mintAuthority)
-                      ? String(decoded.mintAuthority.value)
-                      : null;
-                    freezeAuthority = isSome(decoded.freezeAuthority)
-                      ? String(decoded.freezeAuthority.value)
-                      : null;
-                  } else {
-                    const decoded = t22MintDecoder.decode(rawBytes);
-                    decimals = decoded.decimals;
-                    supplyRaw = decoded.supply.toString();
-                    isInitialized = decoded.isInitialized;
-                    mintAuthority = isSome(decoded.mintAuthority)
-                      ? String(decoded.mintAuthority.value)
-                      : null;
-                    freezeAuthority = isSome(decoded.freezeAuthority)
-                      ? String(decoded.freezeAuthority.value)
-                      : null;
+              if (auditExit._tag === "Failure") {
+                if (isolateErrors) continue;
+                return yield* Effect.fail(auditExit.failure);
+              }
 
-                    if (isSome(decoded.extensions)) {
-                      for (const ext of decoded.extensions.value) {
-                        extensionKinds.push(ext.__kind);
-                        switch (ext.__kind) {
-                          case "TransferFeeConfig": {
-                            const activeFee =
-                              currentEpoch >= ext.newerTransferFee.epoch
-                                ? ext.newerTransferFee
-                                : ext.olderTransferFee;
-                            transferFeeBps = activeFee.transferFeeBasisPoints;
-                            maxTransferFeeBps = Math.max(
-                              ext.olderTransferFee.transferFeeBasisPoints,
-                              ext.newerTransferFee.transferFeeBasisPoints,
-                            );
-                            break;
-                          }
-                          case "PermanentDelegate": {
-                            permanentDelegate = String(ext.delegate);
-                            break;
-                          }
-                          case "PausableConfig": {
-                            pausable = true;
-                            paused = ext.paused;
-                            break;
-                          }
-                          case "DefaultAccountState": {
-                            defaultAccountStateFrozen = ext.state === AccountState.Frozen;
-                            break;
-                          }
-                          case "ScaledUiAmountConfig": {
-                            scaledUiMultiplier =
-                              nowSec >= ext.newMultiplierEffectiveTimestamp
-                                ? ext.newMultiplier
-                                : ext.multiplier;
-                            break;
-                          }
-                          case "NonTransferable": {
-                            nonTransferable = true;
-                            break;
-                          }
-                          case "TransferHook": {
-                            const hookId = String(ext.programId);
-                            transferHookProgramId =
-                              hookId === SYSTEM_PROGRAM_ADDRESS ? null : hookId;
-                            break;
-                          }
-                          default:
-                            break;
-                        }
-                      }
-                    }
-                  }
-
-                  const curatedRwaAllowlisted = opts.curatedRwaMints?.has(mint) === true;
-
-                  const blockingToken2022Flags = computeBlockingToken2022Flags({
-                    defaultAccountStateFrozen,
-                    pausable,
-                    paused,
-                    nonTransferable,
-                    transferHookProgramId,
-                    transferFeeBps,
-                    maxTransferFeeBps,
-                    permanentDelegate,
-                    freezeAuthority,
-                    mintAuthority,
-                    curatedRwaAllowlisted,
-                  });
-
-                  return {
-                    mint,
-                    tokenProgram: owner,
-                    tokenProgramLabel,
-                    decimals,
-                    supplyRaw,
-                    isInitialized,
-                    mintAuthority,
-                    freezeAuthority,
-                    extensionKinds,
-                    transferFeeBps,
-                    maxTransferFeeBps,
-                    permanentDelegate,
-                    pausable,
-                    paused,
-                    defaultAccountStateFrozen,
-                    scaledUiMultiplier,
-                    nonTransferable,
-                    transferHookProgramId,
-                    curatedRwaAllowlisted,
-                    blockingToken2022Flags,
-                  };
-                },
-                catch: (cause) =>
-                  new SolanaRpcError({
-                    method: "auditMints",
-                    message: `Failed to decode ${tokenProgramLabel} mint data for ${mint}`,
-                    cause,
-                  }),
-              });
-
-              result.set(mint, audit);
+              result.set(mint, auditExit.success);
             }
           }
 
           return result;
+        });
+
+      const getTop10HolderPct: SolanaRpcClientShape["getTop10HolderPct"] = (mint, supplyRaw) =>
+        Effect.gen(function* () {
+          if (!isAddress(mint) || !/^\d+$/.test(supplyRaw)) {
+            return null;
+          }
+          const supply = BigInt(supplyRaw);
+          if (supply <= 0n) {
+            return null;
+          }
+          const respRes = yield* Effect.result(
+            withRpcRetry(
+              "getTokenLargestAccounts",
+              () => rpc.getTokenLargestAccounts(address(mint), { commitment: "confirmed" }).send(),
+              1,
+            ),
+          );
+          if (respRes._tag === "Failure") {
+            return null;
+          }
+          const accounts = Array.isArray(respRes.success.value) ? respRes.success.value : [];
+          if (accounts.length === 0) {
+            return null;
+          }
+          let top10Sum = 0n;
+          for (const entry of accounts.slice(0, 10)) {
+            const rawAmt = (entry as { readonly amount?: unknown }).amount;
+            const amtStr =
+              typeof rawAmt === "string"
+                ? rawAmt.trim()
+                : typeof rawAmt === "bigint" || typeof rawAmt === "number"
+                  ? String(rawAmt)
+                  : "";
+            if (/^\d+$/.test(amtStr)) {
+              top10Sum += BigInt(amtStr);
+            }
+          }
+          const bps = (top10Sum * 10_000n) / supply;
+          const pct = Math.min(100, Number(bps) / 100);
+          return Number.isFinite(pct) ? pct : null;
+        });
+
+      const validateFeeAccount: SolanaRpcClientShape["validateFeeAccount"] = (
+        feeAccount,
+        expectedMint,
+      ) =>
+        Effect.gen(function* () {
+          if (!isAddress(feeAccount) || !isAddress(expectedMint)) {
+            return { valid: false, owner: null };
+          }
+          const cacheKey = `${feeAccount}:${expectedMint}`;
+          const nowMs = Date.now();
+          const cached = feeAccountCache.get(cacheKey);
+          if (cached !== undefined && cached.expiresAtMs > nowMs) {
+            return cached.result;
+          }
+
+          const respRes = yield* Effect.result(
+            withRpcRetry(
+              "getAccountInfo",
+              () =>
+                rpc
+                  .getAccountInfo(address(feeAccount), {
+                    encoding: "jsonParsed",
+                    commitment: "confirmed",
+                  })
+                  .send(),
+              2,
+            ),
+          );
+
+          let out: FeeAccountValidationResult = { valid: false, owner: null };
+          if (respRes._tag === "Success" && respRes.success.value !== null) {
+            const val = respRes.success.value as unknown as Record<string, unknown>;
+            const ownerProgram = String(val.owner ?? "");
+            const data =
+              val.data && typeof val.data === "object"
+                ? (val.data as Record<string, unknown>)
+                : null;
+            const parsed =
+              data?.parsed && typeof data.parsed === "object"
+                ? (data.parsed as Record<string, unknown>)
+                : null;
+            const info =
+              parsed?.info && typeof parsed.info === "object"
+                ? (parsed.info as Record<string, unknown>)
+                : null;
+            if (
+              ownerProgram === SPL_TOKEN_PROGRAM_ADDRESS &&
+              parsed?.type === "account" &&
+              info !== null &&
+              info.state === "initialized" &&
+              info.mint === expectedMint &&
+              typeof info.owner === "string" &&
+              info.owner.trim().length > 0
+            ) {
+              out = { valid: true, owner: info.owner.trim() };
+            }
+          }
+
+          if (feeAccountCache.size >= 128) {
+            const oldestKey = feeAccountCache.keys().next().value;
+            if (oldestKey !== undefined) {
+              feeAccountCache.delete(oldestKey);
+            }
+          }
+          feeAccountCache.set(cacheKey, {
+            result: out,
+            expiresAtMs: nowMs + (out.valid ? 5 * 60_000 : 30_000),
+          });
+          return out;
         });
 
       const traceSingleHopFunder = (
@@ -1010,21 +1368,29 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
               }),
           });
 
-          const preInfo = yield* withRpcRetry("getAccountInfo", () =>
-            rpc.getAccountInfo(destAta, { encoding: "base64" }).send(),
-          );
-
+          const isNativeSolOutput = outputMint === SOL_NATIVE_MINT_ADDR;
           let preDestBalance = 0n;
-          if (preInfo.value?.data?.[0]) {
-            const preBytes = decodeBase64(preInfo.value.data[0]);
-            if (preBytes.length >= 72) {
-              preDestBalance = readU64LeAtOffset(preBytes, 64);
+          if (isNativeSolOutput) {
+            const preSolResp = yield* withRpcRetry("getBalance", () =>
+              rpc.getBalance(walletAddr, { commitment: "confirmed" }).send(),
+            );
+            preDestBalance = BigInt(preSolResp.value);
+          } else {
+            const preInfo = yield* withRpcRetry("getAccountInfo", () =>
+              rpc.getAccountInfo(destAta, { encoding: "base64", commitment: "confirmed" }).send(),
+            );
+            if (preInfo.value?.data?.[0]) {
+              const preBytes = decodeBase64(preInfo.value.data[0]);
+              if (preBytes.length >= 72) {
+                preDestBalance = readU64LeAtOffset(preBytes, 64);
+              }
             }
           }
 
           const simResp = yield* withRpcRetry("simulateTransaction", () =>
             rpc
               .simulateTransaction(swapTransactionBase64 as Base64EncodedWireTransaction, {
+                commitment: "confirmed",
                 encoding: "base64",
                 replaceRecentBlockhash: true,
                 sigVerify: false,
@@ -1043,12 +1409,24 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
             postTokenBalancesField !== undefined && postTokenBalancesField !== null;
 
           const simAccounts = simResp.value.accounts ?? [];
-          const postDestAccount = simAccounts[1];
           let postDestBalance = preDestBalance;
-          if (postDestAccount?.data?.[0]) {
-            const postBytes = decodeBase64(postDestAccount.data[0]);
-            if (postBytes.length >= 72) {
-              postDestBalance = readU64LeAtOffset(postBytes, 64);
+          if (isNativeSolOutput) {
+            const postWalletAccount = simAccounts[0];
+            if (
+              postWalletAccount !== null &&
+              postWalletAccount !== undefined &&
+              postWalletAccount.lamports !== undefined &&
+              postWalletAccount.lamports !== null
+            ) {
+              postDestBalance = BigInt(postWalletAccount.lamports);
+            }
+          } else {
+            const postDestAccount = simAccounts[1];
+            if (postDestAccount?.data?.[0]) {
+              const postBytes = decodeBase64(postDestAccount.data[0]);
+              if (postBytes.length >= 72) {
+                postDestBalance = readU64LeAtOffset(postBytes, 64);
+              }
             }
           }
 
@@ -1056,7 +1434,7 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
           const logsPreview = (simResp.value.logs ?? []).slice(0, 20);
 
           return {
-            destAta: String(destAta),
+            destAta: isNativeSolOutput ? String(walletAddr) : String(destAta),
             destTokenProgram: outputTokenProgram,
             err: sanitizeRpcJsonValue(simResp.value.err ?? null),
             unitsConsumed:
@@ -1074,6 +1452,8 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
         getSolBalance,
         getWalletTokenAccounts,
         auditMints,
+        getTop10HolderPct,
+        validateFeeAccount,
         findFirstSolFunder,
         simulateSwapTransaction,
       });

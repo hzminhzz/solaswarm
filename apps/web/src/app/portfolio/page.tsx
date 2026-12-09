@@ -4,7 +4,12 @@ import { WalletUiDropdown, useWalletUi } from "@wallet-ui/react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { CopyGuardBadge, Pill, TierBadge } from "@/components/Badges";
+import {
+  CopyGuardBadge,
+  EpistemicVerdictBadge,
+  Pill,
+  TierBadge,
+} from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
 import { TradeTrigger } from "@/components/TradeTrigger";
 import {
@@ -12,9 +17,11 @@ import {
   fetchOverview,
   fetchPortfolio,
   formatBps,
+  formatBpsAsPct,
   formatCompactUsd,
   formatMultiplier,
   formatPct,
+  formatProfitFactor,
   formatSignedUsd,
   formatUsd,
   shortAddress,
@@ -32,7 +39,7 @@ import {
 const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SELL_PCT_OPTIONS = [25, 50, 75, 100] as const;
 const SETTLEMENT_OPTIONS = ["USDC", "SOL"] as const;
-const VERDICT_FILTERS = ["ALL", "SAFE", "CAUTION", "BLOCKED"] as const;
+const VERDICT_FILTERS = ["ALL", "SAFE", "CAUTION", "UNMEASURED", "BLOCKED"] as const;
 
 type SellPct = (typeof SELL_PCT_OPTIONS)[number];
 type SettlementAsset = (typeof SETTLEMENT_OPTIONS)[number];
@@ -41,16 +48,16 @@ type WhalePreset = OverviewResponse["diagnosticPresets"][number];
 
 const FALLBACK_WHALE_PRESETS: ReadonlyArray<WhalePreset> = [
   {
-    address: "4EtAJ1p8RjqccEVhEhaYnEgQ6kA4JHR8oYqyLFwARUj6",
+    address: "3AWDTDGZiW8joyfA52LKL7GUWLoKBCBUBLUE5JoWgBCu",
     label: "Tier A Alpha Human",
-    note: "Proven TRUMP trader (81 decided tokens, PF 15.28x)",
+    note: "Proven TRUMP trader with live spot holdings",
     tier: "A",
-    realizedPnlUsd: 44_925_439.05,
+    realizedPnlUsd: 30_942_493.32,
   },
   {
     address: "EZopeJNmE6WQSnfRyQaxJ29psZP1KBv2WWqQzNbPZnTr",
     label: "Tier A Conviction Swing",
-    note: "Proven Fartcoin swing trader (70% WR, hold 30m)",
+    note: "Fartcoin swing trader (live portfolio sample)",
     tier: "A",
     realizedPnlUsd: 7_947_661.54,
   },
@@ -83,7 +90,7 @@ function loadWhalePresetsOnce(): Promise<ReadonlyArray<WhalePreset> | null> {
           .map((w): WhalePreset => ({
             address: w.walletAddress,
             label: w.label ?? `Tier ${w.tier} Proven Whale`,
-            note: `PF ${w.profitFactor.toFixed(2)}x · WR ${Math.round(w.winRate * 100)}%`,
+            note: `PF ${formatProfitFactor(w.profitFactor)} · WR ${Math.round(w.winRate * 100)}%`,
             tier: w.tier,
             realizedPnlUsd: w.realizedPnlUsd,
           }));
@@ -136,10 +143,19 @@ function holdingCopyGuardNote(h: PortfolioHoldingRow): string | null {
   } else if (h.defaultAccountStateFrozen) {
     parts.push("Default state frozen");
   }
+  const isSalvageable =
+    h.copyGuardVerdict === "BLOCKED" &&
+    !h.frozen &&
+    (h.sellBlocked === false || (h.sellBlocked === undefined && h.canQuickSell));
+  if (isSalvageable) {
+    parts.push("Salvage sell allowed");
+  } else if (h.copyGuardVerdict === "UNMEASURED") {
+    parts.push("Quote unmeasured");
+  }
   if (h.transferFeeBps > 0) {
     parts.push(`Transfer fee ${formatBps(h.transferFeeBps)}`);
   }
-  if (h.scaledUiMultiplier !== null) {
+  if (h.scaledUiMultiplier !== null && Math.abs(h.scaledUiMultiplier - 1) > 1e-6) {
     parts.push(`Scaled ${formatMultiplier(h.scaledUiMultiplier)}`);
   }
   return parts.length > 0 ? parts.join(" · ") : null;
@@ -171,6 +187,8 @@ function verdictFilterLabel(filter: VerdictFilter): string {
       return "Safe";
     case "CAUTION":
       return "Caution";
+    case "UNMEASURED":
+      return "Unmeasured";
     case "BLOCKED":
       return "Blocked";
   }
@@ -590,7 +608,9 @@ function PortfolioClient() {
 
               <div className="stat-cell">
                 <div className="kpi-label">SOL balance</div>
-                <div className="stat-value">{data.solBalance.toFixed(4)} SOL</div>
+                <div className="stat-value">
+                  {Number.isFinite(data.solBalance) ? `${data.solBalance.toFixed(4)} SOL` : "—"}
+                </div>
                 <div className="kpi-sub">{formatUsd(data.solValueUsd)}</div>
               </div>
 
@@ -617,6 +637,17 @@ function PortfolioClient() {
                   <span className="text-long">{data.safeCount} Safe</span>
                   <span className="text-muted">·</span>
                   <span className="text-amber">{data.cautionCount} Caution</span>
+                  {(() => {
+                    const unmeasuredCount =
+                      data.unmeasuredCount ??
+                      data.holdings.filter((h) => h.copyGuardVerdict === "UNMEASURED").length;
+                    return unmeasuredCount > 0 ? (
+                      <>
+                        <span className="text-muted">·</span>
+                        <span className="text-muted">{unmeasuredCount} Unmeasured</span>
+                      </>
+                    ) : null;
+                  })()}
                   <span className="text-muted">·</span>
                   <span className="text-short">{data.blockedCount} Blocked</span>
                 </div>
@@ -748,6 +779,14 @@ function PortfolioClient() {
                         Math.round(((h.valueUsd ?? 100) * sellPct) / 100),
                       );
                       const sellRaw = computeSellRaw(h.balanceRaw, sellPct);
+                      const sellHardBlocked = h.sellBlocked === true;
+                      const allowQuickSell =
+                        !h.frozen &&
+                        !sellHardBlocked &&
+                        (h.canQuickSell ||
+                          (!h.isSettlementAsset &&
+                            h.sellBlocked === false &&
+                            h.balanceUi > 0));
 
                       return (
                         <tr key={h.mint}>
@@ -806,12 +845,17 @@ function PortfolioClient() {
                                 whiteSpace: "nowrap",
                               }}
                             >
-                              {h.canQuickSell ? (
+                              {allowQuickSell ? (
                                 <>
                                   <TradeTrigger
                                     variant="sell"
                                     side="sell"
                                     label={`Sell ${sellPct}%`}
+                                    title={
+                                      h.copyGuardVerdict === "BLOCKED"
+                                        ? `Salvage sell ${sellPct}% of ${h.symbol} via ExitGuard (buys blocked)`
+                                        : `Quick sell ${sellPct}% of ${h.symbol} via CopyGuard`
+                                    }
                                     tokenMint={h.mint}
                                     symbol={h.symbol}
                                     settlement={settlement}
@@ -822,16 +866,28 @@ function PortfolioClient() {
                                     amountUsd={sellAmountUsd}
                                     priceUsd={h.priceUsd}
                                   />
-                                  <TradeTrigger
-                                    variant="inline"
-                                    side="buy"
-                                    label="Buy"
-                                    tokenMint={h.mint}
-                                    symbol={h.symbol}
-                                    priceUsd={h.priceUsd}
-                                  />
+                                  {h.copyGuardVerdict === "BLOCKED" ||
+                                  h.copyGuardVerdict === "UNMEASURED" ? (
+                                    <TradeTrigger
+                                      variant="inline"
+                                      side="buy"
+                                      label="Inspect"
+                                      tokenMint={h.mint}
+                                      symbol={h.symbol}
+                                      priceUsd={h.priceUsd}
+                                    />
+                                  ) : (
+                                    <TradeTrigger
+                                      variant="inline"
+                                      side="buy"
+                                      label="Buy"
+                                      tokenMint={h.mint}
+                                      symbol={h.symbol}
+                                      priceUsd={h.priceUsd}
+                                    />
+                                  )}
                                 </>
-                              ) : h.copyGuardVerdict === "BLOCKED" ? (
+                              ) : h.copyGuardVerdict === "BLOCKED" || sellHardBlocked || h.frozen ? (
                                 <TradeTrigger
                                   variant="inline"
                                   side="sell"
@@ -920,43 +976,52 @@ function PortfolioClient() {
                       {formatSignedUsd(diagData.score.realizedPnlUsd)}
                     </div>
                     <div className="kpi-sub">
-                      Unrealized {formatSignedUsd(diagData.score.unrealizedPnlUsd)}
+                      {diagData.score.heldBagMtmStatus === "VERIFIED"
+                        ? `RPC MTM ${formatSignedUsd(diagData.score.verifiedHeldUnrealizedPnlUsd)}`
+                        : `Unrealized ${formatSignedUsd(diagData.score.unrealizedPnlUsd)}`}
                     </div>
                   </div>
 
                   <div className="stat-cell">
-                    <div className="kpi-label">Tier / Skill score</div>
+                    <div className="kpi-label">Epistemic verdict &amp; tier</div>
                     <div
                       style={{
                         display: "flex",
                         alignItems: "center",
-                        gap: 8,
+                        gap: 6,
                         flexWrap: "wrap",
                       }}
+                      title={`Legacy skill score: ${
+                        Number.isFinite(diagData.score.skillScore)
+                          ? diagData.score.skillScore.toFixed(1)
+                          : "—"
+                      }`}
                     >
+                      <EpistemicVerdictBadge verdict={diagData.score.epistemicVerdict} />
                       <TierBadge tier={diagData.score.tier} />
-                      <span className="stat-value">
-                        {diagData.score.skillScore.toFixed(1)}
-                      </span>
                     </div>
                     <div className="kpi-sub">
-                      {diagData.score.decidedTokens} decided tokens
+                      {diagData.score.decidedTokens} decided ·{" "}
+                      {diagData.score.recentClosedLots14d ?? "—"} lots (14d) · G2{" "}
+                      {diagData.score.g2CurrencyStatus ?? "UNMEASURED"}
                     </div>
                   </div>
 
                   <div className="stat-cell">
                     <div className="kpi-label">Profit factor / Win rate</div>
                     <div className="stat-value text-cyan">
-                      {diagData.score.profitFactor.toFixed(2)}x ·{" "}
+                      {formatProfitFactor(diagData.score.profitFactor)} ·{" "}
                       {formatPct(diagData.score.winRate * 100)}
                     </div>
                     <div className="kpi-sub">
-                      {diagData.score.winningTokens}W / {diagData.score.losingTokens}L
+                      {diagData.score.winningTokens}W / {diagData.score.losingTokens}L · Cov{" "}
+                      {formatBpsAsPct(diagData.score.ledgerCoverageBps)} · Top-1{" "}
+                      {formatBpsAsPct(diagData.score.top1ConcentrationBps)}
                     </div>
                   </div>
 
                   <div className="stat-cell">
-                    <div className="kpi-label">Leak archetype</div>
+                    <div className="kpi-label">RPC held-bag MTM / archetype</div>
                     <div
                       style={{
                         fontSize: "var(--text-base)",
@@ -965,13 +1030,48 @@ function PortfolioClient() {
                         color: "var(--ink)",
                       }}
                     >
-                      {diagData.archetypeLabel}
+                      {diagData.score.heldBagMtmStatus === "VERIFIED"
+                        ? `DD ${formatBpsAsPct(diagData.score.heldBagDrawdownBps)}`
+                        : "Held-bag MTM unmeasured"}
                     </div>
                     <div className="kpi-sub">
-                      {diagMeta ? <Pill tone={diagMeta.tone}>{diagMeta.label}</Pill> : null}
+                      {diagMeta ? <Pill tone={diagMeta.tone}>{diagMeta.label}</Pill> : null}{" "}
+                      <span>
+                        {diagData.score.leakArchetype === "below_pnl_floor"
+                          ? "Below $5K Floor"
+                          : diagData.archetypeLabel}
+                      </span>
                     </div>
                   </div>
                 </div>
+
+                {diagData.score.epistemicVerdict === "PARTIAL_OFF_DEX" ||
+                diagData.score.heldBagMtmStatus === "UNMEASURED" ? (
+                  <div className="alert-callout alert-callout-warn" style={{ gap: 6 }}>
+                    {diagData.score.epistemicVerdict === "PARTIAL_OFF_DEX" ? (
+                      <div>
+                        <span className="text-amber" style={{ fontWeight: 600 }}>
+                          Transfer-blind off-DEX inventory warning:{" "}
+                        </span>
+                        <span className="text-muted">
+                          Ledger coverage is below 65% due to off-DEX token transfers; cost basis
+                          and held drawdown are partially unobservable.
+                        </span>
+                      </div>
+                    ) : null}
+                    {diagData.score.heldBagMtmStatus === "UNMEASURED" ? (
+                      <div>
+                        <span className="text-amber" style={{ fontWeight: 600 }}>
+                          RPC held-bag MTM unmeasured:{" "}
+                        </span>
+                        <span className="text-muted">
+                          Some open token balances lacked RPC mark-to-market pricing; treat
+                          unrealized drawdown cautiously.
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 <div className="alert-callout">
                   <div style={{ fontWeight: 600 }}>{diagData.insight.headline}</div>

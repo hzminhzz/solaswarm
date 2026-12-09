@@ -16,13 +16,18 @@ import {
   makeNeonPersistenceRuntime,
   releaseNeonWorkerLock,
 } from "./persistence.ts";
+import { makeSharedRateLimiter, RateLimiter } from "./rate-limit.ts";
 import { CoinGeckoClient } from "./services/coingecko.ts";
 import { JupiterClient } from "./services/jupiter.ts";
 import { SolanaRpcClient } from "./services/solana-rpc.ts";
 import { SwarmEngine } from "./services/swarm-engine.ts";
-import { SingleFlight } from "./single-flight.ts";
+import { makeSharedSingleFlight, SingleFlight } from "./single-flight.ts";
 
 export { SolaSwarmCoordinatorDO };
+
+// Module-level Worker isolate singletons so 15s Neon read-cache refreshes do NOT wipe rate-limit or single-flight state
+const ISOLATE_RATE_LIMITER_LAYER = Layer.succeed(RateLimiter, makeSharedRateLimiter());
+const ISOLATE_SINGLE_FLIGHT_LAYER = Layer.succeed(SingleFlight, makeSharedSingleFlight());
 
 type NeonSqlClient = ReturnType<typeof makeNeonHttpSqlClient>;
 
@@ -99,7 +104,7 @@ function buildNeonWorkerRuntime(
         solanaRpcLayer,
         SwarmFormationStore.layer,
         persistenceLayer,
-        SingleFlight.layer,
+        ISOLATE_SINGLE_FLIGHT_LAYER,
       ),
     ),
   );
@@ -111,6 +116,8 @@ function buildNeonWorkerRuntime(
     appConfig: configLayer,
     persistence: persistenceLayer,
     swarmEngine: swarmEngineLayer,
+    rateLimiter: ISOLATE_RATE_LIMITER_LAYER,
+    singleFlight: ISOLATE_SINGLE_FLIGHT_LAYER,
     coinGecko: coinGeckoLayer,
     jupiter: jupiterLayer,
     solanaRpc: solanaRpcLayer,

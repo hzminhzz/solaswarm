@@ -309,15 +309,27 @@ describe("CoinGecko Analyst+ Solana Onchain parsers", () => {
 
       const invalidAddr = yield* Effect.exit(cg.getWalletPnl("0xNotASolanaAddress"));
       expect(Exit.isFailure(invalidAddr)).toBe(true);
+
+      // Valid paired ISO from/to must normalize to UNIX integer seconds in outgoing URL
+      yield* cg.getWalletTrades(SAMPLE_WALLET, {
+        from: "2026-11-15T00:00:00Z",
+        to: "2026-12-01T12:30:00Z",
+      });
     }).pipe(Effect.provide(testLayer));
 
     await Effect.runPromise(program);
 
-    expect(capturedUrls).toHaveLength(3);
+    expect(capturedUrls).toHaveLength(4);
     expect(capturedUrls[0]).toContain("traders=50");
     expect(capturedUrls[1]).toContain("holders=40");
     expect(capturedUrls[2]).toContain("networks=solana");
     expect(capturedUrls[2]).toContain("per_page=300");
+    const expectedFromSec = Math.floor(Date.parse("2026-11-15T00:00:00Z") / 1000);
+    const expectedToSec = Math.floor(Date.parse("2026-12-01T12:30:00Z") / 1000);
+    expect(capturedUrls[3]).toContain(`from=${expectedFromSec}`);
+    expect(capturedUrls[3]).toContain(`to=${expectedToSec}`);
+    expect(capturedUrls[3]).not.toContain("2026-11-15");
+    expect(capturedUrls[3]).not.toContain("2026-12-01");
     for (const url of capturedUrls) {
       expect(url).not.toContain("test-redacted-key");
     }

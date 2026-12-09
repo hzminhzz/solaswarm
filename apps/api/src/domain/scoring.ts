@@ -1,21 +1,113 @@
 import {
   maxAnomalousBps,
+  maxHeldBagDrawdownBps,
+  maxTop1ConcentrationBps,
   maxTradesPerDay,
   minAvgHoldSec,
   minDecidedTokens,
+  minLedgerCoverageBps,
   minProfitFactorBps,
   minRealizedPnlCents,
+  minRecentClosedLots14d,
   minTradesPerDay,
+  type EpistemicVerdict,
 } from "@solaswarm/swarm-machine";
 import type {
   OnchainTradeRow,
   OnchainTradesPage,
   WalletBalancesResult,
   WalletPnlResult,
+  WalletTokenPnlStat,
 } from "../services/coingecko.ts";
-import type { FirstFunderResult } from "../services/solana-rpc.ts";
+import type { FirstFunderResult, WalletTokenAccountRow } from "../services/solana-rpc.ts";
+import type {
+  ApiEpistemicVerdict,
+  G2CurrencyStatus,
+  HeldBagMtmStatus,
+} from "./contracts.ts";
 
 export type WalletTier = "A" | "B" | "C" | "D" | "F";
+
+export function toMachineEpistemicVerdict(verdict: ApiEpistemicVerdict): EpistemicVerdict {
+  switch (verdict) {
+    case "ACTIVE_VERIFIED":
+      return "ActiveVerified";
+    case "PARTIAL_OFF_DEX":
+      return "PartialOffDex";
+    case "UNMEASURED":
+      return "Unmeasured";
+    case "BOT_OR_ARB":
+      return "BotOrArb";
+    case "FAIL":
+      return "Fail";
+  }
+}
+
+export interface ScoreSmartWalletOptions {
+  readonly rpcHeldBalances?:
+    | ReadonlyArray<WalletTokenAccountRow>
+    | ReadonlyMap<string, number>
+    | null;
+  readonly tokenPricesByMint?: ReadonlyMap<string, number> | Readonly<Record<string, number>>;
+  readonly nowSec?: number;
+}
+
+export interface MatchedTokenLot {
+  readonly token: WalletTokenPnlStat;
+  readonly matchedQty: number;
+  readonly matchedBuyUsd: number;
+  readonly matchedSellUsd: number;
+  readonly matchedPnlUsd: number;
+  readonly isBaseOrRouting: boolean;
+  readonly isDust: boolean;
+  readonly isFlat: boolean;
+  readonly isDecided: boolean;
+}
+
+export const DUST_LOT_MIN_BUY_USD = 50;
+const FLAT_PNL_EPSILON_USD = 1e-6;
+
+export function computeMatchedTokenLot(token: WalletTokenPnlStat): MatchedTokenLot {
+  const isBaseOrRouting = isBaseOrRoutingAsset(token.address, token.symbol);
+  if (
+    isBaseOrRouting ||
+    token.totalBuyTokenAmount <= 0 ||
+    token.totalSellTokenAmount <= 0 ||
+    !Number.isFinite(token.totalBuyTokenAmount) ||
+    !Number.isFinite(token.totalSellTokenAmount)
+  ) {
+    return {
+      token,
+      matchedQty: 0,
+      matchedBuyUsd: 0,
+      matchedSellUsd: 0,
+      matchedPnlUsd: 0,
+      isBaseOrRouting,
+      isDust: false,
+      isFlat: true,
+      isDecided: false,
+    };
+  }
+
+  const matchedQty = Math.min(token.totalBuyTokenAmount, token.totalSellTokenAmount);
+  const matchedBuyUsd = (matchedQty / token.totalBuyTokenAmount) * token.totalBuyUsd;
+  const matchedSellUsd = (matchedQty / token.totalSellTokenAmount) * token.totalSellUsd;
+  const matchedPnlUsd = matchedSellUsd - matchedBuyUsd;
+  const isDust = !Number.isFinite(matchedBuyUsd) || matchedBuyUsd < DUST_LOT_MIN_BUY_USD;
+  const isFlat = !Number.isFinite(matchedPnlUsd) || Math.abs(matchedPnlUsd) < FLAT_PNL_EPSILON_USD;
+
+  return {
+    token,
+    matchedQty,
+    matchedBuyUsd: Number.isFinite(matchedBuyUsd) ? matchedBuyUsd : 0,
+    matchedSellUsd: Number.isFinite(matchedSellUsd) ? matchedSellUsd : 0,
+    matchedPnlUsd: Number.isFinite(matchedPnlUsd) ? matchedPnlUsd : 0,
+    isBaseOrRouting: false,
+    isDust,
+    isFlat,
+    isDecided: !isDust && !isFlat,
+  };
+}
 
 export type WalletLeakArchetype =
   | "clean_edge"
@@ -26,18 +118,32 @@ export type WalletLeakArchetype =
   | "bagholding_drag"
   | "insufficient_sample"
   | "negative_realized_pnl"
+  | "below_pnl_floor"
   | "weak_profit_factor";
 
 export interface WalletBehaviorClassification {
   readonly isMarketMakerOrArb: boolean;
   readonly botSignals: ReadonlyArray<string>;
-  readonly avgHoldSec: number;
-  readonly tradesPerDay: number;
+  readonly avgHoldSec: number | null;
+  readonly measuredHoldSec: number | null;
+  readonly tradesPerDay: number | null;
   readonly offDexTaintPct: number;
+  readonly ledgerCoverageBps: number;
 }
 
 export interface SmartWalletScore {
   readonly walletAddress: string;
+  readonly epistemicVerdict: ApiEpistemicVerdict;
+  readonly ledgerCoverageBps: number;
+  readonly top1ConcentrationBps: number;
+  readonly recentClosedLots14d: number;
+  readonly g2CurrencyPass: boolean;
+  readonly g2CurrencyStatus: G2CurrencyStatus;
+  readonly heldBagDrawdownBps: number | null;
+  readonly heldBagMtmStatus: HeldBagMtmStatus;
+  readonly verifiedHeldUnrealizedPnlUsd: number | null;
+  readonly unpricedHeldCostUsd: number;
+  readonly measuredHoldSec: number | null;
   readonly decidedTokens: number;
   readonly winningTokens: number;
   readonly losingTokens: number;
@@ -49,15 +155,15 @@ export interface SmartWalletScore {
   readonly grossProfitUsd: number;
   readonly grossLossUsd: number;
   readonly missingTailLossUsd: number;
-  readonly profitFactor: number;
+  readonly profitFactor: number | null;
   readonly profitFactorBps: number;
   readonly sampledTrades: number;
   readonly anomalousTrades: number;
   readonly anomalousBps: number;
   readonly isMarketMakerOrArb: boolean;
   readonly botSignals: ReadonlyArray<string>;
-  readonly avgHoldSec: number;
-  readonly tradesPerDay: number;
+  readonly avgHoldSec: number | null;
+  readonly tradesPerDay: number | null;
   readonly offDexTaintPct: number;
   readonly portfolioValueUsd: number | null;
   readonly proven: boolean;
@@ -281,6 +387,39 @@ function tradedTokenKey(trade: OnchainTradeRow): string | null {
   return null;
 }
 
+function computeLedgerCoverageBps(pnl: WalletPnlResult): number {
+  let matchedPositiveProfit = 0;
+  let totalPositiveNonBaseProfit = 0;
+
+  for (const token of pnl.tokenStats) {
+    if (isBaseOrRoutingAsset(token.address, token.symbol)) continue;
+
+    if (token.totalBuyTokenAmount > 0 && token.totalSellTokenAmount > 0) {
+      const lot = computeMatchedTokenLot(token);
+      if (lot.isDecided) {
+        if (lot.matchedPnlUsd > 0) {
+          matchedPositiveProfit += lot.matchedPnlUsd;
+        }
+        const tokenPositive = Math.max(0, token.realizedPnlUsd, lot.matchedPnlUsd);
+        totalPositiveNonBaseProfit += tokenPositive;
+      } else if (token.realizedPnlUsd >= DUST_LOT_MIN_BUY_USD) {
+        // Decoy dust OR flat on-DEX buy paired with large off-DEX sell cannot hide coverage deficit
+        totalPositiveNonBaseProfit += token.realizedPnlUsd;
+      }
+    } else if (token.totalSellTokenAmount > 0 && token.realizedPnlUsd > 0 && token.totalSellUsd >= DUST_LOT_MIN_BUY_USD) {
+      totalPositiveNonBaseProfit += token.realizedPnlUsd;
+    }
+  }
+
+  if (totalPositiveNonBaseProfit <= 0) {
+    return 10_000;
+  }
+  return Math.min(
+    10_000,
+    Math.max(0, Math.round((matchedPositiveProfit / totalPositiveNonBaseProfit) * 10_000)),
+  );
+}
+
 export function classifyWalletBehavior(
   pnl: WalletPnlResult,
   tradesPage: OnchainTradesPage,
@@ -293,13 +432,6 @@ export function classifyWalletBehavior(
     botSignals.push("entity_denylist_label");
   }
 
-  const decided = pnl.tokenStats.filter(
-    (token) => token.totalBuyCount > 0 && token.totalSellCount > 0,
-  );
-  const decidedTokens = decided.length;
-
-  let nonBaseGrossProfitUsd = 0;
-  let taintedProfitUsd = 0;
   let hasHyperTurnoverToken = false;
   let totalSwapCount = 0;
   let totalVolumeUsd = 0;
@@ -312,24 +444,10 @@ export function classifyWalletBehavior(
     if (swaps > 5000) {
       hasHyperTurnoverToken = true;
     }
-
-    if (!isBaseOrRoutingAsset(token.address, token.symbol) && token.realizedPnlUsd > 0) {
-      nonBaseGrossProfitUsd += token.realizedPnlUsd;
-      const isOffDexTainted =
-        token.totalSellTokenAmount > 1.05 * token.totalBuyTokenAmount ||
-        (token.totalBuyUsd === 0 && token.totalSellUsd > 1000);
-      if (isOffDexTainted) {
-        taintedProfitUsd += token.realizedPnlUsd;
-      }
-    }
   }
 
-  const offDexTaintPct =
-    nonBaseGrossProfitUsd > 0 ? Math.min(1, taintedProfitUsd / nonBaseGrossProfitUsd) : 0;
-
-  if (offDexTaintPct > 0.35) {
-    botSignals.push("off_dex_inventory_taint");
-  }
+  const ledgerCoverageBps = computeLedgerCoverageBps(pnl);
+  const offDexTaintPct = Math.round(((10_000 - ledgerCoverageBps) / 10_000) * 10_000) / 10_000;
 
   const netMargin = Math.abs(pnl.totalRealizedPnlUsd) / Math.max(1, totalVolumeUsd);
   if (hasHyperTurnoverToken || (totalSwapCount > 2000 && netMargin < 0.002)) {
@@ -388,7 +506,11 @@ export function classifyWalletBehavior(
 
   const openBuysByToken = new Map<
     string,
-    Array<{ readonly tsSec: number | null; readonly blockNumber: number | null }>
+    Array<{
+      readonly tsSec: number | null;
+      readonly blockNumber: number | null;
+      readonly isAnomalous: boolean;
+    }>
   >();
   const holdDeltasSec: number[] = [];
   let matchedPairCount = 0;
@@ -399,7 +521,11 @@ export function classifyWalletBehavior(
     if (!key || isBaseOrRoutingAsset(key, null)) continue;
     if (entry.trade.kind === "buy") {
       const queue = openBuysByToken.get(key) ?? [];
-      queue.push({ tsSec: entry.tsSec, blockNumber: entry.trade.blockNumber });
+      queue.push({
+        tsSec: entry.tsSec,
+        blockNumber: entry.trade.blockNumber,
+        isAnomalous: entry.trade.isAnomalous,
+      });
       openBuysByToken.set(key, queue);
     } else if (entry.trade.kind === "sell") {
       const queue = openBuysByToken.get(key);
@@ -417,10 +543,12 @@ export function classifyWalletBehavior(
         if ((deltaSec !== null && deltaSec <= 5) || sameBlock) {
           rapidFlipCount += 1;
         }
-        if (deltaSec !== null) {
-          holdDeltasSec.push(deltaSec);
-        } else if (sameBlock) {
-          holdDeltasSec.push(0);
+        if (!buy.isAnomalous && !entry.trade.isAnomalous) {
+          if (deltaSec !== null) {
+            holdDeltasSec.push(deltaSec);
+          } else if (sameBlock) {
+            holdDeltasSec.push(0);
+          }
         }
       }
     }
@@ -434,7 +562,7 @@ export function classifyWalletBehavior(
     botSignals.push("same_block_flipper");
   }
 
-  let avgHoldSec: number;
+  let avgHoldSec: number | null;
   if (holdDeltasSec.length > 0) {
     const sorted = [...holdDeltasSec].sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
@@ -442,12 +570,8 @@ export function classifyWalletBehavior(
       sorted.length % 2 === 1
         ? Math.round(sorted[mid]!)
         : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
-  } else if (atomicArbDetected || sameBlockFlipperDetected) {
-    avgHoldSec = 0;
-  } else if (decidedTokens >= minDecidedTokens) {
-    avgHoldSec = 1800;
   } else {
-    avgHoldSec = 0;
+    avgHoldSec = null;
   }
 
   let minTs = Number.POSITIVE_INFINITY;
@@ -461,16 +585,13 @@ export function classifyWalletBehavior(
     }
   }
 
-  let tradesPerDay = 0;
+  let tradesPerDay: number | null = null;
   if (sampledTrades > 0) {
-    const spanDays =
-      validTsCount >= 2 ? Math.max(1, (maxTs - minTs) / 86_400) : 1;
+    const spanDays = validTsCount >= 2 ? Math.max(1, (maxTs - minTs) / 86_400) : 1;
     tradesPerDay = Math.max(1, Math.round(sampledTrades / spanDays));
-  } else if (decidedTokens > 0) {
-    tradesPerDay = 1;
   }
 
-  if (tradesPerDay > maxTradesPerDay) {
+  if (tradesPerDay !== null && tradesPerDay > maxTradesPerDay) {
     botSignals.push("hft_velocity");
   }
 
@@ -480,8 +601,326 @@ export function classifyWalletBehavior(
     isMarketMakerOrArb,
     botSignals,
     avgHoldSec,
+    measuredHoldSec: avgHoldSec,
     tradesPerDay,
     offDexTaintPct,
+    ledgerCoverageBps,
+  };
+}
+
+function evaluateRecentLotsAndG2Currency(
+  pnl: WalletPnlResult,
+  tradesPage: OnchainTradesPage,
+  lifetimeRoi: number,
+  nowSec: number,
+): {
+  readonly recentClosedLots14d: number;
+  readonly g2CurrencyStatus: G2CurrencyStatus;
+  readonly g2CurrencyPass: boolean;
+} {
+  const trades = tradesPage.trades;
+  if (trades.length === 0) {
+    return {
+      recentClosedLots14d: 0,
+      g2CurrencyStatus: "UNMEASURED",
+      g2CurrencyPass: false,
+    };
+  }
+
+  const normalized = trades.map((trade, index) => ({
+    trade,
+    index,
+    tsSec: parseTradeTimestampSec(trade.blockTimestamp),
+    tokenKey: tradedTokenKey(trade),
+  }));
+
+  normalized.sort((a, b) => {
+    const tsA = a.tsSec ?? 0;
+    const tsB = b.tsSec ?? 0;
+    if (tsA !== tsB) return tsA - tsB;
+    const blkA = a.trade.blockNumber ?? 0;
+    const blkB = b.trade.blockNumber ?? 0;
+    if (blkA !== blkB) return blkA - blkB;
+    return a.index - b.index;
+  });
+
+  let minTs = Number.POSITIVE_INFINITY;
+  let maxTs = Number.NEGATIVE_INFINITY;
+  let validTsCount = 0;
+  const inWindowBuyQtyByToken = new Map<string, number>();
+
+  for (const entry of normalized) {
+    if (entry.tsSec !== null) {
+      validTsCount += 1;
+      if (entry.tsSec < minTs) minTs = entry.tsSec;
+      if (entry.tsSec > maxTs) maxTs = entry.tsSec;
+    }
+    if (entry.trade.isAnomalous) continue;
+    const key = entry.tokenKey;
+    if (!key || isBaseOrRoutingAsset(key, null)) continue;
+    if (entry.trade.kind === "buy") {
+      const qty =
+        entry.trade.toTokenAmount !== null &&
+        Number.isFinite(entry.trade.toTokenAmount) &&
+        entry.trade.toTokenAmount > 0
+          ? entry.trade.toTokenAmount
+          : entry.trade.priceToInUsd !== null &&
+              entry.trade.priceToInUsd > 0 &&
+              entry.trade.volumeInUsd > 0
+            ? entry.trade.volumeInUsd / entry.trade.priceToInUsd
+            : 0;
+      if (qty > 0) {
+        inWindowBuyQtyByToken.set(key, (inWindowBuyQtyByToken.get(key) ?? 0) + qty);
+      }
+    }
+  }
+
+  const spanSec = validTsCount >= 2 ? Math.max(0, maxTs - minTs) : 0;
+
+  // Prepare carry-in DEX cost basis ONLY when pnl.tokenStats has totalBuyTokenAmount > 0
+  const carryInByToken = new Map<string, { remainingQty: number; readonly avgBuyPriceUsd: number }>();
+  for (const stat of pnl.tokenStats) {
+    if (isBaseOrRoutingAsset(stat.address, stat.symbol)) continue;
+    if (
+      stat.totalBuyTokenAmount > 0 &&
+      stat.totalBuyUsd > 0 &&
+      Number.isFinite(stat.totalBuyTokenAmount) &&
+      Number.isFinite(stat.totalBuyUsd)
+    ) {
+      const inWindowBought = inWindowBuyQtyByToken.get(stat.address) ?? 0;
+      const carryQty = Math.max(0, stat.totalBuyTokenAmount - inWindowBought);
+      if (carryQty > 0) {
+        carryInByToken.set(stat.address, {
+          remainingQty: carryQty,
+          avgBuyPriceUsd: stat.totalBuyUsd / stat.totalBuyTokenAmount,
+        });
+      }
+    }
+  }
+
+  const fifoLotsByToken = new Map<string, Array<{ qty: number; readonly costPerUnit: number }>>();
+  let recentClosedLots14d = 0;
+  let pnl7d = 0;
+  let cost7d = 0;
+  let pnl30d = 0;
+
+  const cutoff7d = nowSec - 7 * 86_400;
+  const cutoff14d = nowSec - 14 * 86_400;
+  const cutoff30d = nowSec - 30 * 86_400;
+  const maxFutureTs = nowSec + 300;
+
+  for (const entry of normalized) {
+    if (entry.trade.isAnomalous) continue;
+    const key = entry.tokenKey;
+    if (!key || isBaseOrRoutingAsset(key, null)) continue;
+
+    if (entry.trade.kind === "buy") {
+      const qty =
+        entry.trade.toTokenAmount !== null &&
+        Number.isFinite(entry.trade.toTokenAmount) &&
+        entry.trade.toTokenAmount > 0
+          ? entry.trade.toTokenAmount
+          : entry.trade.priceToInUsd !== null &&
+              entry.trade.priceToInUsd > 0 &&
+              entry.trade.volumeInUsd > 0
+            ? entry.trade.volumeInUsd / entry.trade.priceToInUsd
+            : 0;
+      const buyUsd =
+        Number.isFinite(entry.trade.volumeInUsd) && entry.trade.volumeInUsd > 0
+          ? entry.trade.volumeInUsd
+          : qty > 0 && entry.trade.priceToInUsd !== null && entry.trade.priceToInUsd > 0
+            ? qty * entry.trade.priceToInUsd
+            : 0;
+      if (qty > 0 && buyUsd > 0) {
+        const queue = fifoLotsByToken.get(key) ?? [];
+        queue.push({ qty, costPerUnit: buyUsd / qty });
+        fifoLotsByToken.set(key, queue);
+      }
+    } else if (entry.trade.kind === "sell") {
+      const sellQty =
+        entry.trade.fromTokenAmount !== null &&
+        Number.isFinite(entry.trade.fromTokenAmount) &&
+        entry.trade.fromTokenAmount > 0
+          ? entry.trade.fromTokenAmount
+          : entry.trade.priceFromInUsd !== null &&
+              entry.trade.priceFromInUsd > 0 &&
+              entry.trade.volumeInUsd > 0
+            ? entry.trade.volumeInUsd / entry.trade.priceFromInUsd
+            : 0;
+      const sellUsd =
+        Number.isFinite(entry.trade.volumeInUsd) && entry.trade.volumeInUsd > 0
+          ? entry.trade.volumeInUsd
+          : sellQty > 0 && entry.trade.priceFromInUsd !== null && entry.trade.priceFromInUsd > 0
+            ? sellQty * entry.trade.priceFromInUsd
+            : 0;
+      if (sellQty <= 0 || sellUsd <= 0) continue;
+
+      const sellPricePerUnit = sellUsd / sellQty;
+      let remainingSellQty = sellQty;
+      let matchedCostUsd = 0;
+      let matchedProceedsUsd = 0;
+
+      // 1. Match in-window FIFO buys first
+      const queue = fifoLotsByToken.get(key);
+      while (remainingSellQty > 1e-12 && queue && queue.length > 0) {
+        const lot = queue[0]!;
+        const take = Math.min(remainingSellQty, lot.qty);
+        matchedCostUsd += take * lot.costPerUnit;
+        matchedProceedsUsd += take * sellPricePerUnit;
+        lot.qty -= take;
+        remainingSellQty -= take;
+        if (lot.qty <= 1e-12) {
+          queue.shift();
+        }
+      }
+
+      // 2. Credit carry-in DEX cost basis from pnl.tokenStats (ONLY when totalBuyTokenAmount > 0)
+      if (remainingSellQty > 1e-12) {
+        const carry = carryInByToken.get(key);
+        if (carry && carry.remainingQty > 1e-12 && carry.avgBuyPriceUsd > 0) {
+          const take = Math.min(remainingSellQty, carry.remainingQty);
+          matchedCostUsd += take * carry.avgBuyPriceUsd;
+          matchedProceedsUsd += take * sellPricePerUnit;
+          carry.remainingQty -= take;
+          remainingSellQty -= take;
+        }
+      }
+
+      if (matchedCostUsd >= DUST_LOT_MIN_BUY_USD && entry.tsSec !== null && entry.tsSec <= maxFutureTs) {
+        const lotPnlUsd = matchedProceedsUsd - matchedCostUsd;
+        if (entry.tsSec >= cutoff14d) {
+          recentClosedLots14d += 1;
+        }
+        if (entry.tsSec >= cutoff7d) {
+          pnl7d += lotPnlUsd;
+          cost7d += matchedCostUsd;
+        }
+        if (entry.tsSec >= cutoff30d) {
+          pnl30d += lotPnlUsd;
+        }
+      }
+    }
+  }
+
+  if (trades.length >= 100 && spanSec < 7 * 86_400) {
+    return {
+      recentClosedLots14d,
+      g2CurrencyStatus: "UNMEASURED",
+      g2CurrencyPass: false,
+    };
+  }
+
+  const roi7d = cost7d > 0 ? pnl7d / cost7d : 0;
+  const g2Failed =
+    (roi7d <= -0.1 && lifetimeRoi > 0.1) ||
+    (pnl7d <= 0 && pnl30d <= 0) ||
+    recentClosedLots14d < minRecentClosedLots14d;
+
+  return {
+    recentClosedLots14d,
+    g2CurrencyStatus: g2Failed ? "FAIL" : "PASS",
+    g2CurrencyPass: !g2Failed,
+  };
+}
+
+function evaluateRpcHeldBagMtm(
+  pnl: WalletPnlResult,
+  matchedRealizedPnlUsd: number,
+  balances: WalletBalancesResult | undefined,
+  options: ScoreSmartWalletOptions | undefined,
+): {
+  readonly heldBagMtmStatus: HeldBagMtmStatus;
+  readonly heldBagDrawdownBps: number | null;
+  readonly verifiedHeldUnrealizedPnlUsd: number | null;
+  readonly unpricedHeldCostUsd: number;
+} {
+  const rpcHeld = options?.rpcHeldBalances;
+  if (rpcHeld === undefined || rpcHeld === null) {
+    return {
+      heldBagMtmStatus: "UNMEASURED",
+      heldBagDrawdownBps: null,
+      verifiedHeldUnrealizedPnlUsd: null,
+      unpricedHeldCostUsd: 0,
+    };
+  }
+
+  const rpcQtyByMint = new Map<string, number>();
+  if (Array.isArray(rpcHeld)) {
+    for (const acct of rpcHeld as ReadonlyArray<WalletTokenAccountRow>) {
+      if (Number.isFinite(acct.uiAmount) && acct.uiAmount > 0) {
+        rpcQtyByMint.set(acct.mint, (rpcQtyByMint.get(acct.mint) ?? 0) + acct.uiAmount);
+      }
+    }
+  } else {
+    for (const [mint, qty] of (rpcHeld as ReadonlyMap<string, number>).entries()) {
+      if (Number.isFinite(qty) && qty > 0) {
+        rpcQtyByMint.set(mint, qty);
+      }
+    }
+  }
+
+  const priceByMint = new Map<string, number>();
+  for (const b of balances?.balances ?? []) {
+    if (b.priceUsd !== null && Number.isFinite(b.priceUsd) && b.priceUsd > 0) {
+      priceByMint.set(b.mint, b.priceUsd);
+    }
+  }
+  const extraPrices = options?.tokenPricesByMint;
+  if (extraPrices !== undefined) {
+    if (extraPrices instanceof Map) {
+      for (const [mint, price] of extraPrices.entries()) {
+        if (Number.isFinite(price) && price > 0) {
+          priceByMint.set(mint, price);
+        }
+      }
+    } else {
+      for (const [mint, price] of Object.entries(extraPrices)) {
+        if (typeof price === "number" && Number.isFinite(price) && price > 0) {
+          priceByMint.set(mint, price);
+        }
+      }
+    }
+  }
+
+  let totalVerifiedHeldUnrealizedUsd = 0;
+  let unpricedHeldCostUsd = 0;
+
+  for (const token of pnl.tokenStats) {
+    if (isBaseOrRoutingAsset(token.address, token.symbol)) continue;
+    if (token.totalBuyTokenAmount <= 0 || !Number.isFinite(token.totalBuyTokenAmount)) continue;
+
+    const remainingDexQty = Math.max(0, token.totalBuyTokenAmount - token.totalSellTokenAmount);
+    if (remainingDexQty <= 0) continue;
+
+    const rpcHeldQty = rpcQtyByMint.get(token.address) ?? 0;
+    const verifiedHeldQty = Math.min(rpcHeldQty, remainingDexQty);
+    if (verifiedHeldQty <= 0) continue;
+
+    const heldCostUsd = (verifiedHeldQty / token.totalBuyTokenAmount) * token.totalBuyUsd;
+    if (!Number.isFinite(heldCostUsd) || heldCostUsd <= 0) continue;
+
+    const priceUsd = priceByMint.get(token.address) ?? null;
+    if (priceUsd !== null) {
+      totalVerifiedHeldUnrealizedUsd += verifiedHeldQty * priceUsd - heldCostUsd;
+    } else if (heldCostUsd >= 100) {
+      unpricedHeldCostUsd += heldCostUsd;
+      totalVerifiedHeldUnrealizedUsd += -heldCostUsd;
+    }
+  }
+
+  const drawdownUsd = Math.max(0, -totalVerifiedHeldUnrealizedUsd);
+  const heldBagDrawdownBps =
+    matchedRealizedPnlUsd > 0
+      ? Math.min(10_000, Math.round((drawdownUsd / matchedRealizedPnlUsd) * 10_000))
+      : totalVerifiedHeldUnrealizedUsd < 0
+        ? 10_000
+        : 0;
+
+  return {
+    heldBagMtmStatus: "VERIFIED",
+    heldBagDrawdownBps,
+    verifiedHeldUnrealizedPnlUsd: Math.round(totalVerifiedHeldUnrealizedUsd * 100) / 100,
+    unpricedHeldCostUsd: Math.round(unpricedHeldCostUsd * 100) / 100,
   };
 }
 
@@ -490,51 +929,76 @@ export function scoreSmartWallet(
   tradesPage: OnchainTradesPage,
   balances?: WalletBalancesResult,
   walletLabel?: string | null,
+  options?: ScoreSmartWalletOptions,
 ): SmartWalletScore {
-  const decided = pnl.tokenStats.filter(
-    (token) => token.totalBuyCount > 0 && token.totalSellCount > 0,
-  );
-  const decidedTokens = decided.length;
+  const nowSec = options?.nowSec ?? Math.floor(Date.now() / 1000);
 
+  let decidedTokens = 0;
   let winningTokens = 0;
   let losingTokens = 0;
-  let grossProfitUsd = 0;
-  let grossLossUsd = 0;
+  let matchedGrossProfitUsd = 0;
+  let matchedGrossLossUsd = 0;
+  let rawMatchedRealizedPnlUsd = 0;
+  let matchedTotalBuyUsd = 0;
+  let maxSingleTokenMatchedProfitUsd = 0;
+  let observedAllNet = 0;
 
-  for (const token of decided) {
-    if (token.realizedPnlUsd > 0) {
+  for (const token of pnl.tokenStats) {
+    observedAllNet += token.realizedPnlUsd;
+    const lot = computeMatchedTokenLot(token);
+    if (!lot.isDecided) continue;
+
+    decidedTokens += 1;
+    rawMatchedRealizedPnlUsd += lot.matchedPnlUsd;
+    matchedTotalBuyUsd += lot.matchedBuyUsd;
+
+    if (lot.matchedPnlUsd > 0) {
       winningTokens += 1;
-      grossProfitUsd += token.realizedPnlUsd;
-    } else if (token.realizedPnlUsd < 0) {
+      matchedGrossProfitUsd += lot.matchedPnlUsd;
+      if (lot.matchedPnlUsd > maxSingleTokenMatchedProfitUsd) {
+        maxSingleTokenMatchedProfitUsd = lot.matchedPnlUsd;
+      }
+    } else if (lot.matchedPnlUsd < 0) {
       losingTokens += 1;
-      grossLossUsd += -token.realizedPnlUsd;
+      matchedGrossLossUsd += -lot.matchedPnlUsd;
     }
   }
 
   const winRate = decidedTokens > 0 ? winningTokens / decidedTokens : 0;
   const wilsonLowerBound = wilsonLowerBound95(winningTokens, decidedTokens);
 
-  const realizedPnlUsd = pnl.totalRealizedPnlUsd;
-  const realizedPnlCents = Math.round(realizedPnlUsd * 100);
-  const unrealizedPnlUsd = pnl.totalUnrealizedPnlUsd;
-
   // Algebraic tail-loss correction when token_stats is truncated below totalTokens
   const isTruncated = pnl.totalTokens > pnl.tokenStats.length;
-  const observedNet = grossProfitUsd - grossLossUsd;
   const missingTailLossUsd = isTruncated
-    ? Math.max(0, observedNet - realizedPnlUsd)
+    ? Math.max(0, observedAllNet - pnl.totalRealizedPnlUsd)
     : 0;
-  const effectiveGrossLossUsd = grossLossUsd + missingTailLossUsd;
 
-  const profitFactor =
-    effectiveGrossLossUsd > 0
-      ? grossProfitUsd / effectiveGrossLossUsd
-      : grossProfitUsd > 0
-        ? isTruncated
-          ? 2.0
-          : 99.99
-        : 0;
-  const profitFactorBps = Math.min(999_900, Math.max(0, Math.round(profitFactor * 10_000)));
+  const matchedRealizedPnlUsd = rawMatchedRealizedPnlUsd - missingTailLossUsd;
+  const realizedPnlUsd = Math.round(matchedRealizedPnlUsd * 100) / 100;
+  const realizedPnlCents = Math.round(matchedRealizedPnlUsd * 100);
+  const unrealizedPnlUsd = pnl.totalUnrealizedPnlUsd;
+
+  const effectiveGrossLossUsd = matchedGrossLossUsd + missingTailLossUsd;
+
+  let profitFactor: number | null;
+  if (effectiveGrossLossUsd > 0) {
+    profitFactor = matchedGrossProfitUsd / effectiveGrossLossUsd;
+  } else if (isTruncated) {
+    profitFactor = null;
+  } else if (matchedGrossProfitUsd > 0) {
+    profitFactor = 99.99;
+  } else {
+    profitFactor = 0;
+  }
+  const profitFactorBps =
+    profitFactor !== null
+      ? Math.min(999_900, Math.max(0, Math.round(profitFactor * 10_000)))
+      : 0;
+
+  const top1ConcentrationBps =
+    matchedGrossProfitUsd > 0
+      ? Math.min(10_000, Math.round((maxSingleTokenMatchedProfitUsd / matchedGrossProfitUsd) * 10_000))
+      : 0;
 
   const sampledTrades = tradesPage.trades.length;
   const anomalousTrades = tradesPage.trades.filter((t) => t.isAnomalous).length;
@@ -542,8 +1006,34 @@ export function scoreSmartWallet(
     sampledTrades > 0 ? Math.round((anomalousTrades / sampledTrades) * 10_000) : 0;
 
   const behavior = classifyWalletBehavior(pnl, tradesPage, walletLabel);
+  const ledgerCoverageBps = behavior.ledgerCoverageBps;
+
+  const lifetimeRoi = matchedTotalBuyUsd > 0 ? matchedRealizedPnlUsd / matchedTotalBuyUsd : 0;
+  const g2 = evaluateRecentLotsAndG2Currency(pnl, tradesPage, lifetimeRoi, nowSec);
+  const mtm = evaluateRpcHeldBagMtm(pnl, matchedRealizedPnlUsd, balances, options);
 
   const rejectionReasons: string[] = [];
+  if (behavior.isMarketMakerOrArb) {
+    rejectionReasons.push(`market_maker_or_arb(${behavior.botSignals.join(",")})`);
+  }
+  if (ledgerCoverageBps < minLedgerCoverageBps) {
+    rejectionReasons.push(`ledger_coverage_bps(${ledgerCoverageBps}) < ${minLedgerCoverageBps}`);
+  }
+  if (behavior.avgHoldSec === null) {
+    rejectionReasons.push("avg_hold_sec(unmeasured)");
+  }
+  if (behavior.tradesPerDay === null) {
+    rejectionReasons.push("trades_per_day(unmeasured)");
+  }
+  if (profitFactor === null) {
+    rejectionReasons.push("profit_factor(unmeasured_truncated)");
+  }
+  if (g2.g2CurrencyStatus === "UNMEASURED") {
+    rejectionReasons.push("g2_currency(unmeasured)");
+  }
+  if (mtm.heldBagMtmStatus === "UNMEASURED") {
+    rejectionReasons.push("held_bag_mtm(unmeasured)");
+  }
   if (decidedTokens < minDecidedTokens) {
     rejectionReasons.push(`decided_tokens(${decidedTokens}) < ${minDecidedTokens}`);
   }
@@ -552,28 +1042,79 @@ export function scoreSmartWallet(
       `realized_pnl_usd(${realizedPnlUsd.toFixed(2)}) < ${(minRealizedPnlCents / 100).toFixed(2)}`,
     );
   }
-  if (profitFactorBps < minProfitFactorBps) {
+  if (profitFactor !== null && profitFactorBps < minProfitFactorBps) {
     rejectionReasons.push(`profit_factor(${profitFactor.toFixed(2)}) < 1.25`);
+  }
+  if (top1ConcentrationBps > maxTop1ConcentrationBps) {
+    rejectionReasons.push(
+      `top1_concentration_bps(${top1ConcentrationBps}) > ${maxTop1ConcentrationBps}`,
+    );
+  }
+  if (g2.recentClosedLots14d < minRecentClosedLots14d) {
+    rejectionReasons.push(
+      `recent_closed_lots_14d(${g2.recentClosedLots14d}) < ${minRecentClosedLots14d}`,
+    );
+  }
+  if (g2.g2CurrencyStatus === "FAIL") {
+    rejectionReasons.push("g2_currency(failed)");
+  }
+  if (mtm.heldBagDrawdownBps !== null && mtm.heldBagDrawdownBps > maxHeldBagDrawdownBps) {
+    rejectionReasons.push(
+      `held_bag_drawdown_bps(${mtm.heldBagDrawdownBps}) > ${maxHeldBagDrawdownBps}`,
+    );
+  }
+  if (behavior.avgHoldSec !== null && behavior.avgHoldSec < minAvgHoldSec) {
+    rejectionReasons.push(`avg_hold_sec(${behavior.avgHoldSec}) < ${minAvgHoldSec}`);
   }
   if (anomalousBps > maxAnomalousBps) {
     rejectionReasons.push(`anomalous_ratio_bps(${anomalousBps}) > ${maxAnomalousBps}`);
   }
-  if (behavior.isMarketMakerOrArb) {
-    rejectionReasons.push(`market_maker_or_arb(${behavior.botSignals.join(",")})`);
-  }
-  if (behavior.avgHoldSec < minAvgHoldSec) {
-    rejectionReasons.push(`avg_hold_sec(${behavior.avgHoldSec}) < ${minAvgHoldSec}`);
-  }
-  if (behavior.tradesPerDay < minTradesPerDay || behavior.tradesPerDay > maxTradesPerDay) {
+  if (
+    behavior.tradesPerDay !== null &&
+    (behavior.tradesPerDay < minTradesPerDay || behavior.tradesPerDay > maxTradesPerDay)
+  ) {
     rejectionReasons.push(
       `trades_per_day(${behavior.tradesPerDay}) outside ${minTradesPerDay}..${maxTradesPerDay}`,
     );
   }
 
-  const proven = rejectionReasons.length === 0;
+  // Strict Fail-Closed Epistemic Verdict Order
+  let epistemicVerdict: ApiEpistemicVerdict;
+  if (behavior.isMarketMakerOrArb) {
+    epistemicVerdict = "BOT_OR_ARB";
+  } else if (ledgerCoverageBps < minLedgerCoverageBps) {
+    epistemicVerdict = "PARTIAL_OFF_DEX";
+  } else if (
+    behavior.avgHoldSec === null ||
+    behavior.tradesPerDay === null ||
+    profitFactor === null ||
+    g2.g2CurrencyStatus === "UNMEASURED" ||
+    mtm.heldBagMtmStatus === "UNMEASURED" ||
+    decidedTokens < minDecidedTokens
+  ) {
+    epistemicVerdict = "UNMEASURED";
+  } else if (
+    realizedPnlCents < minRealizedPnlCents ||
+    profitFactorBps < minProfitFactorBps ||
+    top1ConcentrationBps > maxTop1ConcentrationBps ||
+    g2.recentClosedLots14d < minRecentClosedLots14d ||
+    !g2.g2CurrencyPass ||
+    (mtm.heldBagDrawdownBps ?? 10_000) > maxHeldBagDrawdownBps ||
+    behavior.avgHoldSec < minAvgHoldSec ||
+    anomalousBps > maxAnomalousBps ||
+    behavior.tradesPerDay < minTradesPerDay ||
+    behavior.tradesPerDay > maxTradesPerDay
+  ) {
+    epistemicVerdict = "FAIL";
+  } else {
+    epistemicVerdict = "ACTIVE_VERIFIED";
+  }
+
+  const proven = epistemicVerdict === "ACTIVE_VERIFIED";
 
   const sampleWeight = decidedTokens / (decidedTokens + 15);
-  const pfBoost = Math.min(350, Math.log1p(Math.min(profitFactor, 20)) * 120);
+  const pfBoost =
+    profitFactor !== null ? Math.min(350, Math.log1p(Math.min(profitFactor, 20)) * 120) : 0;
   const pnlBoost =
     realizedPnlUsd > 0
       ? Math.min(300, Math.log1p(realizedPnlUsd / 1000) * 45)
@@ -603,30 +1144,39 @@ export function scoreSmartWallet(
   let leakArchetype: WalletLeakArchetype;
   if (proven) {
     leakArchetype = "clean_edge";
-  } else if (behavior.botSignals.includes("off_dex_inventory_taint")) {
-    leakArchetype = "off_dex_inventory_taint";
-  } else if (
-    behavior.isMarketMakerOrArb ||
-    (decidedTokens >= minDecidedTokens && behavior.avgHoldSec < minAvgHoldSec) ||
-    behavior.tradesPerDay > maxTradesPerDay
-  ) {
+  } else if (epistemicVerdict === "BOT_OR_ARB") {
     leakArchetype = "market_maker_or_arb_bot";
+  } else if (epistemicVerdict === "PARTIAL_OFF_DEX") {
+    leakArchetype = "off_dex_inventory_taint";
   } else if (anomalousBps > maxAnomalousBps) {
     leakArchetype = "mev_or_anomalous_flow";
-  } else if (winRate >= 0.6 && realizedPnlCents <= 0) {
-    leakArchetype = "negative_skew_high_wr";
-  } else if (unrealizedPnlUsd < -0.5 * Math.max(1000, Math.abs(realizedPnlUsd))) {
-    leakArchetype = "bagholding_drag";
   } else if (decidedTokens < minDecidedTokens) {
     leakArchetype = "insufficient_sample";
-  } else if (realizedPnlCents < minRealizedPnlCents) {
+  } else if (winRate >= 0.6 && realizedPnlCents <= 0) {
+    leakArchetype = "negative_skew_high_wr";
+  } else if (mtm.heldBagDrawdownBps !== null && mtm.heldBagDrawdownBps > maxHeldBagDrawdownBps) {
+    leakArchetype = "bagholding_drag";
+  } else if (realizedPnlCents < 0) {
     leakArchetype = "negative_realized_pnl";
+  } else if (realizedPnlCents < minRealizedPnlCents) {
+    leakArchetype = "below_pnl_floor";
   } else {
     leakArchetype = "weak_profit_factor";
   }
 
   return {
     walletAddress: pnl.walletAddress,
+    epistemicVerdict,
+    ledgerCoverageBps,
+    top1ConcentrationBps,
+    recentClosedLots14d: g2.recentClosedLots14d,
+    g2CurrencyPass: g2.g2CurrencyPass,
+    g2CurrencyStatus: g2.g2CurrencyStatus,
+    heldBagDrawdownBps: mtm.heldBagDrawdownBps,
+    heldBagMtmStatus: mtm.heldBagMtmStatus,
+    verifiedHeldUnrealizedPnlUsd: mtm.verifiedHeldUnrealizedPnlUsd,
+    unpricedHeldCostUsd: mtm.unpricedHeldCostUsd,
+    measuredHoldSec: behavior.measuredHoldSec,
     decidedTokens,
     winningTokens,
     losingTokens,
@@ -635,8 +1185,8 @@ export function scoreSmartWallet(
     realizedPnlUsd,
     realizedPnlCents,
     unrealizedPnlUsd,
-    grossProfitUsd,
-    grossLossUsd,
+    grossProfitUsd: matchedGrossProfitUsd,
+    grossLossUsd: matchedGrossLossUsd,
     missingTailLossUsd,
     profitFactor,
     profitFactorBps,

@@ -337,8 +337,19 @@ export default function FeedPage() {
                     <TradeTrigger
                       tokenMint={card.tokenMint}
                       symbol={card.symbol}
-                      label={`Buy ${card.symbol}`}
-                      variant="primary"
+                      label={
+                        card.copyGuardVerdict === "BLOCKED"
+                          ? "Inspect block"
+                          : card.copyGuardVerdict === "UNMEASURED"
+                            ? "Inspect / quote"
+                            : `Buy ${card.symbol}`
+                      }
+                      variant={
+                        card.copyGuardVerdict === "BLOCKED" ||
+                        card.copyGuardVerdict === "UNMEASURED"
+                          ? "inline"
+                          : "primary"
+                      }
                     />
                     <Link
                       href={`/token?mint=${encodeURIComponent(card.tokenMint)}`}

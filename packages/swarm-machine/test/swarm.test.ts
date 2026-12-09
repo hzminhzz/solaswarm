@@ -5,25 +5,37 @@ import {
   buildValidatedSmartWallet,
   computeBlockingToken2022Flags,
   computeDeterministicHash,
+  computeSellBlockedFromFlags,
   defaultWindowSec,
+  isEpistemicVerdict,
   maxAnomalousBps,
+  maxHeldBagDrawdownBps,
   maxRoundTripImpactBps,
+  maxTop1ConcentrationBps,
   maxTradesPerDay,
   maxWindowSec,
   minAvgHoldSec,
   minDecidedTokens,
+  minLedgerCoverageBps,
   minProfitFactorBps,
   minRealizedPnlCents,
+  minRecentClosedLots14d,
   minReserveCents,
   minWindowSec,
   SwarmFormationStore,
   TOKEN_2022_FLAG_FREEZE_AUTHORITY,
   TOKEN_2022_FLAG_FROZEN,
   TOKEN_2022_FLAG_MINT_AUTHORITY,
+  TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN,
+  TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY,
+  TOKEN_2022_FLAG_NON_TRANSFERABLE,
   TOKEN_2022_FLAG_PAUSABLE_UNPAUSED,
   TOKEN_2022_FLAG_PAUSED,
   TOKEN_2022_FLAG_PERMANENT_DELEGATE,
+  TOKEN_2022_FLAG_SPOOF_RISK,
   TOKEN_2022_FLAG_TRANSFER_FEE_EXCESSIVE,
+  TOKEN_2022_FLAG_TRANSFER_HOOK,
+  TOKEN_2022_FLAG_UNKNOWN_EXTENSION,
   validLiquidityGate,
   validSmartWallet,
   type LiquidityGate,
@@ -33,10 +45,20 @@ import {
 const TOKEN_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const POOL_ADDR = "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE";
 
+const CLEAN_EPISTEMIC_DEFAULTS = {
+  epistemicVerdict: "ActiveVerified" as const,
+  ledgerCoverageBps: 9000,
+  top1ConcentrationBps: 1800,
+  recentClosedLots14d: 3,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 1200,
+} as const;
+
 const CLEAN_BOT_DEFAULTS = {
   isMarketMakerOrArb: false,
   avgHoldSec: 3600,
   tradesPerDay: 8,
+  ...CLEAN_EPISTEMIC_DEFAULTS,
 } as const;
 
 // spec/index.md, "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation"
@@ -131,6 +153,7 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           isMarketMakerOrArb: true,
           avgHoldSec: 3600,
           tradesPerDay: 8,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
         }),
       );
       expect(Exit.isFailure(arbBotFail)).toBe(true);
@@ -146,6 +169,7 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           isMarketMakerOrArb: false,
           avgHoldSec: 10,
           tradesPerDay: 8,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
         }),
       );
       expect(Exit.isFailure(hftHoldFail)).toBe(true);
@@ -161,6 +185,7 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           isMarketMakerOrArb: false,
           avgHoldSec: 3600,
           tradesPerDay: 500,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
         }),
       );
       expect(Exit.isFailure(highVelocityFail)).toBe(true);
@@ -176,9 +201,127 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           isMarketMakerOrArb: false,
           avgHoldSec: 3600,
           tradesPerDay: 0,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
         }),
       );
       expect(Exit.isFailure(zeroTradesFail)).toBe(true);
+
+      // Epistemic gate checks
+      expect(minLedgerCoverageBps).toBe(6500);
+      expect(maxTop1ConcentrationBps).toBe(3500);
+      expect(minRecentClosedLots14d).toBe(1);
+      expect(maxHeldBagDrawdownBps).toBe(5000);
+      expect(isEpistemicVerdict("ActiveVerified")).toBe(true);
+      expect(isEpistemicVerdict("PartialOffDex")).toBe(true);
+      expect(isEpistemicVerdict("BogusVerdict")).toBe(false);
+
+      const epistemicRejectCases = [
+        { epistemicVerdict: "PartialOffDex" as const },
+        { epistemicVerdict: "Unmeasured" as const },
+        { epistemicVerdict: "BotOrArb" as const },
+        { epistemicVerdict: "Fail" as const },
+        { ledgerCoverageBps: minLedgerCoverageBps - 1 },
+        { ledgerCoverageBps: 10001 },
+        { top1ConcentrationBps: -1 },
+        { top1ConcentrationBps: maxTop1ConcentrationBps + 1 },
+        { recentClosedLots14d: minRecentClosedLots14d - 1 },
+        { g2CurrencyPass: false },
+        { heldBagDrawdownBps: -1 },
+        { heldBagDrawdownBps: maxHeldBagDrawdownBps + 1 },
+      ];
+      for (let i = 0; i < epistemicRejectCases.length; i++) {
+        const res = yield* Effect.exit(
+          buildValidatedSmartWallet({
+            walletAddress: `EpistemicFailWallet${i}11111111111111111111111`,
+            funderClusterId: `funder-epi-${i}`,
+            decidedTokens: 25,
+            realizedPnlCents: 2_000_000,
+            profitFactorBps: 18000,
+            anomalousBps: 50,
+            ...CLEAN_BOT_DEFAULTS,
+            ...epistemicRejectCases[i],
+          }),
+        );
+        expect(Exit.isFailure(res)).toBe(true);
+      }
+
+      // Invalid verdict string and non-integer epistemic inputs produce explicit validation reasons
+      const invalidVerdictAndFloats = yield* Effect.exit(
+        buildValidatedSmartWallet({
+          walletAddress: "EpistemicMalformed11111111111111111111111111",
+          funderClusterId: "funder-epi-malformed",
+          decidedTokens: 25,
+          realizedPnlCents: 2_000_000,
+          profitFactorBps: 18000,
+          anomalousBps: 50,
+          ...CLEAN_BOT_DEFAULTS,
+          epistemicVerdict: "BogusVerdict" as unknown as "ActiveVerified",
+          ledgerCoverageBps: 8500.5,
+          top1ConcentrationBps: Number.NaN,
+          recentClosedLots14d: 1.5,
+          g2CurrencyPass: "true" as unknown as boolean,
+          heldBagDrawdownBps: Number.POSITIVE_INFINITY,
+        }),
+      );
+      expect(Exit.isFailure(invalidVerdictAndFloats)).toBe(true);
+      if (Exit.isFailure(invalidVerdictAndFloats)) {
+        const failure = invalidVerdictAndFloats.cause.reasons[0];
+        expect(failure?._tag).toBe("Fail");
+        if (failure?._tag === "Fail") {
+          expect(failure.error._tag).toBe("SmartWalletValidationError");
+          expect(failure.error.reasons).toContain(
+            "epistemicVerdict BogusVerdict is not a valid EpistemicVerdict",
+          );
+          expect(failure.error.reasons).toContain("ledgerCoverageBps 8500.5 must be a safe integer");
+          expect(failure.error.reasons).toContain("top1ConcentrationBps NaN must be a safe integer");
+          expect(failure.error.reasons).toContain("recentClosedLots14d 1.5 must be a safe integer");
+          expect(failure.error.reasons).toContain(
+            "g2CurrencyPass must be true (wallet failed G2 currency gate)",
+          );
+          expect(failure.error.reasons).toContain(
+            "heldBagDrawdownBps Infinity must be a safe integer",
+          );
+        }
+      }
+
+      // Exact boundary passing wallets (both lower/upper epistemic bounds)
+      const boundaryEpistemicPass = yield* buildValidatedSmartWallet({
+        walletAddress: "EpistemicBoundaryPass11111111111111111111111",
+        funderClusterId: "funder-epi-boundary",
+        decidedTokens: minDecidedTokens,
+        realizedPnlCents: minRealizedPnlCents,
+        profitFactorBps: minProfitFactorBps,
+        anomalousBps: maxAnomalousBps,
+        isMarketMakerOrArb: false,
+        avgHoldSec: minAvgHoldSec,
+        tradesPerDay: maxTradesPerDay,
+        epistemicVerdict: "ActiveVerified",
+        ledgerCoverageBps: minLedgerCoverageBps,
+        top1ConcentrationBps: maxTop1ConcentrationBps,
+        recentClosedLots14d: minRecentClosedLots14d,
+        g2CurrencyPass: true,
+        heldBagDrawdownBps: maxHeldBagDrawdownBps,
+      });
+      expect(validSmartWallet(boundaryEpistemicPass)).toBe(true);
+
+      const upperEpistemicPass = yield* buildValidatedSmartWallet({
+        walletAddress: "EpistemicUpperPass11111111111111111111111111",
+        funderClusterId: "funder-epi-upper",
+        decidedTokens: minDecidedTokens,
+        realizedPnlCents: minRealizedPnlCents,
+        profitFactorBps: minProfitFactorBps,
+        anomalousBps: 0,
+        isMarketMakerOrArb: false,
+        avgHoldSec: minAvgHoldSec,
+        tradesPerDay: 1,
+        epistemicVerdict: "ActiveVerified",
+        ledgerCoverageBps: 10000,
+        top1ConcentrationBps: 0,
+        recentClosedLots14d: minRecentClosedLots14d,
+        g2CurrencyPass: true,
+        heldBagDrawdownBps: 0,
+      });
+      expect(validSmartWallet(upperEpistemicPass)).toBe(true);
 
       const rawBadWallets: ReadonlyArray<SmartWallet> = [
         {
@@ -191,6 +334,7 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           tradesPerDay: 8,
           walletHash: 501,
           funderClusterHash: 601,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
         },
         {
           decidedTokens: 30,
@@ -202,6 +346,7 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           tradesPerDay: 8,
           walletHash: 502,
           funderClusterHash: 602,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
         },
         {
           decidedTokens: 30,
@@ -213,6 +358,7 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           tradesPerDay: 8,
           walletHash: 503,
           funderClusterHash: 603,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
         },
         {
           decidedTokens: 30,
@@ -224,6 +370,33 @@ describe("Story: PnL-Gated Watch Opening and Independent Cluster Accumulation", 
           tradesPerDay: maxTradesPerDay + 300,
           walletHash: 504,
           funderClusterHash: 604,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
+        },
+        {
+          decidedTokens: 30,
+          realizedPnlCents: 1_500_000,
+          profitFactorBps: 15000,
+          anomalousBps: 0,
+          isMarketMakerOrArb: false,
+          avgHoldSec: 3600,
+          tradesPerDay: 8,
+          walletHash: 505,
+          funderClusterHash: 605,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
+          epistemicVerdict: "PartialOffDex",
+        },
+        {
+          decidedTokens: 30,
+          realizedPnlCents: 1_500_000,
+          profitFactorBps: 15000,
+          anomalousBps: 0,
+          isMarketMakerOrArb: false,
+          avgHoldSec: 3600,
+          tradesPerDay: 8,
+          walletHash: 506,
+          funderClusterHash: 606,
+          ...CLEAN_EPISTEMIC_DEFAULTS,
+          g2CurrencyPass: false,
         },
       ];
       for (const badWallet of rawBadWallets) {
@@ -706,6 +879,179 @@ describe("Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof 
     }).pipe(Effect.provide(SwarmFormationStore.layer));
 
     await Effect.runPromise(program);
+  });
+
+  it("computes Token-2022 extension bitmasks (1024/2048/4096), canonicalSettlementAllowlisted, revoked zero-pubkey authorities, and computeSellBlockedFromFlags", () => {
+    const REVOKED = "11111111111111111111111111111111";
+
+    expect(TOKEN_2022_FLAG_UNKNOWN_EXTENSION).toBe(1024);
+    expect(TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY).toBe(2048);
+    expect(TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN).toBe(4096);
+
+    // Revoked 11111111111111111111111111111111 authorities do not trigger 64/2048/4096
+    const revokedMask = computeBlockingToken2022Flags({
+      defaultAccountStateFrozen: false,
+      paused: false,
+      nonTransferable: false,
+      transferHookProgramId: null,
+      transferFeeBps: 0,
+      permanentDelegate: REVOKED,
+      transferFeeConfigAuthority: REVOKED,
+      mintCloseAuthority: REVOKED,
+      unknownExtensionDiscriminants: [],
+      confidentialMintBurn: false,
+      permissionedBurn: false,
+    });
+    expect(revokedMask).toBe(0);
+
+    // Permissionless mint with new 1024/2048/4096 flags set
+    const newFlagsMask = computeBlockingToken2022Flags({
+      defaultAccountStateFrozen: false,
+      paused: false,
+      nonTransferable: false,
+      transferHookProgramId: null,
+      transferFeeBps: 0,
+      unknownExtensionDiscriminants: [42],
+      transferFeeConfigAuthority: "FeeCfgAuth111111111111111111111111111111111",
+      mintCloseAuthority: "CloseAuth1111111111111111111111111111111111",
+    });
+    expect(newFlagsMask).toBe(
+      TOKEN_2022_FLAG_UNKNOWN_EXTENSION |
+        TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY |
+        TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN,
+    );
+
+    // confidentialMintBurn and permissionedBurn each trigger 4096 when not allowlisted
+    expect(
+      computeBlockingToken2022Flags({
+        defaultAccountStateFrozen: false,
+        paused: false,
+        nonTransferable: false,
+        transferHookProgramId: null,
+        transferFeeBps: 0,
+        confidentialMintBurn: true,
+      }),
+    ).toBe(TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN);
+
+    expect(
+      computeBlockingToken2022Flags({
+        defaultAccountStateFrozen: false,
+        paused: false,
+        nonTransferable: false,
+        transferHookProgramId: null,
+        transferFeeBps: 0,
+        permissionedBurn: true,
+      }),
+    ).toBe(TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN);
+
+    // canonicalSettlementAllowlisted exempts issuer authority bits (64..512, 2048, 4096)
+    const canonicalAllowlistedClean = computeBlockingToken2022Flags({
+      defaultAccountStateFrozen: false,
+      paused: false,
+      pausable: true,
+      nonTransferable: false,
+      transferHookProgramId: null,
+      transferFeeBps: 0,
+      permanentDelegate: "IssuerDelegate11111111111111111111111111111",
+      freezeAuthority: "IssuerFreeze1111111111111111111111111111111",
+      mintAuthority: "IssuerMint111111111111111111111111111111111",
+      transferFeeConfigAuthority: "IssuerFeeCfg1111111111111111111111111111111",
+      mintCloseAuthority: "IssuerClose11111111111111111111111111111111",
+      confidentialMintBurn: true,
+      permissionedBurn: true,
+      canonicalSettlementAllowlisted: true,
+    });
+    expect(canonicalAllowlistedClean).toBe(0);
+
+    // Unknown extension (1024) and always-blocking bits (1..32) are NEVER bypassed by allowlists
+    const allowlistedWithUnknownExt = computeBlockingToken2022Flags({
+      defaultAccountStateFrozen: false,
+      paused: false,
+      nonTransferable: false,
+      transferHookProgramId: null,
+      transferFeeBps: 0,
+      unknownExtensionDiscriminants: [999],
+      canonicalSettlementAllowlisted: true,
+      curatedRwaAllowlisted: true,
+    });
+    expect(allowlistedWithUnknownExt).toBe(TOKEN_2022_FLAG_UNKNOWN_EXTENSION);
+
+    // curatedRwaAllowlisted alone exempts 2048/4096 while still blocking 1024 (including discriminant 0)
+    const curatedRwaWithNewFlags = computeBlockingToken2022Flags({
+      defaultAccountStateFrozen: false,
+      paused: false,
+      nonTransferable: false,
+      transferHookProgramId: null,
+      transferFeeBps: 0,
+      transferFeeConfigAuthority: "RwaFeeCfg1111111111111111111111111111111111",
+      mintCloseAuthority: "RwaClose11111111111111111111111111111111111",
+      confidentialMintBurn: true,
+      permissionedBurn: true,
+      unknownExtensionDiscriminants: [0],
+      curatedRwaAllowlisted: true,
+    });
+    expect(curatedRwaWithNewFlags).toBe(TOKEN_2022_FLAG_UNKNOWN_EXTENSION);
+
+    // canonicalSettlementAllowlisted alone still blocks always-blocking bits (1..32, 1024)
+    const canonicalWithAlwaysBlocking = computeBlockingToken2022Flags({
+      defaultAccountStateFrozen: true,
+      paused: true,
+      nonTransferable: true,
+      transferHookProgramId: "HookProg11111111111111111111111111111111111",
+      transferFeeBps: 150,
+      spoofRisk: true,
+      unknownExtensionDiscriminants: [7],
+      canonicalSettlementAllowlisted: true,
+    });
+    expect(canonicalWithAlwaysBlocking).toBe(
+      TOKEN_2022_FLAG_FROZEN |
+        TOKEN_2022_FLAG_PAUSED |
+        TOKEN_2022_FLAG_NON_TRANSFERABLE |
+        TOKEN_2022_FLAG_TRANSFER_HOOK |
+        TOKEN_2022_FLAG_TRANSFER_FEE_EXCESSIVE |
+        TOKEN_2022_FLAG_SPOOF_RISK |
+        TOKEN_2022_FLAG_UNKNOWN_EXTENSION,
+    );
+
+    // Whitespace-only authorities and whitespace-padded revoked zero pubkeys do not set flags
+    const whitespaceRevokedMask = computeBlockingToken2022Flags({
+      defaultAccountStateFrozen: false,
+      paused: false,
+      nonTransferable: false,
+      transferHookProgramId: "   ",
+      transferFeeBps: 0,
+      permanentDelegate: `  ${REVOKED}  `,
+      freezeAuthority: "   ",
+      mintAuthority: "   ",
+      transferFeeConfigAuthority: ` ${REVOKED} `,
+      mintCloseAuthority: "   ",
+    });
+    expect(whitespaceRevokedMask).toBe(0);
+
+    // computeSellBlockedFromFlags only triggers on Frozen(1), Paused(2), NonTransferable(4)
+    expect(computeSellBlockedFromFlags(0)).toBe(false);
+    expect(computeSellBlockedFromFlags(TOKEN_2022_FLAG_FROZEN)).toBe(true);
+    expect(computeSellBlockedFromFlags(TOKEN_2022_FLAG_PAUSED)).toBe(true);
+    expect(computeSellBlockedFromFlags(TOKEN_2022_FLAG_NON_TRANSFERABLE)).toBe(true);
+    expect(
+      computeSellBlockedFromFlags(
+        TOKEN_2022_FLAG_TRANSFER_HOOK |
+          TOKEN_2022_FLAG_TRANSFER_FEE_EXCESSIVE |
+          TOKEN_2022_FLAG_SPOOF_RISK |
+          TOKEN_2022_FLAG_PERMANENT_DELEGATE |
+          TOKEN_2022_FLAG_PAUSABLE_UNPAUSED |
+          TOKEN_2022_FLAG_FREEZE_AUTHORITY |
+          TOKEN_2022_FLAG_MINT_AUTHORITY |
+          TOKEN_2022_FLAG_UNKNOWN_EXTENSION |
+          TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY |
+          TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN,
+      ),
+    ).toBe(false);
+    expect(
+      computeSellBlockedFromFlags(
+        TOKEN_2022_FLAG_UNKNOWN_EXTENSION | TOKEN_2022_FLAG_NON_TRANSFERABLE,
+      ),
+    ).toBe(true);
   });
 
   it("supports 4h default convergence window (9000s span promotes, defaultWindowSec+1 rejects) and rehydrates legacy 1800s formations", async () => {

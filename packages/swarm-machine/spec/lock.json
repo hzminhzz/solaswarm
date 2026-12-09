@@ -88,14 +88,14 @@
     },
     "spec/copyGuardExec/index.md": {
       "@document": [
-        "22df3540a6a8"
+        "fde3db2183bf"
       ],
       "## Domain": [
         "e3b0c44298fc"
       ],
       "Domain / Execution verdict, trade side, settlement asset, and state records": [
-        "ffa653c25316",
-        "0c1b26fe2100"
+        "3b5b9eefa3de",
+        "60f24bd8b46b"
       ],
       "Domain / Execution fee and liquidity risk constants": [
         "9adc10fc88f6",
@@ -107,63 +107,63 @@
         "372a2afa1687"
       ],
       "Domain / Inductive safety invariants": [
-        "405fa6f6ee23",
-        "f6e4137d5e45",
-        "b816e2fbe8cd"
+        "d69ee7f116a5",
+        "ca21a6194c80",
+        "7dd4cbbae168"
       ],
-      "Domain / Monotonic audit, refusal, and execution counter step law": [
-        "f24506158b35",
-        "e43b398afc42",
-        "bb9de4ccbc01"
+      "Domain / Monotonic counter and justified-refusal step laws": [
+        "d0a238a94467",
+        "bff33054ae19",
+        "20cc11de3376"
       ],
       "## Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing": [
         "19dd2724dd0a"
       ],
       "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / CopyGuard execution starts Safe with zero fee, no built transaction, and zero counters": [
         "e3b0c44298fc",
-        "7c289ba5ce03",
-        "bb9de4ccbc01"
+        "c5f1f8a0fd55",
+        "20cc11de3376"
       ],
       "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configuring execution fees enforces the 0..100 bps cap and fee account match": [
         "e3b0c44298fc",
         "075a2b42e7e5",
-        "bc27b12251cf"
+        "7b2150d4b048"
       ],
       "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Recording a B2B audit requires zero CoinGecko credits and updates verdict and counters": [
         "e3b0c44298fc",
-        "8ab7d7fc3e1d",
-        "bb9de4ccbc01"
+        "6a3ec7ae6808",
+        "20cc11de3376"
       ],
       "Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configured commercial fees and zero-credit B2B audits are both reachable": [
         "e3b0c44298fc",
         "fefa809408da",
-        "b816e2fbe8cd"
+        "7dd4cbbae168"
       ],
       "## Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal": [
-        "2aba12907079"
+        "4897e485c78a"
       ],
-      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Preparing a gated swap requires a non-Blocked verdict and valid bounded fee": [
+      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Preparing a gated swap enforces BuyGuard on buys, ExitGuard on sells, and valid bounded fee": [
         "e3b0c44298fc",
-        "8d62ccaa9304",
-        "bc27b12251cf"
+        "bc9b03b9527f",
+        "7b2150d4b048"
       ],
-      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Refusing a blocked swap requires a Blocked verdict, disables execution, and increments refusals": [
+      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Refusing a blocked swap enforces BuyGuard or ExitGuard refusal, disables execution, and increments refusals": [
         "e3b0c44298fc",
-        "283c01d5ba6f",
-        "bb9de4ccbc01"
+        "c344861979ef",
+        "20cc11de3376"
       ],
-      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, and Caution SOL sells are reachable": [
+      "Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, Caution SOL sells, and salvage sells are reachable": [
         "e3b0c44298fc",
-        "d416f853f289",
-        "bb9de4ccbc01"
+        "d8c0af7f93d5",
+        "20cc11de3376"
       ],
       "## Domain: Simulation Bounds and Witnesses": [
         "e3b0c44298fc"
       ],
       "Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses": [
-        "24da1535c3d2",
-        "86aef30b2269",
-        "bb9de4ccbc01"
+        "4bd695d9c612",
+        "291468639d70",
+        "20cc11de3376"
       ]
     },
     "spec/index.md": {
@@ -175,26 +175,26 @@
       ],
       "Domain / Swarm formation state and boundary records": [
         "9ffc5e4bdd3d",
-        "97691acfc7a8"
+        "430c68cf5f5a"
       ],
       "Domain / Policy thresholds and bounds": [
-        "a946325edcfa",
-        "d6ce4ceea2dc"
+        "355789af4de5",
+        "71263130243a"
       ],
       "Domain / Validated smart wallet and liquidity gate checks": [
-        "4f721c411759",
-        "1788da20f26c",
-        "c9f6490a180d"
+        "0b249714e2aa",
+        "4c5a9d6843db",
+        "aa92d2fbfbf8"
       ],
       "Domain / Inductive safety invariants": [
         "f5cc73f7cf02",
         "b0ea7b7ddd96",
-        "c9f6490a180d"
+        "aa92d2fbfbf8"
       ],
       "Domain / Monotonic clock, write-once Proof Wall, and terminal immutability": [
         "d430bd1b7cc8",
         "56e355cadf73",
-        "d2215cae021d"
+        "0faf7f60ab67"
       ],
       "## Story: PnL-Gated Watch Opening and Independent Cluster Accumulation": [
         "b1b042566422"
@@ -202,27 +202,27 @@
       "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / A new token formation starts cleanly in Quiet": [
         "e3b0c44298fc",
         "27067006d982",
-        "c9f6490a180d"
+        "aa92d2fbfbf8"
       ],
       "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Opening a watch requires a valid PnL-gated smart wallet": [
         "e3b0c44298fc",
         "802fb9963e5d",
-        "f59bc9bce0a7"
+        "f1f0f2e3a2e6"
       ],
       "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Recording an independent entry requires below-quorum count, distinct wallet, distinct cluster, and active window": [
         "e3b0c44298fc",
         "2fcf8c735c16",
-        "f59bc9bce0a7"
+        "f1f0f2e3a2e6"
       ],
       "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Flagging a Sybil or duplicate cluster never inflates independent cluster counts": [
         "e3b0c44298fc",
         "340ce2788621",
-        "d2215cae021d"
+        "0faf7f60ab67"
       ],
       "Story: PnL-Gated Watch Opening and Independent Cluster Accumulation / Multi-cluster watching and Sybil flagging are reachable": [
         "e3b0c44298fc",
         "d7b59ce2e5d0",
-        "d2215cae021d"
+        "0faf7f60ab67"
       ],
       "## Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall": [
         "0c0f94efcb7d"
@@ -230,7 +230,7 @@
       "Story: Executable-Liquidity & Token-2022 Promotion to Immutable Proof Wall / Promoting a swarm requires cluster quorum, zero Sybil flags, valid liquidity/Token-2022 gate, and unexpired window": [
         "e3b0c44298fc",
         "5a61ee7bbe00",
-        "f59bc9bce0a7"
+        "f1f0f2e3a2e6"
       ],
       "## Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting": [
         "750853f54639"
@@ -238,30 +238,110 @@
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Invalidating an unconfirmed watch leaves the Proof Wall untouched": [
         "e3b0c44298fc",
         "029ef3a149b8",
-        "d2215cae021d"
+        "0faf7f60ab67"
       ],
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Closing a confirmed swarm records realized return and locks Exhausted": [
         "e3b0c44298fc",
         "dd3f3d602f8d",
-        "c9f6490a180d"
+        "aa92d2fbfbf8"
       ],
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / Halting a confirmed swarm on pause or liquidity rug retains Proof Wall entry and records realized outcome": [
         "e3b0c44298fc",
         "4772a1922e50",
-        "c9f6490a180d"
+        "aa92d2fbfbf8"
       ],
       "Story: Terminal Invalidation, Exhaustion, and Post-Confirm Halt Accounting / All terminal outcomes are reachable": [
         "e3b0c44298fc",
         "a105ba558406",
-        "d2215cae021d"
+        "0faf7f60ab67"
       ],
       "## Domain: Simulation Bounds and Witnesses": [
         "e3b0c44298fc"
       ],
       "Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses": [
         "069d57ff2814",
-        "8eb032c13723",
-        "d2215cae021d"
+        "016f605fcc2d",
+        "0faf7f60ab67"
+      ]
+    },
+    "spec/pitCrucible/index.md": {
+      "@document": [
+        "d5850d5990cd"
+      ],
+      "## Domain": [
+        "e3b0c44298fc"
+      ],
+      "Domain / Crucible phase, cohort, horizon status, and state records": [
+        "90e67572f186",
+        "f0a0e8b4d12f"
+      ],
+      "Domain / Notional sizing, SafeInt bounds, and horizon lag windows": [
+        "92fe0e4aac25",
+        "2210c5832c7c"
+      ],
+      "Domain / Net return and horizon validation helpers": [
+        "bad1389b8673",
+        "5fc11eac66b7",
+        "92088c77e4e2"
+      ],
+      "Domain / Inductive safety invariants": [
+        "41e107684ae6",
+        "55e120b2b565",
+        "77c64295eb5f"
+      ],
+      "Domain / Monotonic clock, write-once fields, and terminal immutability": [
+        "b1178b6c2d6d",
+        "80217dbb01a2",
+        "acea807eb809"
+      ],
+      "## Story: Point-in-Time Observation Opening with Zero Backdating": [
+        "8e3efe07966c"
+      ],
+      "Story: Point-in-Time Observation Opening with Zero Backdating / A new PIT crucible observation starts cleanly in Pending": [
+        "e3b0c44298fc",
+        "b9ad12c71b46",
+        "acea807eb809"
+      ],
+      "Story: Point-in-Time Observation Opening with Zero Backdating / Opening an observation enforces cohort validity, non-backdated t0, non-empty output string, and bounded impact": [
+        "e3b0c44298fc",
+        "ca011d89c766",
+        "acea807eb809"
+      ],
+      "Story: Point-in-Time Observation Opening with Zero Backdating / Opening both ActiveVerified and PartialOffDex cohorts is reachable": [
+        "e3b0c44298fc",
+        "10802a3c3ccb",
+        "acea807eb809"
+      ],
+      "## Story: Forward Horizon Resolution and Terminal Completion": [
+        "375695439d1c"
+      ],
+      "Story: Forward Horizon Resolution and Terminal Completion / Resolving the 15m horizon enforces Open phase, pending 15m/4h horizons, and 15m lag and exit bounds": [
+        "e3b0c44298fc",
+        "520ef9f06327",
+        "77c64295eb5f"
+      ],
+      "Story: Forward Horizon Resolution and Terminal Completion / Resolving the 4h horizon enforces Open phase, pending 4h horizon, monotonic clock, and 4h lag and exit bounds": [
+        "e3b0c44298fc",
+        "3f4a3674a9de",
+        "77c64295eb5f"
+      ],
+      "Story: Forward Horizon Resolution and Terminal Completion / Resolving the 24h horizon enforces Open phase, monotonic clock, and 24h lag and exit bounds before locking Complete": [
+        "e3b0c44298fc",
+        "098993d243ea",
+        "77c64295eb5f"
+      ],
+      "Story: Forward Horizon Resolution and Terminal Completion / Quoted, unroutable rug, missed staleness, and terminal Complete states are all reachable": [
+        "e3b0c44298fc",
+        "92b85badcce1",
+        "acea807eb809"
+      ],
+      "## Domain: Simulation Bounds and Witnesses": [
+        "e3b0c44298fc"
+      ],
+      "Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses": [
+        "8b9b510f972a",
+        "d013ff42b142",
+        "acea807eb809"
       ]
     }
   },

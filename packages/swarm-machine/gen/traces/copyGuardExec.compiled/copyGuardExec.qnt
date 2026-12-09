@@ -5,8 +5,9 @@ module copyGuardExec { // # SolaSwarm CopyGuard Execution & B2B Audit Machine
 // **Bounded & Accounted Platform Execution Fees** capping swap fees at `100` bps
 // (`maxPlatformFeeBps`, aligned with the Axiom/GMGN ceiling while targeting `35..50` bps
 // commercially) and requiring a verified settlement fee account whenever any non-zero fee
-// is charged, **Fail-Closed Blocked Execution** ensuring `Blocked` tokens can never
-// become executable or build a transaction, **Zero-CoinGecko-Credit B2B Auditing**
+// is charged, **Asymmetric Fail-Closed Execution** ensuring BuyGuard blocks entry on
+// `Blocked` verdicts while ExitGuard hard-blocks salvage sells only when a mint is
+// physically non-exitable (`sellBlocked == true`), **Zero-CoinGecko-Credit B2B Auditing**
 // enforcing that B2B audit calls consume strictly `0` CoinGecko credits, and
 // **Monotonic Non-Negative Audit, Refusal, and Simulation Counters**. All fee and
 // impact bounds are whole basis points and all counters are whole non-negative integers.
@@ -16,18 +17,21 @@ module copyGuardExec { // # SolaSwarm CopyGuard Execution & B2B Audit Machine
 // ### Execution verdict, trade side, settlement asset, and state records
 
 // A CopyGuard execution monitor tracks the latest safety `verdict` (`Safe`, `Caution`,
-// or `Blocked`), the most recently evaluated `lastSide` (`Buy` or `Sell`) and
-// `lastSettlement` (`Usdc` or `Sol`), the configured `platformFeeBps` and whether the
-// fee destination ATA matches the settlement mint (`feeAccountMatched`), execution
-// gating flags (`canExecute` and `txBuilt`), and cumulative counters for B2B audits
-// (`auditCount`), CoinGecko credits spent by B2B audits (`b2bAuditCoingeckoCredits`),
-// blocked swap refusals (`blockedRefusalCount`), and simulated gated executions
-// (`simExecutionCount`).
+// `Unmeasured`, or `Blocked`), whether ExitGuard hard-blocks salvage sells (`sellBlocked`,
+// set only when a mint is physically non-exitable via `DefaultAccountState=Frozen`,
+// `Paused`, `NonTransferable`, `NoRoute`, or `SimRevert`), the most recently evaluated
+// `lastSide` (`Buy` or `Sell`) and `lastSettlement` (`Usdc` or `Sol`), the configured
+// `platformFeeBps` and whether the fee destination ATA matches the settlement mint
+// (`feeAccountMatched`), execution gating flags (`canExecute` and `txBuilt`), and
+// cumulative counters for B2B audits (`auditCount`), CoinGecko credits spent by B2B audits
+// (`b2bAuditCoingeckoCredits`), blocked swap refusals (`blockedRefusalCount`), and
+// simulated gated executions (`simExecutionCount`).
 
 // ```quint
 type ExecVerdict =
   | Safe
   | Caution
+  | Unmeasured
   | Blocked
 
 type TradeSide =
@@ -40,6 +44,7 @@ type SettlementAsset =
 
 type CopyGuardExecState = {
   verdict: ExecVerdict,
+  sellBlocked: bool,
   lastSide: TradeSide,
   lastSettlement: SettlementAsset,
   platformFeeBps: int,
@@ -81,8 +86,10 @@ pure def validPlatformFee(feeBps: int, feeAccountMatched: bool): bool =
 // ### Inductive safety invariants
 
 // Every reachable state keeps `platformFeeBps` within `0..maxPlatformFeeBps` with a
-// matched fee account whenever `platformFeeBps > 0`, guarantees that a `Blocked` verdict
-// never leaves `canExecute` or `txBuilt` enabled, keeps `b2bAuditCoingeckoCredits`
+// matched fee account whenever `platformFeeBps > 0`, guarantees that a `Buy` under a
+// `Blocked` verdict never leaves `canExecute` or `txBuilt` enabled, guarantees that a
+// `Sell` under `sellBlocked == true` never leaves `canExecute` or `txBuilt` enabled,
+// ensures `sellBlocked` implies `verdict == Blocked`, keeps `b2bAuditCoingeckoCredits`
 // strictly equal to `0`, and keeps `auditCount`, `blockedRefusalCount`, and
 // `simExecutionCount` non-negative.
 
@@ -92,8 +99,14 @@ pure def alwaysFeeBoundedAndAccounted(s: CopyGuardExecState): bool =
   s.platformFeeBps <= maxPlatformFeeBps and
   (s.platformFeeBps > 0 implies s.feeAccountMatched)
 
-pure def alwaysBlockedNeverExecutes(s: CopyGuardExecState): bool =
-  s.verdict == Blocked implies (not(s.canExecute) and not(s.txBuilt))
+pure def alwaysBuyBlockedNeverExecutes(s: CopyGuardExecState): bool =
+  (s.lastSide == Buy and s.verdict == Blocked) implies (not(s.canExecute) and not(s.txBuilt))
+
+pure def alwaysHardSellBlockedNeverExecutes(s: CopyGuardExecState): bool =
+  (s.lastSide == Sell and s.sellBlocked) implies (not(s.canExecute) and not(s.txBuilt))
+
+pure def alwaysSellBlockedImpliesBlocked(s: CopyGuardExecState): bool =
+  s.sellBlocked implies s.verdict == Blocked
 
 pure def alwaysB2bAuditZeroCoinGecko(s: CopyGuardExecState): bool =
   s.b2bAuditCoingeckoCredits == 0
@@ -104,10 +117,13 @@ pure def alwaysCountersNonNegative(s: CopyGuardExecState): bool =
   s.simExecutionCount >= 0
 // ```
 
-// ### Monotonic audit, refusal, and execution counter step law
+// ### Monotonic counter and justified-refusal step laws
 
 // Across every transition, `auditCount`, `blockedRefusalCount`, and `simExecutionCount`
-// are monotonically non-decreasing.
+// are monotonically non-decreasing, and `blockedRefusalCount` only increases when a B2B
+// audit records a `Blocked` verdict, BuyGuard refuses a `Blocked` `Buy`, or ExitGuard
+// refuses a hard-blocked (`sellBlocked == true`) `Sell` (never on an executable `Buy` or
+// a salvageable `Sell`).
 
 // ```quint
 pure def stepMonotonicAuditAndExecCounters(
@@ -117,6 +133,16 @@ pure def stepMonotonicAuditAndExecCounters(
   after.auditCount >= before.auditCount and
   after.blockedRefusalCount >= before.blockedRefusalCount and
   after.simExecutionCount >= before.simExecutionCount
+
+pure def stepRefusalOnlyWhenBlocked(
+  before: CopyGuardExecState,
+  after: CopyGuardExecState,
+): bool =
+  (after.blockedRefusalCount > before.blockedRefusalCount) implies (
+    (after.auditCount > before.auditCount and after.verdict == Blocked) or
+    (after.lastSide == Buy and after.verdict == Blocked) or
+    (after.lastSide == Sell and after.sellBlocked)
+  )
 // ```
 
 // ## Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing
@@ -130,6 +156,7 @@ pure def stepMonotonicAuditAndExecCounters(
 // ```quint
 pure val initial: CopyGuardExecState = {
   verdict: Safe,
+  sellBlocked: false,
   lastSide: Buy,
   lastSettlement: Usdc,
   platformFeeBps: 0,
@@ -170,17 +197,21 @@ pure def configureExecutionFee(
 pure def canRecordB2bAudit(
   s: CopyGuardExecState,
   verdict: ExecVerdict,
+  sellBlocked: bool,
   cgCreditsUsed: int,
 ): bool =
-  cgCreditsUsed == 0
+  cgCreditsUsed == 0 and
+  (sellBlocked implies verdict == Blocked)
 
 pure def recordB2bAudit(
   s: CopyGuardExecState,
   verdict: ExecVerdict,
+  sellBlocked: bool,
   cgCreditsUsed: int,
 ): CopyGuardExecState = {
   ...s,
   verdict: verdict,
+  sellBlocked: sellBlocked,
   canExecute: verdict != Blocked,
   txBuilt: false,
   auditCount: s.auditCount + 1,
@@ -204,11 +235,12 @@ pure def sometimesB2bAuditRecorded(s: CopyGuardExecState): bool =
 
 // ## Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal
 
-// > As a copy-trader routing swaps through CopyGuard, I want `Safe` and `Caution` swaps
-// > with valid platform fees to prepare executable transactions while `Blocked` swaps
-// > fail closed with no transaction built and an incremented refusal counter.
+// > As a copy-trader routing swaps through CopyGuard, I want non-`Blocked` buys and
+// > salvageable (`not(sellBlocked)`) sells with valid platform fees to prepare executable
+// > transactions while `Blocked` buys and hard-blocked (`sellBlocked == true`) sells fail
+// > closed with no transaction built and an incremented refusal counter.
 
-// ### Preparing a gated swap requires a non-Blocked verdict and valid bounded fee
+// ### Preparing a gated swap enforces BuyGuard on buys, ExitGuard on sells, and valid bounded fee
 
 // ```quint
 pure def canPrepareGatedSwap(
@@ -216,22 +248,26 @@ pure def canPrepareGatedSwap(
   side: TradeSide,
   settlement: SettlementAsset,
   verdict: ExecVerdict,
+  sellBlocked: bool,
   feeBps: int,
   feeAccountMatched: bool,
 ): bool =
-  verdict != Blocked and
-  validPlatformFee(feeBps, feeAccountMatched)
+  ((side == Buy and verdict != Blocked) or (side == Sell and not(sellBlocked))) and
+  validPlatformFee(feeBps, feeAccountMatched) and
+  (sellBlocked implies verdict == Blocked)
 
 pure def prepareGatedSwap(
   s: CopyGuardExecState,
   side: TradeSide,
   settlement: SettlementAsset,
   verdict: ExecVerdict,
+  sellBlocked: bool,
   feeBps: int,
   feeAccountMatched: bool,
 ): CopyGuardExecState = {
   ...s,
   verdict: verdict,
+  sellBlocked: sellBlocked,
   lastSide: side,
   lastSettlement: settlement,
   platformFeeBps: feeBps,
@@ -242,7 +278,7 @@ pure def prepareGatedSwap(
 }
 // ```
 
-// ### Refusing a blocked swap requires a Blocked verdict, disables execution, and increments refusals
+// ### Refusing a blocked swap enforces BuyGuard or ExitGuard refusal, disables execution, and increments refusals
 
 // ```quint
 pure def canRefuseBlockedSwap(
@@ -250,17 +286,21 @@ pure def canRefuseBlockedSwap(
   side: TradeSide,
   settlement: SettlementAsset,
   verdict: ExecVerdict,
+  sellBlocked: bool,
 ): bool =
-  verdict == Blocked
+  ((side == Buy and verdict == Blocked) or (side == Sell and sellBlocked)) and
+  (sellBlocked implies verdict == Blocked)
 
 pure def refuseBlockedSwap(
   s: CopyGuardExecState,
   side: TradeSide,
   settlement: SettlementAsset,
   verdict: ExecVerdict,
+  sellBlocked: bool,
 ): CopyGuardExecState = {
   ...s,
-  verdict: Blocked,
+  verdict: verdict,
+  sellBlocked: sellBlocked,
   lastSide: side,
   lastSettlement: settlement,
   canExecute: false,
@@ -269,7 +309,7 @@ pure def refuseBlockedSwap(
 }
 // ```
 
-// ### Prepared gated swaps, blocked refusals, and Caution SOL sells are reachable
+// ### Prepared gated swaps, blocked refusals, Caution SOL sells, and salvage sells are reachable
 
 // ```quint
 pure def sometimesGatedSwapPrepared(s: CopyGuardExecState): bool =
@@ -290,6 +330,13 @@ pure def sometimesCautionSellSolPrepared(s: CopyGuardExecState): bool =
   s.lastSettlement == Sol and
   s.txBuilt and
   s.platformFeeBps == 50
+
+pure def sometimesSalvageSellOnBuyBlockedPrepared(s: CopyGuardExecState): bool =
+  s.lastSide == Sell and
+  s.verdict == Blocked and
+  not(s.sellBlocked) and
+  s.canExecute and
+  s.txBuilt
 // ```
 
 // ## Domain: Simulation Bounds and Witnesses
@@ -298,14 +345,15 @@ pure def sometimesCautionSellSolPrepared(s: CopyGuardExecState): bool =
 
 // Simulation domains live only in `<param>Values` and deterministic `eval_witness_*`
 // paths, covering valid and out-of-range platform fees, matched and unmatched fee
-// accounts, zero and non-zero CoinGecko credit inputs, and all verdict, side, and
-// settlement combinations so every guard branch passes in some state and refuses in
-// another.
+// accounts, zero and non-zero CoinGecko credit inputs, hard sell-block flags, and all
+// verdict, side, and settlement combinations so every guard branch passes in some state
+// and refuses in another.
 
 // ```quint
 pure val feeBpsValues = Set(-1, 0, 35, 40, 50, 100, 101)
 pure val feeAccountMatchedValues = Set(false, true)
-pure val verdictValues = Set(Safe, Caution, Blocked)
+pure val verdictValues = Set(Safe, Caution, Unmeasured, Blocked)
+pure val sellBlockedValues = Set(false, true)
 pure val cgCreditsUsedValues = Set(-1, 0, 1, 5)
 pure val sideValues = Set(Buy, Sell)
 pure val settlementValues = Set(Usdc, Sol)
@@ -316,23 +364,28 @@ pure val settlementValues = Set(Usdc, Sol)
  
 
                                                    
-                              
-                                 
+                                     
+                                        
  
 
                                                     
                                       
-                                                  
+                                                         
  
 
                                                      
-                                 
-                                            
+                                        
+                                                   
  
 
                                                          
-                                 
-                                                     
+                                        
+                                                            
+ 
+
+                                                                  
+                                        
+                                                            
  
 // ```
 

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type {
+  ApiEpistemicVerdict,
   CopyGuardVerdict,
   DataOrigin,
   MarketRegime,
@@ -8,7 +9,7 @@ import type {
   WalletTier,
 } from "@/lib/types";
 
-export type PillTone = "good" | "warn" | "bad" | "neutral" | "cyan";
+export type PillTone = "good" | "warn" | "bad" | "neutral" | "cyan" | "slate";
 
 const TONE_CLASS: Record<PillTone, string> = {
   good: "pill pill-good",
@@ -16,6 +17,7 @@ const TONE_CLASS: Record<PillTone, string> = {
   bad: "pill pill-bad",
   neutral: "pill pill-neutral",
   cyan: "pill pill-cyan",
+  slate: "pill pill-slate",
 };
 
 export function Pill({
@@ -93,8 +95,69 @@ export function TierBadge({ tier }: { tier: WalletTier }) {
 
 export function CopyGuardBadge({ verdict }: { verdict: CopyGuardVerdict }) {
   const tone: PillTone =
-    verdict === "SAFE" ? "good" : verdict === "CAUTION" ? "warn" : "bad";
+    verdict === "SAFE"
+      ? "good"
+      : verdict === "CAUTION"
+        ? "warn"
+        : verdict === "UNMEASURED"
+          ? "slate"
+          : "bad";
   return <Pill tone={tone}>CopyGuard {verdict}</Pill>;
+}
+
+const EPISTEMIC_VERDICT_META: Record<
+  ApiEpistemicVerdict,
+  { readonly label: string; readonly tone: PillTone; readonly title: string }
+> = {
+  ACTIVE_VERIFIED: {
+    label: "Active Verified",
+    tone: "good",
+    title:
+      "Cleared 14d currency, >=65% DEX ledger coverage, RPC held-bag MTM, concentration, and anti-bot gates.",
+  },
+  PARTIAL_OFF_DEX: {
+    label: "Partial Off-DEX",
+    tone: "cyan",
+    title:
+      "Transfer-blind off-DEX inventory present (<65% ledger coverage); held-bag basis partially unobservable.",
+  },
+  UNMEASURED: {
+    label: "Unmeasured",
+    tone: "slate",
+    title:
+      "Insufficient live 14d sample or unmeasured RPC held-bag MTM — never promoted as verified edge.",
+  },
+  BOT_OR_ARB: {
+    label: "Bot / Arb",
+    tone: "warn",
+    title:
+      "Flagged as market maker, atomic arb, MEV, or hyper-frequency bot — excluded from human quorum.",
+  },
+  FAIL: {
+    label: "Fail",
+    tone: "bad",
+    title:
+      "Failed realized edge, concentration, drawdown, or currency gates.",
+  },
+};
+
+export function EpistemicVerdictBadge({
+  verdict,
+}: {
+  verdict?: ApiEpistemicVerdict | null;
+}) {
+  if (!verdict) {
+    return null;
+  }
+  const meta = EPISTEMIC_VERDICT_META[verdict];
+  if (!meta) {
+    return <Pill tone="slate">{String(verdict)}</Pill>;
+  }
+  return (
+    <span title={meta.title}>
+      <Pill tone={meta.tone}>{meta.label}</Pill>
+    </span>
+  );
 }
 
 export function RegimeBadge({ regime }: { regime: MarketRegime }) {

@@ -1520,6 +1520,8 @@ export class CoinGeckoClient extends Context.Service<CoinGeckoClient, CoinGeckoC
               }),
             );
           }
+          let normalizedFromSec: number | null = null;
+          let normalizedToSec: number | null = null;
           if (opts.from !== undefined && opts.to !== undefined) {
             const fromSec = parseTimestampSec(opts.from);
             const toSec = parseTimestampSec(opts.to);
@@ -1539,6 +1541,8 @@ export class CoinGeckoClient extends Context.Service<CoinGeckoClient, CoinGeckoC
                 }),
               );
             }
+            normalizedFromSec = fromSec;
+            normalizedToSec = toSec;
           }
 
           const params = new URLSearchParams();
@@ -1546,9 +1550,9 @@ export class CoinGeckoClient extends Context.Service<CoinGeckoClient, CoinGeckoC
             const validToken = yield* validateSolanaAddressParam(opts.token, "token");
             params.set("token", validToken);
           }
-          if (opts.from !== undefined && opts.to !== undefined) {
-            params.set("from", opts.from);
-            params.set("to", opts.to);
+          if (normalizedFromSec !== null && normalizedToSec !== null) {
+            params.set("from", String(normalizedFromSec));
+            params.set("to", String(normalizedToSec));
           }
           if (opts.includeAnomalous !== undefined) {
             params.set("include_anomalous", opts.includeAnomalous ? "true" : "false");

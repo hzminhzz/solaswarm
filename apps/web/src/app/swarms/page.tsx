@@ -345,8 +345,19 @@ export default function SwarmsPage() {
                         tokenMint={swarm.tokenMint}
                         symbol={swarm.symbol}
                         priceUsd={swarm.currentPriceUsd}
-                        label={`Buy ${swarm.symbol}`}
-                        variant="primary"
+                        label={
+                          swarm.copyGuardVerdict === "BLOCKED"
+                            ? "Inspect block"
+                            : swarm.copyGuardVerdict === "UNMEASURED"
+                              ? "Inspect / quote"
+                              : `Buy ${swarm.symbol}`
+                        }
+                        variant={
+                          swarm.copyGuardVerdict === "BLOCKED" ||
+                          swarm.copyGuardVerdict === "UNMEASURED"
+                            ? "inline"
+                            : "primary"
+                        }
                       />
                       <Link
                         href={`/token?mint=${encodeURIComponent(swarm.tokenMint)}`}

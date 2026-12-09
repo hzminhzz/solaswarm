@@ -908,6 +908,12 @@ select {
   color: var(--ink-muted);
 }
 
+.pill-slate {
+  background-color: rgba(141, 154, 171, 0.12);
+  border-color: rgba(141, 154, 171, 0.34);
+  color: #B8C4D4;
+}
+
 /* Quiet inline data-origin indicator (replaces loud LIVE / SEED pills) */
 .origin-tag {
   display: inline-flex;

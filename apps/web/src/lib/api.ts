@@ -1,4 +1,5 @@
 import type {
+  ApiEpistemicVerdict,
   CohortMatrixResponse,
   CohortWindowKey,
   CopyGuardAuditRequest,
@@ -12,6 +13,7 @@ import type {
   IntelligenceStateResponse,
   LeaderboardResponse,
   OverviewResponse,
+  PitCrucibleResponse,
   PortfolioResponse,
   ProofWallResponse,
   RwasResponse,
@@ -100,11 +102,13 @@ export function fetchOverview(): Promise<OverviewResponse> {
 
 export function fetchLeaderboard(opts?: {
   tier?: string;
+  verdict?: ApiEpistemicVerdict | "ALL";
   sort?: string;
   includeRejected?: boolean;
 }): Promise<LeaderboardResponse> {
   const params = new URLSearchParams();
   if (opts?.tier) params.set("tier", opts.tier);
+  if (opts?.verdict && opts.verdict !== "ALL") params.set("verdict", opts.verdict);
   if (opts?.sort) params.set("sort", opts.sort);
   if (opts?.includeRejected !== undefined) {
     params.set("includeRejected", opts.includeRejected ? "true" : "false");
@@ -114,6 +118,10 @@ export function fetchLeaderboard(opts?: {
     qs ? `/v1/leaderboard?${qs}` : "/v1/leaderboard",
     { method: "GET" },
   );
+}
+
+export function fetchResearchCrucible(): Promise<PitCrucibleResponse> {
+  return requestJson<PitCrucibleResponse>("/v1/research/crucible", { method: "GET" });
 }
 
 export function fetchSwarms(): Promise<SwarmsResponse> {
@@ -297,6 +305,29 @@ export function formatMultiplier(val: number | null | undefined): string {
     return "—";
   }
   return `${Number(val.toFixed(4))}x`;
+}
+
+export function formatProfitFactor(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) {
+    return "—";
+  }
+  return `${val.toFixed(2)}x`;
+}
+
+export function formatTradesPerDay(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) {
+    return "—";
+  }
+  return `${val.toFixed(1)}/d`;
+}
+
+export function formatBpsAsPct(bps: number | null | undefined, signed = false): string {
+  if (bps === null || bps === undefined || !Number.isFinite(bps)) {
+    return "—";
+  }
+  const pct = bps / 100;
+  const prefix = signed && pct > 0 ? "+" : "";
+  return `${prefix}${pct.toFixed(1)}%`;
 }
 
 export function sanitizeReasonText(text: string): string {

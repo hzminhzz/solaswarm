@@ -4,17 +4,25 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, type FormEvent } from "react";
 import { ActivityHeatmap } from "@/components/ActivityHeatmap";
-import { DirectionBadge, Pill, TierBadge } from "@/components/Badges";
+import {
+  DirectionBadge,
+  EpistemicVerdictBadge,
+  Pill,
+  TierBadge,
+} from "@/components/Badges";
 import { EquityCurveChart } from "@/components/EquityCurveChart";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
 import {
   fetchDiagnostic,
   fetchOverview,
+  formatBpsAsPct,
   formatCompactUsd,
   formatDurationSec,
   formatPct,
+  formatProfitFactor,
   formatRelativeTime,
   formatSignedUsd,
+  formatTradesPerDay,
   shortAddress,
   solscanAccountUrl,
   solscanTxUrl,
@@ -30,16 +38,16 @@ type HistorySubTab = "recent" | "wins" | "losses";
 
 const FALLBACK_PRESETS: OverviewResponse["diagnosticPresets"] = [
   {
-    address: "4EtAJ1p8RjqccEVhEhaYnEgQ6kA4JHR8oYqyLFwARUj6",
+    address: "3AWDTDGZiW8joyfA52LKL7GUWLoKBCBUBLUE5JoWgBCu",
     label: "Tier A Alpha Human",
-    note: "Proven TRUMP trader (81 decided tokens, PF 15.28x)",
+    note: "Proven TRUMP trader with live spot holdings",
     tier: "A",
-    realizedPnlUsd: 44_925_439.05,
+    realizedPnlUsd: 30_942_493.32,
   },
   {
     address: "EZopeJNmE6WQSnfRyQaxJ29psZP1KBv2WWqQzNbPZnTr",
     label: "Tier A Conviction Swing",
-    note: "Proven Fartcoin swing trader (70% WR, hold 30m)",
+    note: "Fartcoin swing trader (live diagnostic sample)",
     tier: "A",
     realizedPnlUsd: 7_947_661.54,
   },
@@ -122,6 +130,16 @@ function verdictMeta(verdict: DiagnosticResponse["verdict"]): {
     case "SMALL_SAMPLE":
       return { label: "Small sample", tone: "warn" };
   }
+}
+
+function resolveArchetypeLabel(
+  archetype: DiagnosticResponse["score"]["leakArchetype"],
+  apiLabel: string,
+): string {
+  if (archetype === "below_pnl_floor") {
+    return "Below $5K Floor";
+  }
+  return apiLabel;
 }
 
 function tokenStatusMeta(status: "WIN" | "LOSS" | "OPEN" | "FLAT"): {
@@ -274,7 +292,7 @@ function DiagnoseClient() {
   const vMeta = data ? verdictMeta(data.verdict) : null;
   const xIntentUrl = data
     ? `https://x.com/intent/tweet?text=${encodeURIComponent(
-        `Diagnosed Solana wallet ${shortAddress(data.walletAddress, 6, 4)} on @SolaSwarm: Tier ${data.score.tier} (${vMeta?.label ?? data.verdict}) | Realized PnL ${formatSignedUsd(data.score.realizedPnlUsd)} | WR ${formatPct(data.score.winRate * 100)} | PF ${data.score.profitFactor.toFixed(2)}x`,
+        `Diagnosed Solana wallet ${shortAddress(data.walletAddress, 6, 4)} on @SolaSwarm: ${data.score.epistemicVerdict ?? `Tier ${data.score.tier}`} (${vMeta?.label ?? data.verdict}) | Realized PnL ${formatSignedUsd(data.score.realizedPnlUsd)} | WR ${formatPct(data.score.winRate * 100)} | PF ${formatProfitFactor(data.score.profitFactor)}`,
       )}`
     : null;
 
@@ -423,11 +441,14 @@ function DiagnoseClient() {
                   <span className="title-lg mono">
                     {shortAddress(data.walletAddress, 6, 6)}
                   </span>
+                  <EpistemicVerdictBadge verdict={data.score.epistemicVerdict} />
                   <TierBadge tier={data.score.tier} />
                   {vMeta ? <Pill tone={vMeta.tone}>{vMeta.label}</Pill> : null}
                 </div>
                 <div className="meta-strip">
-                  <span>{data.archetypeLabel}</span>
+                  <span>
+                    {resolveArchetypeLabel(data.score.leakArchetype, data.archetypeLabel)}
+                  </span>
                   <span>
                     Diagnosed {formatRelativeTime(data.diagnosedAt)}
                     {data.cached ? " (cached)" : ""}
@@ -484,6 +505,122 @@ function DiagnoseClient() {
               </div>
             </div>
 
+            {/* Epistemic Ledger Audit Strip */}
+            <div className="stat-strip">
+              <div className="stat-cell">
+                <div className="kpi-label">Ledger coverage</div>
+                <div
+                  className={`stat-value mono num ${
+                    data.score.ledgerCoverageBps == null ||
+                    !Number.isFinite(data.score.ledgerCoverageBps)
+                      ? "text-muted"
+                      : data.score.ledgerCoverageBps >= 7500
+                        ? "text-long"
+                        : "text-amber"
+                  }`}
+                >
+                  {formatBpsAsPct(data.score.ledgerCoverageBps)}
+                </div>
+                <div className="kpi-sub">
+                  {data.score.epistemicVerdict === "PARTIAL_OFF_DEX" ||
+                  (data.score.ledgerCoverageBps != null &&
+                    Number.isFinite(data.score.ledgerCoverageBps) &&
+                    data.score.ledgerCoverageBps < 7500)
+                    ? "Transfer-blind off-DEX inventory warning"
+                    : "DEX-matched cost basis"}
+                </div>
+              </div>
+              <div className="stat-cell">
+                <div className="kpi-label">Top-1 concentration</div>
+                <div
+                  className={`stat-value mono num ${
+                    data.score.top1ConcentrationBps == null ||
+                    !Number.isFinite(data.score.top1ConcentrationBps)
+                      ? "text-muted"
+                      : data.score.top1ConcentrationBps > 5000
+                        ? "text-short"
+                        : data.score.top1ConcentrationBps > 3500
+                          ? "text-amber"
+                          : "text-long"
+                  }`}
+                >
+                  {formatBpsAsPct(data.score.top1ConcentrationBps)}
+                </div>
+                <div className="kpi-sub">Largest single-token PnL share</div>
+              </div>
+              <div className="stat-cell">
+                <div className="kpi-label">14d closed lots &amp; G2</div>
+                <div className="stat-value mono num">
+                  {data.score.recentClosedLots14d != null &&
+                  Number.isFinite(data.score.recentClosedLots14d)
+                    ? data.score.recentClosedLots14d
+                    : "—"}
+                </div>
+                <div className="kpi-sub">
+                  G2 currency:{" "}
+                  <span
+                    className={`mono ${
+                      data.score.g2CurrencyStatus === "PASS"
+                        ? "text-long"
+                        : data.score.g2CurrencyStatus === "FAIL"
+                          ? "text-short"
+                          : "text-muted"
+                    }`}
+                  >
+                    {data.score.g2CurrencyStatus ?? "UNMEASURED"}
+                  </span>
+                </div>
+              </div>
+              <div className="stat-cell">
+                <div className="kpi-label">RPC held-bag MTM</div>
+                <div
+                  className={`stat-value mono num ${
+                    data.score.heldBagMtmStatus === "VERIFIED"
+                      ? (data.score.heldBagDrawdownBps ?? 0) >= 2500
+                        ? "text-short"
+                        : "text-long"
+                      : "text-muted"
+                  }`}
+                >
+                  {data.score.heldBagMtmStatus === "VERIFIED"
+                    ? formatBpsAsPct(data.score.heldBagDrawdownBps)
+                    : "Unmeasured"}
+                </div>
+                <div className="kpi-sub">
+                  {data.score.heldBagMtmStatus === "VERIFIED"
+                    ? `RPC MTM ${formatSignedUsd(data.score.verifiedHeldUnrealizedPnlUsd)}`
+                    : data.score.unpricedHeldCostUsd && data.score.unpricedHeldCostUsd > 0
+                      ? `Unpriced cost ${formatCompactUsd(data.score.unpricedHeldCostUsd)}`
+                      : "RPC MTM not verified"}
+                </div>
+              </div>
+            </div>
+
+            {data.score.epistemicVerdict === "PARTIAL_OFF_DEX" ||
+            data.score.heldBagMtmStatus === "UNMEASURED" ? (
+              <div className="alert-callout alert-callout-warn" style={{ padding: "10px 14px", gap: 6 }}>
+                {data.score.epistemicVerdict === "PARTIAL_OFF_DEX" ? (
+                  <div>
+                    <strong className="text-amber">Transfer-blind off-DEX inventory detected: </strong>
+                    <span className="text-muted" style={{ fontSize: "var(--text-sm)" }}>
+                      A material share of sold tokens arrived via wallet transfers or CEX withdrawals
+                      rather than observed DEX buys; realized PnL and held-bag drawdown cannot be
+                      verified as pure on-chain DEX alpha.
+                    </span>
+                  </div>
+                ) : null}
+                {data.score.heldBagMtmStatus === "UNMEASURED" ? (
+                  <div>
+                    <strong className="text-amber">RPC held-bag mark-to-market is UNMEASURED: </strong>
+                    <span className="text-muted" style={{ fontSize: "var(--text-sm)" }}>
+                      Open token bags could not be fully mark-to-market priced against Mainnet RPC +
+                      Jupiter; unrealized drawdown may be understated.
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             {/* SolaSwarm Insight Callout */}
             <div className="alert-callout" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="title-lg">{data.insight.headline}</div>
@@ -519,27 +656,39 @@ function DiagnoseClient() {
               >
                 {formatSignedUsd(data.score.realizedPnlUsd)}
               </div>
-              <div className="kpi-sub">
-                Skill score: {data.score.skillScore.toFixed(1)}
+              <div
+                className="kpi-sub"
+                title="Legacy composite score retained only for historical reference"
+              >
+                Legacy score:{" "}
+                {Number.isFinite(data.score.skillScore)
+                  ? data.score.skillScore.toFixed(1)
+                  : "—"}
               </div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Unrealized PnL</div>
               <div
                 className={`kpi-value mono num ${
-                  data.score.unrealizedPnlUsd >= 0 ? "text-long" : "text-short"
+                  (data.score.verifiedHeldUnrealizedPnlUsd ?? data.score.unrealizedPnlUsd) >= 0
+                    ? "text-long"
+                    : "text-short"
                 }`}
               >
-                {formatSignedUsd(data.score.unrealizedPnlUsd)}
+                {formatSignedUsd(
+                  data.score.verifiedHeldUnrealizedPnlUsd ?? data.score.unrealizedPnlUsd,
+                )}
               </div>
               <div className="kpi-sub">
-                Missing tail loss: {formatCompactUsd(data.score.missingTailLossUsd)}
+                {data.score.heldBagMtmStatus === "VERIFIED"
+                  ? "RPC-verified held MTM"
+                  : `Missing tail loss: ${formatCompactUsd(data.score.missingTailLossUsd)}`}
               </div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Skill: WR / record / PF</div>
               <div className="kpi-value mono num text-cyan">
-                {formatPct(data.score.winRate * 100)} · {data.score.profitFactor.toFixed(2)}x
+                {formatPct(data.score.winRate * 100)} · {formatProfitFactor(data.score.profitFactor)}
               </div>
               <div className="kpi-sub">
                 {data.score.winningTokens}W / {data.score.losingTokens}L ({data.score.decidedTokens}{" "}
@@ -549,10 +698,10 @@ function DiagnoseClient() {
             <div className="kpi-card">
               <div className="kpi-label">Execution & hygiene</div>
               <div className="kpi-value mono num">
-                {formatDurationSec(data.score.avgHoldSec)}
+                {formatDurationSec(data.score.measuredHoldSec ?? data.score.avgHoldSec)}
               </div>
               <div className="kpi-sub">
-                {data.score.tradesPerDay.toFixed(1)} trades/d · off-DEX taint{" "}
+                {formatTradesPerDay(data.score.tradesPerDay)} · off-DEX taint{" "}
                 {formatPct(data.score.offDexTaintPct * 100)}
               </div>
             </div>
@@ -565,7 +714,8 @@ function DiagnoseClient() {
               <div className="card-header" style={{ marginBottom: 0 }}>
                 <h2 className="card-title">Expectancy per decided token</h2>
                 <Pill tone={data.expectancy.expectancyUsd >= 0 ? "good" : "bad"}>
-                  {data.expectancy.payoffRatio !== null
+                  {data.expectancy.payoffRatio !== null &&
+                  Number.isFinite(data.expectancy.payoffRatio)
                     ? `${data.expectancy.payoffRatio.toFixed(2)}x payoff`
                     : "Payoff —"}
                 </Pill>
@@ -587,7 +737,9 @@ function DiagnoseClient() {
                 <div className="stat-cell">
                   <div className="kpi-label">Avg loss</div>
                   <div className="stat-value text-short">
-                    {formatSignedUsd(data.expectancy.avgLossUsd)}
+                    {Math.abs(data.expectancy.avgLossUsd) > 0
+                      ? formatSignedUsd(-Math.abs(data.expectancy.avgLossUsd))
+                      : "$0.00"}
                   </div>
                 </div>
               </div>
@@ -731,9 +883,11 @@ function DiagnoseClient() {
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div className="card-header" style={{ marginBottom: 0 }}>
                 <div>
-                  <h2 className="card-title">Edge scorecard: you vs proven Tier A/B cohort</h2>
+                  <h2 className="card-title">Edge scorecard: you vs ACTIVE_VERIFIED cohort</h2>
                   <p className="caption" style={{ margin: "2px 0 0" }}>
-                    Benchmarked against {data.peerComparison.cohortSize} proven Solana human wallets
+                    {data.peerComparison.cohortSize > 0
+                      ? `Benchmarked against ${data.peerComparison.cohortSize} active verified Solana human wallets`
+                      : "0 wallets currently clear ACTIVE_VERIFIED gates — peer cohort medians unmeasured"}
                   </p>
                 </div>
               </div>
@@ -744,92 +898,131 @@ function DiagnoseClient() {
                     <tr>
                       <th>Metric</th>
                       <th className="num">This wallet</th>
-                      <th className="num">Proven cohort median</th>
+                      <th className="num">Verified cohort median</th>
                       <th className="num">Edge</th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr>
-                      <td>Win rate</td>
-                      <td className="mono num">{formatPct(data.score.winRate * 100)}</td>
-                      <td className="mono num text-muted">
-                        {formatPct(data.peerComparison.cohortMedianWinRate * 100)}
-                      </td>
-                      <td
-                        className={`mono num ${
-                          data.score.winRate >= data.peerComparison.cohortMedianWinRate
-                            ? "text-long"
-                            : "text-short"
-                        }`}
-                      >
-                        {formatPct(
-                          (data.score.winRate - data.peerComparison.cohortMedianWinRate) * 100,
-                          true,
-                        )}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td>Profit factor</td>
-                      <td className="mono num">{data.score.profitFactor.toFixed(2)}x</td>
-                      <td className="mono num text-muted">
-                        {data.peerComparison.cohortMedianProfitFactor.toFixed(2)}x
-                      </td>
-                      <td
-                        className={`mono num ${
-                          data.score.profitFactor >= data.peerComparison.cohortMedianProfitFactor
-                            ? "text-long"
-                            : "text-short"
-                        }`}
-                      >
-                        {data.score.profitFactor >= data.peerComparison.cohortMedianProfitFactor
-                          ? "+"
-                          : ""}
-                        {(
-                          data.score.profitFactor - data.peerComparison.cohortMedianProfitFactor
-                        ).toFixed(2)}
-                        x
-                      </td>
-                    </tr>
-                    <tr>
-                      <td>Realized PnL</td>
-                      <td
-                        className={`mono num ${
-                          data.score.realizedPnlUsd >= 0 ? "text-long" : "text-short"
-                        }`}
-                      >
-                        {formatSignedUsd(data.score.realizedPnlUsd)}
-                      </td>
-                      <td className="mono num text-muted">
-                        {formatSignedUsd(data.peerComparison.cohortMedianRealizedPnlUsd)}
-                      </td>
-                      <td
-                        className={`mono num ${
-                          data.score.realizedPnlUsd >=
-                          data.peerComparison.cohortMedianRealizedPnlUsd
-                            ? "text-long"
-                            : "text-short"
-                        }`}
-                      >
-                        {data.score.realizedPnlUsd >=
-                        data.peerComparison.cohortMedianRealizedPnlUsd
-                          ? "Above median"
-                          : "Below median"}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td>Avg hold time</td>
-                      <td className="mono num">{formatDurationSec(data.score.avgHoldSec)}</td>
-                      <td className="mono num text-muted">
-                        {formatDurationSec(data.peerComparison.cohortMedianHoldSec)}
-                      </td>
-                      <td
-                        className={`mono num ${
-                          data.score.avgHoldSec >= 300 ? "text-long" : "text-short"
-                        }`}
-                      >
-                        {data.score.avgHoldSec >= 300 ? "Human cadence" : "Sub-5m bot risk"}
-                      </td>
-                    </tr>
+                    {(() => {
+                      const hasPeerCohort = data.peerComparison.cohortSize > 0;
+                      const peerPf =
+                        hasPeerCohort &&
+                        data.peerComparison.cohortMedianProfitFactor !== null &&
+                        Number.isFinite(data.peerComparison.cohortMedianProfitFactor)
+                          ? data.peerComparison.cohortMedianProfitFactor
+                          : null;
+                      const walletPf =
+                        data.score.profitFactor !== null &&
+                        Number.isFinite(data.score.profitFactor)
+                          ? data.score.profitFactor
+                          : null;
+                      const holdSec = data.score.measuredHoldSec ?? data.score.avgHoldSec;
+                      return (
+                        <>
+                          <tr>
+                            <td>Win rate</td>
+                            <td className="mono num">{formatPct(data.score.winRate * 100)}</td>
+                            <td className="mono num text-muted">
+                              {hasPeerCohort
+                                ? formatPct(data.peerComparison.cohortMedianWinRate * 100)
+                                : "—"}
+                            </td>
+                            <td
+                              className={`mono num ${
+                                !hasPeerCohort
+                                  ? "text-muted"
+                                  : data.score.winRate >= data.peerComparison.cohortMedianWinRate
+                                    ? "text-long"
+                                    : "text-short"
+                              }`}
+                            >
+                              {hasPeerCohort
+                                ? formatPct(
+                                    (data.score.winRate -
+                                      data.peerComparison.cohortMedianWinRate) *
+                                      100,
+                                    true,
+                                  )
+                                : "Awaiting cohort"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>Profit factor</td>
+                            <td className="mono num">{formatProfitFactor(walletPf)}</td>
+                            <td className="mono num text-muted">
+                              {formatProfitFactor(peerPf)}
+                            </td>
+                            <td
+                              className={`mono num ${
+                                walletPf === null || peerPf === null
+                                  ? "text-muted"
+                                  : walletPf >= peerPf
+                                    ? "text-long"
+                                    : "text-short"
+                              }`}
+                            >
+                              {walletPf !== null && peerPf !== null
+                                ? `${walletPf >= peerPf ? "+" : ""}${(walletPf - peerPf).toFixed(2)}x`
+                                : hasPeerCohort
+                                  ? "—"
+                                  : "Awaiting cohort"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>Realized PnL</td>
+                            <td
+                              className={`mono num ${
+                                data.score.realizedPnlUsd >= 0 ? "text-long" : "text-short"
+                              }`}
+                            >
+                              {formatSignedUsd(data.score.realizedPnlUsd)}
+                            </td>
+                            <td className="mono num text-muted">
+                              {hasPeerCohort
+                                ? formatSignedUsd(data.peerComparison.cohortMedianRealizedPnlUsd)
+                                : "—"}
+                            </td>
+                            <td
+                              className={`mono num ${
+                                !hasPeerCohort
+                                  ? "text-muted"
+                                  : data.score.realizedPnlUsd >=
+                                      data.peerComparison.cohortMedianRealizedPnlUsd
+                                    ? "text-long"
+                                    : "text-short"
+                              }`}
+                            >
+                              {!hasPeerCohort
+                                ? "Awaiting cohort"
+                                : data.score.realizedPnlUsd >=
+                                    data.peerComparison.cohortMedianRealizedPnlUsd
+                                  ? "Above median"
+                                  : "Below median"}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td>Avg hold time</td>
+                            <td className="mono num">{formatDurationSec(holdSec)}</td>
+                            <td className="mono num text-muted">
+                              {hasPeerCohort
+                                ? formatDurationSec(data.peerComparison.cohortMedianHoldSec)
+                                : "—"}
+                            </td>
+                            {holdSec === null || !Number.isFinite(holdSec) ? (
+                              <td className="mono num text-muted">Unmeasured</td>
+                            ) : (
+                              <td
+                                className={`mono num ${
+                                  holdSec >= 300 ? "text-long" : "text-short"
+                                }`}
+                              >
+                                {holdSec >= 300 ? "Human cadence" : "Sub-5m bot risk"}
+                              </td>
+                            )}
+                          </tr>
+                        </>
+                      );
+                    })()}
                   </tbody>
                 </table>
               </div>
@@ -908,6 +1101,8 @@ function DiagnoseClient() {
                           <td>
                             {row.assetClass === "rwa" ? (
                               <span className="text-cyan">RWA</span>
+                            ) : row.assetClass === "stable" ? (
+                              <span className="text-muted">Stable</span>
                             ) : (
                               <span className="text-muted">Crypto</span>
                             )}

@@ -1,39 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatSignedUsd } from "@/lib/api";
 
 export interface EquityCurvePoint {
   readonly label: string;
   readonly cumulativePnlUsd: number;
   readonly drawdownUsd: number;
-}
-
-type SliceRange = "30D" | "90D" | "ALL";
-
-const SLICE_OPTIONS: ReadonlyArray<SliceRange> = ["30D", "90D", "ALL"];
-
-const SLICE_LABELS: Record<SliceRange, string> = {
-  "30D": "30d",
-  "90D": "90d",
-  ALL: "All",
-};
-
-function slicePoints(
-  points: ReadonlyArray<EquityCurvePoint>,
-  range: SliceRange,
-): ReadonlyArray<EquityCurvePoint> {
-  if (range === "ALL" || points.length === 0) {
-    return points;
-  }
-  const targetCount =
-    range === "30D"
-      ? Math.max(10, Math.ceil(points.length * 0.3))
-      : Math.max(20, Math.ceil(points.length * 0.65));
-  if (targetCount >= points.length) {
-    return points;
-  }
-  return points.slice(points.length - targetCount);
 }
 
 export function EquityCurveChart({
@@ -43,18 +16,14 @@ export function EquityCurveChart({
   points: ReadonlyArray<EquityCurvePoint>;
   height?: number;
 }) {
-  const [range, setRange] = useState<SliceRange>("ALL");
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
 
-  const visiblePoints = useMemo(
-    () => slicePoints(points, range),
-    [points, range],
-  );
+  const visiblePoints = points;
 
   useEffect(() => {
     setHoverIdx(null);
-  }, [range, points]);
+  }, [points]);
 
   if (points.length === 0) {
     return (
@@ -230,7 +199,7 @@ export function EquityCurveChart({
         }}
       >
         <span className="mono caption">
-          {visiblePoints.length} of {points.length} obs ·{" "}
+          {visiblePoints.length} decided token{visiblePoints.length === 1 ? "" : "s"} ·{" "}
           {activePoint ? (
             <>
               {activePoint.label}:{" "}
@@ -251,24 +220,6 @@ export function EquityCurveChart({
             </>
           )}
         </span>
-
-        <div
-          role="group"
-          aria-label="Equity curve horizon"
-          style={{ display: "flex", gap: 4 }}
-        >
-          {SLICE_OPTIONS.map((opt) => (
-            <button
-              key={opt}
-              type="button"
-              className={range === opt ? "tab-btn tab-btn-active" : "tab-btn"}
-              aria-pressed={range === opt}
-              onClick={() => setRange(opt)}
-            >
-              {SLICE_LABELS[opt]}
-            </button>
-          ))}
-        </div>
       </div>
 
       <div style={{ width: "100%", overflowX: "auto" }}>
@@ -386,7 +337,7 @@ export function EquityCurveChart({
                 strokeWidth={1}
                 strokeDasharray="3 3"
               />
-              {activePoint.drawdownUsd > 0 ? (
+              {activePoint.drawdownUsd < 0 ? (
                 <circle
                   cx={activeCoord.x}
                   cy={activeCoord.ddY}
@@ -441,7 +392,7 @@ export function EquityCurveChart({
                 x={tooltipX + 10}
                 y={tooltipY + 49}
                 fill={
-                  activePoint.drawdownUsd > 0
+                  activePoint.drawdownUsd < 0
                     ? "var(--short)"
                     : "var(--ink-muted)"
                 }
@@ -449,7 +400,7 @@ export function EquityCurveChart({
                 fontFamily="var(--font-mono)"
               >
                 DD:{" "}
-                {activePoint.drawdownUsd > 0
+                {activePoint.drawdownUsd < 0
                   ? formatSignedUsd(-Math.abs(activePoint.drawdownUsd))
                   : "$0"}
               </text>

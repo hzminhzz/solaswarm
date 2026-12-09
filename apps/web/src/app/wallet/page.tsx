@@ -3,16 +3,24 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState, type FormEvent } from "react";
-import { DirectionBadge, Pill, TierBadge } from "@/components/Badges";
+import {
+  DirectionBadge,
+  EpistemicVerdictBadge,
+  Pill,
+  TierBadge,
+} from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
 import {
   fetchWalletProfile,
   formatBps,
+  formatBpsAsPct,
   formatCompactUsd,
   formatDurationSec,
   formatPct,
+  formatProfitFactor,
   formatRelativeTime,
   formatSignedUsd,
+  formatTradesPerDay,
   formatUsd,
   shortAddress,
   solscanAccountUrl,
@@ -24,7 +32,7 @@ const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 const QUICK_WALLETS: ReadonlyArray<{ readonly address: string; readonly label: string }> = [
   {
-    address: "4EtAJ1p8RjqccEVhEhaYnEgQ6kA4JHR8oYqyLFwARUj6",
+    address: "3AWDTDGZiW8joyfA52LKL7GUWLoKBCBUBLUE5JoWgBCu",
     label: "Tier A Alpha Human",
   },
   {
@@ -206,6 +214,7 @@ function WalletProfileClient() {
               {data.walletAddress}
             </h1>
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <EpistemicVerdictBadge verdict={score.epistemicVerdict} />
               <TierBadge tier={score.tier} />
               <Pill tone={score.proven ? "good" : "bad"}>
                 {score.proven ? "Proven cohort" : "Rejected from swarms"}
@@ -214,11 +223,35 @@ function WalletProfileClient() {
             </div>
             <div className="meta-strip">
               {score.label ? <span className="text-amber">{score.label}</span> : null}
-              <span>
-                Skill score <span className="mono text-cyan">{score.skillScore.toFixed(1)}</span>
+              <span title="Legacy composite score retained for reference">
+                Legacy score{" "}
+                <span className="mono text-cyan">
+                  {Number.isFinite(score.skillScore) ? score.skillScore.toFixed(1) : "—"}
+                </span>
               </span>
               <span>
-                Archetype: <span className="mono">{score.leakArchetype.replace(/_/g, " ")}</span>
+                Coverage:{" "}
+                <span className="mono">{formatBpsAsPct(score.ledgerCoverageBps)}</span>
+              </span>
+              <span>
+                Top-1 conc.:{" "}
+                <span className="mono">{formatBpsAsPct(score.top1ConcentrationBps)}</span>
+              </span>
+              <span>
+                14d lots:{" "}
+                <span className="mono">
+                  {score.recentClosedLots14d != null && Number.isFinite(score.recentClosedLots14d)
+                    ? score.recentClosedLots14d
+                    : "—"}
+                </span>
+              </span>
+              <span>
+                Archetype:{" "}
+                <span className="mono">
+                  {score.leakArchetype === "below_pnl_floor"
+                    ? "Below $5K Floor"
+                    : score.leakArchetype.replace(/_/g, " ")}
+                </span>
               </span>
               <a
                 href={solscanAccountUrl(data.walletAddress)}
@@ -248,10 +281,12 @@ function WalletProfileClient() {
         <div className="alert-callout" style={{ padding: "10px 14px" }}>
           {score.proven ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <strong className="text-long">Verified human smart-money eligible</strong>
+              <strong className="text-long">ACTIVE_VERIFIED human smart-money eligible</strong>
               <span className="caption">
-                Cleared all SolaSwarm Dafny wallet gates (decided tokens ≥ 15, realized PnL ≥ $5k,
-                PF ≥ 1.25x, hold ≥ 5m, anomalous ≤ 10%, zero bot/MM flags).
+                Cleared all Phase B epistemic gates (decided tokens ≥ 15, realized PnL ≥ $5k,
+                PF ≥ 1.25x, ≥65% DEX ledger coverage, 14d closed-lot G2 currency, top-1
+                concentration cap, RPC-verified held-bag MTM drawdown, hold ≥ 5m, anomalous ≤ 10%,
+                zero bot/MM flags).
               </span>
             </div>
           ) : (
@@ -286,12 +321,16 @@ function WalletProfileClient() {
             {formatSignedUsd(score.realizedPnlUsd)}
           </div>
           <div className="kpi-sub">
-            Unrealized: {formatSignedUsd(score.unrealizedPnlUsd)}
+            {score.heldBagMtmStatus === "VERIFIED"
+              ? `RPC MTM: ${formatSignedUsd(score.verifiedHeldUnrealizedPnlUsd)}`
+              : `Unrealized: ${formatSignedUsd(score.unrealizedPnlUsd)} (RPC MTM unmeasured)`}
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Profit factor</div>
-          <div className="kpi-value mono num text-cyan">{score.profitFactor.toFixed(2)}x</div>
+          <div className="kpi-value mono num text-cyan">
+            {formatProfitFactor(score.profitFactor)}
+          </div>
           <div className="kpi-sub">
             {score.decidedTokens} decided ({score.winningTokens}W / {score.losingTokens}L)
           </div>
@@ -300,14 +339,19 @@ function WalletProfileClient() {
           <div className="kpi-label">Win rate / Wilson 95% LB</div>
           <div className="kpi-value mono num">{formatPct(score.winRate * 100)}</div>
           <div className="kpi-sub">
-            Wilson LB: {formatPct(score.wilsonLowerBound * 100)}
+            Wilson LB: {formatPct(score.wilsonLowerBound * 100)} · RPC MTM{" "}
+            {score.heldBagMtmStatus === "VERIFIED"
+              ? `DD ${formatBpsAsPct(score.heldBagDrawdownBps)}`
+              : "unmeasured"}
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Hold time & anomalous flow</div>
-          <div className="kpi-value mono num">{formatDurationSec(score.avgHoldSec)}</div>
+          <div className="kpi-value mono num">
+            {formatDurationSec(score.measuredHoldSec ?? score.avgHoldSec)}
+          </div>
           <div className="kpi-sub">
-            Anomalous: {formatBps(score.anomalousBps)} · {score.tradesPerDay.toFixed(1)} trades/d
+            Anomalous: {formatBps(score.anomalousBps)} · {formatTradesPerDay(score.tradesPerDay)}
           </div>
         </div>
       </section>

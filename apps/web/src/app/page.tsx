@@ -7,6 +7,7 @@ import {
   ConvictionDot,
   CopyGuardBadge,
   DirectionBadge,
+  EpistemicVerdictBadge,
   OriginBadge,
   PhaseBadge,
   TierBadge,
@@ -20,6 +21,7 @@ import {
   formatCompactUsd,
   formatDurationSec,
   formatPct,
+  formatProfitFactor,
   formatRelativeTime,
   formatSignedUsd,
   formatUsd,
@@ -369,7 +371,12 @@ export default function OverviewPage() {
                             tokenMint={swarm.tokenMint}
                             symbol={swarm.symbol}
                             priceUsd={swarm.currentPriceUsd}
-                            label={swarm.copyGuardVerdict === "BLOCKED" ? "Inspect" : "Buy"}
+                            label={
+                              swarm.copyGuardVerdict === "BLOCKED" ||
+                              swarm.copyGuardVerdict === "UNMEASURED"
+                                ? "Inspect"
+                                : "Buy"
+                            }
                             variant="inline"
                           />
                         </td>
@@ -386,9 +393,9 @@ export default function OverviewPage() {
         <div className="card" style={{ gap: 12 }}>
           <div className="card-header">
             <div>
-              <h2 className="card-title">Top proven Solana wallets</h2>
+              <h2 className="card-title">Top active verified Solana wallets</h2>
               <p className="card-subtitle">
-                Human Tier A/B wallets with positive realized PnL &amp; PF ≥ 1.25x
+                Human wallets clearing 14d currency, ≥65% ledger coverage &amp; RPC held-bag MTM
               </p>
             </div>
             <Link href="/leaderboard" className="text-link">
@@ -397,14 +404,32 @@ export default function OverviewPage() {
           </div>
 
           {topWallets.length === 0 ? (
-            <div className="empty-state">No proven wallets loaded yet.</div>
+            <div className="empty-state" style={{ gap: 8 }}>
+              <div style={{ fontWeight: 600, color: "var(--ink)" }}>
+                0 wallets currently clear every ACTIVE_VERIFIED gate
+              </div>
+              <p className="text-muted" style={{ margin: 0, maxWidth: 460 }}>
+                Cold-start epistemic honesty: transfer-blind or stale wallets stay in{" "}
+                <span className="mono">PARTIAL_OFF_DEX</span> or{" "}
+                <span className="mono">UNMEASURED</span> until they clear active 14d + RPC-verified
+                held-bag MTM checks.
+              </p>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                <Link href="/leaderboard" className="btn btn-ghost">
+                  Inspect all verdicts →
+                </Link>
+                <Link href="/research" className="btn btn-ghost">
+                  3d Crucible →
+                </Link>
+              </div>
+            </div>
           ) : (
             <div className="data-table-wrap">
               <table className="data-table">
                 <thead>
                   <tr>
                     <th>Wallet</th>
-                    <th>Tier</th>
+                    <th>Verdict / Tier</th>
                     <th className="num">Realized PnL</th>
                     <th className="num">PF / WR</th>
                     <th className="num">Hold</th>
@@ -418,7 +443,8 @@ export default function OverviewPage() {
                         {w.label ? <div className="caption">{w.label}</div> : null}
                       </td>
                       <td>
-                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <EpistemicVerdictBadge verdict={w.epistemicVerdict} />
                           <TierBadge tier={w.tier} />
                           <OriginBadge origin={w.origin} />
                         </div>
@@ -430,10 +456,12 @@ export default function OverviewPage() {
                         {formatSignedUsd(w.realizedPnlUsd)}
                       </td>
                       <td className="mono num">
-                        <div>{w.profitFactor.toFixed(2)}x</div>
+                        <div>{formatProfitFactor(w.profitFactor)}</div>
                         <div className="caption">WR {formatPct(w.winRate * 100)}</div>
                       </td>
-                      <td className="mono num text-muted">{formatDurationSec(w.avgHoldSec)}</td>
+                      <td className="mono num text-muted">
+                        {formatDurationSec(w.measuredHoldSec ?? w.avgHoldSec)}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -455,9 +483,14 @@ export default function OverviewPage() {
               so no result can be edited after the fact.
             </p>
           </div>
-          <Link href="/proof-wall" className="btn btn-primary" style={{ height: 32 }}>
-            Open Proof Wall →
-          </Link>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <Link href="/research" className="btn" style={{ height: 32 }}>
+              Research &amp; 3d Crucible →
+            </Link>
+            <Link href="/proof-wall" className="btn btn-primary" style={{ height: 32 }}>
+              Open Proof Wall →
+            </Link>
+          </div>
         </div>
         <div className="stat-strip">
           <div className="stat-cell">
@@ -547,8 +580,9 @@ export default function OverviewPage() {
                       </Link>
                     </td>
                     <td>
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <WalletTrigger address={trade.walletAddress} />
+                        <EpistemicVerdictBadge verdict={trade.walletEpistemicVerdict} />
                         {trade.walletTier ? <TierBadge tier={trade.walletTier} /> : null}
                       </div>
                     </td>

@@ -17,16 +17,20 @@ import {
   machineOver,
   maxAnomalousBps,
   maxHash,
+  maxHeldBagDrawdownBps,
   maxOutcomeReturnBps,
   maxRoundTripImpactBps,
+  maxTop1ConcentrationBps,
   maxTradesPerDay,
   maxWindowSec,
   minAvgHoldSec,
   minClusters,
   minDecidedTokens,
+  minLedgerCoverageBps,
   minOutcomeReturnBps,
   minProfitFactorBps,
   minRealizedPnlCents,
+  minRecentClosedLots14d,
   minReserveCents,
   minTradesPerDay,
   minWindowSec,
@@ -37,6 +41,7 @@ import {
   step,
   validLiquidityGate,
   validSmartWallet,
+  type EpistemicVerdict,
   type Event,
   type LiquidityGate,
   type SmartWallet,
@@ -58,16 +63,20 @@ export {
   inv,
   maxAnomalousBps,
   maxHash,
+  maxHeldBagDrawdownBps,
   maxOutcomeReturnBps,
   maxRoundTripImpactBps,
+  maxTop1ConcentrationBps,
   maxTradesPerDay,
   maxWindowSec,
   minAvgHoldSec,
   minClusters,
   minDecidedTokens,
+  minLedgerCoverageBps,
   minOutcomeReturnBps,
   minProfitFactorBps,
   minRealizedPnlCents,
+  minRecentClosedLots14d,
   minReserveCents,
   minTradesPerDay,
   minWindowSec,
@@ -79,6 +88,7 @@ export {
   validLiquidityGate,
   validSmartWallet,
   type Accepted,
+  type EpistemicVerdict,
   type Event,
   type LiquidityGate,
   type Proven,
@@ -101,6 +111,11 @@ export const TOKEN_2022_FLAG_PERMANENT_DELEGATE = 64;
 export const TOKEN_2022_FLAG_PAUSABLE_UNPAUSED = 128;
 export const TOKEN_2022_FLAG_FREEZE_AUTHORITY = 256;
 export const TOKEN_2022_FLAG_MINT_AUTHORITY = 512;
+export const TOKEN_2022_FLAG_UNKNOWN_EXTENSION = 1024;
+export const TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY = 2048;
+export const TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN = 4096;
+
+const REVOKED_ZERO_PUBKEY = "11111111111111111111111111111111";
 
 export interface Token2022SafetyFlagsInput {
   readonly defaultAccountStateFrozen: boolean;
@@ -115,6 +130,26 @@ export interface Token2022SafetyFlagsInput {
   readonly mintAuthority?: string | null;
   readonly spoofRisk?: boolean;
   readonly curatedRwaAllowlisted?: boolean;
+  readonly canonicalSettlementAllowlisted?: boolean;
+  readonly unknownExtensionDiscriminants?: ReadonlyArray<number>;
+  readonly transferFeeConfigAuthority?: string | null;
+  readonly mintCloseAuthority?: string | null;
+  readonly confidentialMintBurn?: boolean;
+  readonly permissionedBurn?: boolean;
+}
+
+export const EPISTEMIC_VERDICTS: ReadonlyArray<EpistemicVerdict> = [
+  "ActiveVerified",
+  "PartialOffDex",
+  "Unmeasured",
+  "BotOrArb",
+  "Fail",
+] as const;
+
+const EPISTEMIC_VERDICT_SET: ReadonlySet<string> = new Set(EPISTEMIC_VERDICTS);
+
+export function isEpistemicVerdict(value: unknown): value is EpistemicVerdict {
+  return typeof value === "string" && EPISTEMIC_VERDICT_SET.has(value);
 }
 
 export interface BuildSmartWalletInput {
@@ -127,6 +162,12 @@ export interface BuildSmartWalletInput {
   readonly isMarketMakerOrArb: boolean;
   readonly avgHoldSec: number;
   readonly tradesPerDay: number;
+  readonly epistemicVerdict: EpistemicVerdict;
+  readonly ledgerCoverageBps: number;
+  readonly top1ConcentrationBps: number;
+  readonly recentClosedLots14d: number;
+  readonly g2CurrencyPass: boolean;
+  readonly heldBagDrawdownBps: number;
 }
 
 export interface BuildLiquidityGateInput {
@@ -218,6 +259,17 @@ export function computeDeterministicHash(input: unknown): number {
   return positive31 === 0 ? 1 : positive31;
 }
 
+function hasNonEmptyAuthority(
+  authority: string | null | undefined,
+  ignoreRevokedZeroPubkey = false,
+): boolean {
+  if (authority === null || authority === undefined) return false;
+  const trimmed = authority.trim();
+  if (trimmed.length === 0) return false;
+  if (ignoreRevokedZeroPubkey && trimmed === REVOKED_ZERO_PUBKEY) return false;
+  return true;
+}
+
 export function computeBlockingToken2022Flags(flags: Token2022SafetyFlagsInput): number {
   let mask = 0;
   if (flags.defaultAccountStateFrozen) mask |= TOKEN_2022_FLAG_FROZEN;
@@ -239,34 +291,45 @@ export function computeBlockingToken2022Flags(flags: Token2022SafetyFlagsInput):
     mask |= TOKEN_2022_FLAG_TRANSFER_FEE_EXCESSIVE;
   }
   if (flags.spoofRisk === true) mask |= TOKEN_2022_FLAG_SPOOF_RISK;
+  if ((flags.unknownExtensionDiscriminants?.length ?? 0) > 0) {
+    mask |= TOKEN_2022_FLAG_UNKNOWN_EXTENSION;
+  }
 
-  if (flags.curatedRwaAllowlisted !== true) {
-    if (
-      flags.permanentDelegate !== null &&
-      flags.permanentDelegate !== undefined &&
-      flags.permanentDelegate.trim().length > 0
-    ) {
+  if (flags.curatedRwaAllowlisted !== true && flags.canonicalSettlementAllowlisted !== true) {
+    if (hasNonEmptyAuthority(flags.permanentDelegate, true)) {
       mask |= TOKEN_2022_FLAG_PERMANENT_DELEGATE;
     }
     if (flags.pausable === true) {
       mask |= TOKEN_2022_FLAG_PAUSABLE_UNPAUSED;
     }
-    if (
-      flags.freezeAuthority !== null &&
-      flags.freezeAuthority !== undefined &&
-      flags.freezeAuthority.trim().length > 0
-    ) {
+    if (hasNonEmptyAuthority(flags.freezeAuthority, false)) {
       mask |= TOKEN_2022_FLAG_FREEZE_AUTHORITY;
     }
-    if (
-      flags.mintAuthority !== null &&
-      flags.mintAuthority !== undefined &&
-      flags.mintAuthority.trim().length > 0
-    ) {
+    if (hasNonEmptyAuthority(flags.mintAuthority, false)) {
       mask |= TOKEN_2022_FLAG_MINT_AUTHORITY;
+    }
+    if (hasNonEmptyAuthority(flags.transferFeeConfigAuthority, true)) {
+      mask |= TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY;
+    }
+    if (
+      hasNonEmptyAuthority(flags.mintCloseAuthority, true) ||
+      flags.confidentialMintBurn === true ||
+      flags.permissionedBurn === true
+    ) {
+      mask |= TOKEN_2022_FLAG_MINT_CLOSE_OR_CONFIDENTIAL_BURN;
     }
   }
   return mask;
+}
+
+export function computeSellBlockedFromFlags(flags: number): boolean {
+  return (
+    (flags &
+      (TOKEN_2022_FLAG_FROZEN |
+        TOKEN_2022_FLAG_PAUSED |
+        TOKEN_2022_FLAG_NON_TRANSFERABLE)) !==
+    0
+  );
 }
 
 export function buildValidatedSmartWallet(
@@ -295,6 +358,21 @@ export function buildValidatedSmartWallet(
     const isMarketMakerOrArb = input.isMarketMakerOrArb === true;
     const avgHoldSec = Number.isSafeInteger(input.avgHoldSec) ? input.avgHoldSec : -1;
     const tradesPerDay = Number.isSafeInteger(input.tradesPerDay) ? input.tradesPerDay : -1;
+    const rawVerdict: unknown = input.epistemicVerdict;
+    const epistemicVerdict: EpistemicVerdict = isEpistemicVerdict(rawVerdict) ? rawVerdict : "Fail";
+    const ledgerCoverageBps = Number.isSafeInteger(input.ledgerCoverageBps)
+      ? input.ledgerCoverageBps
+      : -1;
+    const top1ConcentrationBps = Number.isSafeInteger(input.top1ConcentrationBps)
+      ? input.top1ConcentrationBps
+      : -1;
+    const recentClosedLots14d = Number.isSafeInteger(input.recentClosedLots14d)
+      ? input.recentClosedLots14d
+      : -1;
+    const g2CurrencyPass = input.g2CurrencyPass === true;
+    const heldBagDrawdownBps = Number.isSafeInteger(input.heldBagDrawdownBps)
+      ? input.heldBagDrawdownBps
+      : -1;
 
     const walletHash = walletAddr.length > 0 ? computeDeterministicHash(`wallet:${walletAddr}`) : 0;
     const funderClusterHash =
@@ -310,6 +388,12 @@ export function buildValidatedSmartWallet(
       tradesPerDay,
       walletHash,
       funderClusterHash,
+      epistemicVerdict,
+      ledgerCoverageBps,
+      top1ConcentrationBps,
+      recentClosedLots14d,
+      g2CurrencyPass,
+      heldBagDrawdownBps,
     };
 
     if (candidate.decidedTokens < minDecidedTokens) {
@@ -341,6 +425,57 @@ export function buildValidatedSmartWallet(
     if (candidate.tradesPerDay < minTradesPerDay || candidate.tradesPerDay > maxTradesPerDay) {
       reasons.push(
         `tradesPerDay ${candidate.tradesPerDay} must be within ${minTradesPerDay}..${maxTradesPerDay}`,
+      );
+    }
+    if (!isEpistemicVerdict(rawVerdict)) {
+      reasons.push(`epistemicVerdict ${String(rawVerdict)} is not a valid EpistemicVerdict`);
+    } else if (candidate.epistemicVerdict !== "ActiveVerified") {
+      reasons.push(`epistemicVerdict ${candidate.epistemicVerdict} must be ActiveVerified`);
+    }
+    if (!Number.isSafeInteger(input.ledgerCoverageBps)) {
+      reasons.push(`ledgerCoverageBps ${String(input.ledgerCoverageBps)} must be a safe integer`);
+    } else if (
+      candidate.ledgerCoverageBps < minLedgerCoverageBps ||
+      candidate.ledgerCoverageBps > 10000
+    ) {
+      reasons.push(
+        `ledgerCoverageBps ${candidate.ledgerCoverageBps} must be within ${minLedgerCoverageBps}..10000`,
+      );
+    }
+    if (!Number.isSafeInteger(input.top1ConcentrationBps)) {
+      reasons.push(
+        `top1ConcentrationBps ${String(input.top1ConcentrationBps)} must be a safe integer`,
+      );
+    } else if (
+      candidate.top1ConcentrationBps < 0 ||
+      candidate.top1ConcentrationBps > maxTop1ConcentrationBps
+    ) {
+      reasons.push(
+        `top1ConcentrationBps ${candidate.top1ConcentrationBps} must be within 0..${maxTop1ConcentrationBps}`,
+      );
+    }
+    if (!Number.isSafeInteger(input.recentClosedLots14d)) {
+      reasons.push(
+        `recentClosedLots14d ${String(input.recentClosedLots14d)} must be a safe integer`,
+      );
+    } else if (candidate.recentClosedLots14d < minRecentClosedLots14d) {
+      reasons.push(
+        `recentClosedLots14d ${candidate.recentClosedLots14d} is below minimum ${minRecentClosedLots14d}`,
+      );
+    }
+    if (!candidate.g2CurrencyPass) {
+      reasons.push("g2CurrencyPass must be true (wallet failed G2 currency gate)");
+    }
+    if (!Number.isSafeInteger(input.heldBagDrawdownBps)) {
+      reasons.push(
+        `heldBagDrawdownBps ${String(input.heldBagDrawdownBps)} must be a safe integer`,
+      );
+    } else if (
+      candidate.heldBagDrawdownBps < 0 ||
+      candidate.heldBagDrawdownBps > maxHeldBagDrawdownBps
+    ) {
+      reasons.push(
+        `heldBagDrawdownBps ${candidate.heldBagDrawdownBps} must be within 0..${maxHeldBagDrawdownBps}`,
       );
     }
 
@@ -893,3 +1028,34 @@ export {
   type SettlementAsset,
   type TradeSide,
 } from "./copyguard-exec.ts";
+
+export {
+  bpsDivisor,
+  computeNetReturnBps,
+  decodePitCrucibleEvent,
+  decodePitCrucibleState,
+  h15mMaxLag,
+  h15mMinLag,
+  h24hMaxLag,
+  h24hMinLag,
+  h4hMaxLag,
+  h4hMinLag,
+  maxExitUsdcRaw,
+  notionalUsdcRaw,
+  pitCrucibleApply,
+  pitCrucibleEnabled,
+  pitCrucibleInitial,
+  pitCrucibleInv,
+  PitCrucibleNotAnEvent,
+  PitCrucibleNotAState,
+  PitCrucibleRejected,
+  pitCrucibleStep,
+  PitCrucibleStore,
+  validHorizonResolution,
+  type CrucibleCohort,
+  type CruciblePhase,
+  type HorizonStatus,
+  type PitCrucibleEvent,
+  type PitCrucibleState,
+  type PitCrucibleStoreShape,
+} from "./pit-crucible.ts";

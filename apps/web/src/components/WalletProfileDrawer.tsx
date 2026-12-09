@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import {
   DirectionBadge,
+  EpistemicVerdictBadge,
   OriginBadge,
   Pill,
   TierBadge,
@@ -11,11 +12,14 @@ import {
 import { useWalletDrawer } from "@/components/WalletDrawerContext";
 import {
   formatBps,
+  formatBpsAsPct,
   formatCompactUsd,
   formatDurationSec,
   formatPct,
+  formatProfitFactor,
   formatRelativeTime,
   formatSignedUsd,
+  formatTradesPerDay,
   shortAddress,
   solscanAccountUrl,
   solscanTxUrl,
@@ -133,15 +137,21 @@ export function WalletProfileDrawer() {
             <div className="wallet-drawer-badges">
               {score ? (
                 <>
+                  <EpistemicVerdictBadge verdict={score.epistemicVerdict} />
                   <TierBadge tier={score.tier} />
                   <OriginBadge origin={score.origin} />
                   <Pill tone={score.proven ? "good" : "bad"}>
                     {score.proven ? "Proven" : "Rejected"}
                   </Pill>
-                  <Pill tone="cyan">Score {score.skillScore.toFixed(1)}</Pill>
                   {score.isMarketMakerOrArb ? (
                     <Pill tone="bad">MM / arb</Pill>
                   ) : null}
+                  <span
+                    className="mono caption"
+                    title="Legacy composite score retained for reference"
+                  >
+                    Score {Number.isFinite(score.skillScore) ? score.skillScore.toFixed(1) : "—"}
+                  </span>
                 </>
               ) : null}
             </div>
@@ -258,23 +268,33 @@ export function WalletProfileDrawer() {
                     {formatSignedUsd(score.realizedPnlUsd)}
                   </div>
                   <div className="wallet-drawer-kpi-sub">
-                    {score.leakArchetype.replace(/_/g, " ")}
+                    {score.leakArchetype === "below_pnl_floor"
+                      ? "Below $5K Floor"
+                      : score.leakArchetype.replace(/_/g, " ")}
                   </div>
                 </div>
 
                 <div className="wallet-drawer-kpi">
-                  <div className="kpi-label">Unrealized PnL</div>
+                  <div className="kpi-label">Unrealized / RPC MTM</div>
                   <div
                     className={`wallet-drawer-kpi-val mono num ${
-                      score.unrealizedPnlUsd >= 0 ? "text-long" : "text-short"
+                      (score.verifiedHeldUnrealizedPnlUsd ?? score.unrealizedPnlUsd) >= 0
+                        ? "text-long"
+                        : "text-short"
                     }`}
                   >
-                    {formatSignedUsd(score.unrealizedPnlUsd)}
+                    {formatSignedUsd(
+                      score.verifiedHeldUnrealizedPnlUsd ?? score.unrealizedPnlUsd,
+                    )}
                   </div>
                   <div className="wallet-drawer-kpi-sub">
-                    {score.portfolioValueUsd !== null
-                      ? `Portfolio ${formatCompactUsd(score.portfolioValueUsd)}`
-                      : "Open positions"}
+                    {score.heldBagMtmStatus === "VERIFIED"
+                      ? `RPC DD ${formatBpsAsPct(score.heldBagDrawdownBps)}`
+                      : score.heldBagMtmStatus === "UNMEASURED"
+                        ? "RPC MTM unmeasured"
+                        : score.portfolioValueUsd !== null
+                          ? `Portfolio ${formatCompactUsd(score.portfolioValueUsd)}`
+                          : "Open positions"}
                   </div>
                 </div>
 
@@ -291,7 +311,7 @@ export function WalletProfileDrawer() {
                 <div className="wallet-drawer-kpi">
                   <div className="kpi-label">Profit factor</div>
                   <div className="wallet-drawer-kpi-val mono num text-cyan">
-                    {score.profitFactor.toFixed(2)}x
+                    {formatProfitFactor(score.profitFactor)}
                   </div>
                   <div className="wallet-drawer-kpi-sub mono">
                     Anom {formatBps(score.anomalousBps)}
@@ -299,23 +319,28 @@ export function WalletProfileDrawer() {
                 </div>
 
                 <div className="wallet-drawer-kpi">
-                  <div className="kpi-label">Decided tokens</div>
+                  <div className="kpi-label">Decided / 14d lots</div>
                   <div className="wallet-drawer-kpi-val mono num">
                     {score.decidedTokens}
+                    {score.recentClosedLots14d != null &&
+                    Number.isFinite(score.recentClosedLots14d)
+                      ? ` · ${score.recentClosedLots14d} (14d)`
+                      : ""}
                   </div>
                   <div className="wallet-drawer-kpi-sub mono">
                     <span className="text-long">{score.winningTokens}W</span> /{" "}
-                    <span className="text-short">{score.losingTokens}L</span>
+                    <span className="text-short">{score.losingTokens}L</span> · Cov{" "}
+                    {formatBpsAsPct(score.ledgerCoverageBps)}
                   </div>
                 </div>
 
                 <div className="wallet-drawer-kpi">
                   <div className="kpi-label">Trades/day & hold</div>
                   <div className="wallet-drawer-kpi-val mono num">
-                    {score.tradesPerDay.toFixed(1)}/d
+                    {formatTradesPerDay(score.tradesPerDay)}
                   </div>
                   <div className="wallet-drawer-kpi-sub mono">
-                    Avg {formatDurationSec(score.avgHoldSec)}
+                    Avg {formatDurationSec(score.measuredHoldSec ?? score.avgHoldSec)}
                   </div>
                 </div>
               </section>
@@ -350,7 +375,9 @@ export function WalletProfileDrawer() {
                         : "Diagnostic risk signals"}
                     </strong>
                     <span className="mono caption">
-                      {score.leakArchetype.replace(/_/g, " ")}
+                      {score.leakArchetype === "below_pnl_floor"
+                        ? "Below $5K Floor"
+                        : score.leakArchetype.replace(/_/g, " ")}
                     </span>
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 4 }}>

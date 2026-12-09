@@ -56,7 +56,14 @@ export function isValidCopyGuardFee(
   return validPlatformFee(feeBps, feeAccountMatched);
 }
 
-export function canExecuteVerdict(verdict: ExecVerdict): boolean {
+export function canExecuteVerdict(
+  verdict: ExecVerdict,
+  side?: TradeSide,
+  sellBlocked?: boolean,
+): boolean {
+  if (side === "Sell") {
+    return sellBlocked !== true;
+  }
   return verdict !== "Blocked";
 }
 

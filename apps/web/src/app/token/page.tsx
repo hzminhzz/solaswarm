@@ -6,6 +6,7 @@ import { Suspense, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   CopyGuardBadge,
   DirectionBadge,
+  EpistemicVerdictBadge,
   PhaseBadge,
   TierBadge,
 } from "@/components/Badges";
@@ -539,6 +540,7 @@ function TokenDetailClient() {
                             >
                               {shortAddress(t.walletAddress)}
                             </Link>
+                            <EpistemicVerdictBadge verdict={t.walletEpistemicVerdict} />
                             {t.walletTier ? <TierBadge tier={t.walletTier} /> : null}
                           </div>
                         </td>

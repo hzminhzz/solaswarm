@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   formatBps,
   formatCompactUsd,
+  formatMultiplier,
   formatPct,
   getApiBaseUrl,
   postCopyGuardSimulate,
@@ -23,7 +24,7 @@ import type {
   CopyGuardTradeSide,
 } from "@/lib/types";
 import { signAndSendWithSigner } from "@/lib/wallet-sign";
-import { CopyGuardBadge } from "./Badges";
+import { CopyGuardBadge, Pill } from "./Badges";
 
 const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -154,34 +155,80 @@ function formatRawWithDecimals(
   return `${wholeStr}.${fracSliced}`;
 }
 
+function isHardSellBlockedAssessment(
+  assessment: CopyGuardAssessment | null | undefined,
+): boolean {
+  if (!assessment) return false;
+  if (assessment.sellBlocked !== undefined) {
+    return assessment.sellBlocked === true;
+  }
+  return (
+    assessment.defaultAccountStateFrozen ||
+    assessment.paused ||
+    assessment.nonTransferable
+  );
+}
+
+function scaleBigIntByMultiplier(raw: bigint, multiplier: number): {
+  readonly scaledRaw: bigint;
+  readonly extraDecimals: number;
+} {
+  const extraDecimals = 6;
+  const factor = BigInt(Math.max(1, Math.round(multiplier * 10 ** extraDecimals)));
+  return {
+    scaledRaw: raw * factor,
+    extraDecimals,
+  };
+}
+
 function formatEstimatedReceive({
   raw,
   side,
   settlement,
   symbol,
   holdingDecimals,
+  scaledUiMultiplier,
 }: {
   raw: string;
   side: CopyGuardTradeSide;
   settlement: SettlementSymbol;
   symbol: string;
   holdingDecimals?: number;
+  scaledUiMultiplier?: number | null;
 }): string {
   if (side === "sell") {
     const decimals = settlement === "SOL" ? 9 : 6;
     const maxFrac = settlement === "SOL" ? 4 : 2;
     return `${formatRawWithDecimals(raw, decimals, maxFrac)} ${settlement}`;
   }
+  const multiplier =
+    scaledUiMultiplier !== null &&
+    scaledUiMultiplier !== undefined &&
+    Number.isFinite(scaledUiMultiplier) &&
+    scaledUiMultiplier > 0
+      ? scaledUiMultiplier
+      : 1;
+  const isScaled = Math.abs(multiplier - 1) > 1e-6;
+  const parsed = parsePositiveBigInt(raw);
+
   if (
     holdingDecimals !== undefined &&
     Number.isInteger(holdingDecimals) &&
     holdingDecimals >= 0 &&
     holdingDecimals <= 18
   ) {
-    return `${formatRawWithDecimals(raw, holdingDecimals, holdingDecimals >= 6 ? 4 : 2)} ${symbol}`;
+    const maxFrac = holdingDecimals >= 6 ? 4 : 2;
+    if (!isScaled || parsed === null) {
+      return `${formatRawWithDecimals(raw, holdingDecimals, maxFrac)} ${symbol}`;
+    }
+    const { scaledRaw, extraDecimals } = scaleBigIntByMultiplier(parsed, multiplier);
+    return `${formatRawWithDecimals(scaledRaw.toString(), holdingDecimals + extraDecimals, maxFrac)} ${symbol}`;
   }
-  const parsed = parsePositiveBigInt(raw);
   if (parsed !== null) {
+    if (isScaled) {
+      const { scaledRaw, extraDecimals } = scaleBigIntByMultiplier(parsed, multiplier);
+      return `${formatRawWithDecimals(scaledRaw.toString(), extraDecimals, 2)} raw`;
+    }
     return `${parsed.toLocaleString("en-US")} raw`;
   }
   return raw;
@@ -213,11 +260,13 @@ function ConnectedTradeButton({
   tokenAmountRaw,
   slippageBps,
   isBlocked,
+  simulationFailed,
   execPhase,
   onPhaseChange,
   onSimulated,
   onSigned,
   onError,
+  onResetSimulation,
 }: {
   account: UiWalletAccount;
   side: CopyGuardTradeSide;
@@ -228,11 +277,13 @@ function ConnectedTradeButton({
   tokenAmountRaw: string | null;
   slippageBps: number;
   isBlocked: boolean;
+  simulationFailed: boolean;
   execPhase: ExecPhase;
   onPhaseChange: (phase: ExecPhase) => void;
   onSimulated: (res: CopyGuardSimulateResponse) => void;
   onSigned: (signature: string) => void;
   onError: (message: string) => void;
+  onResetSimulation: () => void;
 }) {
   const signer = useWalletUiSigner({ account });
   const busy = execPhase !== "idle";
@@ -240,7 +291,15 @@ function ConnectedTradeButton({
   async function handleExecute() {
     if (busy) return;
     if (isBlocked) {
-      onError("Execution is blocked by CopyGuard safety invariants.");
+      onError(
+        side === "buy"
+          ? "Buy execution is blocked by CopyGuard BuyGuard invariants."
+          : "Sell execution is hard-blocked by CopyGuard ExitGuard invariants.",
+      );
+      return;
+    }
+    if (simulationFailed) {
+      onError("Signing disabled because Mainnet simulation failed. Adjust parameters or re-simulate.");
       return;
     }
 
@@ -257,11 +316,18 @@ function ConnectedTradeButton({
       });
       onSimulated(res);
 
-      if (res.copyGuard.verdict === "BLOCKED") {
+      const responseBlocked =
+        res.canExecute === false ||
+        (side === "buy"
+          ? res.copyGuard.verdict === "BLOCKED"
+          : isHardSellBlockedAssessment(res.copyGuard));
+      if (responseBlocked) {
         onError(
           res.copyGuard.reasons[0]
             ? sanitizeReasonText(res.copyGuard.reasons[0])
-            : "Blocked by CopyGuard safety invariants.",
+            : side === "buy"
+              ? "Buy blocked by CopyGuard safety invariants."
+              : "Sell hard-blocked by CopyGuard ExitGuard invariants.",
         );
         onPhaseChange("idle");
         return;
@@ -273,8 +339,8 @@ function ConnectedTradeButton({
         return;
       }
 
-      if (res.simulation.err !== null) {
-        onError("Mainnet simulation failed. Inspect logs below before retrying.");
+      if (res.simulation.err != null) {
+        onError("Mainnet simulation failed. Signing and broadcast disabled — inspect logs below.");
         onPhaseChange("idle");
         return;
       }
@@ -307,21 +373,45 @@ function ConnectedTradeButton({
       ? "Simulating Mainnet..."
       : execPhase === "signing"
         ? "Awaiting wallet..."
-        : side === "buy"
-          ? `Buy ${symbol}`
-          : `Sell ${symbol}`;
+        : simulationFailed
+          ? "Simulation failed — signing disabled"
+          : side === "buy"
+            ? `Buy ${symbol}`
+            : `Sell ${symbol}`;
 
   return (
-    <button
-      type="button"
-      className={side === "buy" ? "btn btn-primary" : "btn btn-short"}
-      style={{ width: "100%", height: 40 }}
-      disabled={busy || isBlocked}
-      onClick={() => void handleExecute()}
-      title={`Simulate on Solana Mainnet and ${side} ${symbol} via connected wallet`}
-    >
-      {label}
-    </button>
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, width: "100%" }}>
+      <button
+        type="button"
+        className={
+          simulationFailed
+            ? "btn"
+            : side === "buy"
+              ? "btn btn-primary"
+              : "btn btn-short"
+        }
+        style={{ width: "100%", height: 40 }}
+        disabled={busy || isBlocked || simulationFailed}
+        onClick={() => void handleExecute()}
+        title={
+          simulationFailed
+            ? "Signing and broadcast disabled because Mainnet simulation returned an error"
+            : `Simulate on Solana Mainnet and ${side} ${symbol} via connected wallet`
+        }
+      >
+        {label}
+      </button>
+      {simulationFailed ? (
+        <button
+          type="button"
+          className="btn btn-ghost"
+          style={{ width: "100%", height: 32 }}
+          onClick={onResetSimulation}
+        >
+          Clear failed simulation &amp; refresh quote
+        </button>
+      ) : null}
+    </div>
   );
 }
 
@@ -522,11 +612,16 @@ export function TradeTicket({
     refreshSeq,
   ]);
 
+  function clearStaleSimulation() {
+    setResult((prev) => (prev?.simulation ? { ...prev, simulation: null } : prev));
+  }
+
   function handleSideChange(nextSide: CopyGuardTradeSide) {
     if (nextSide === side) return;
     setSide(nextSide);
     setExecError(null);
     setTxSignature(null);
+    clearStaleSimulation();
     if (nextSide === "buy") {
       setTokenAmountRaw(null);
       setSelectedSellPct(null);
@@ -546,6 +641,7 @@ export function TradeTicket({
     setSettlement(nextSettlement);
     setExecError(null);
     setTxSignature(null);
+    clearStaleSimulation();
   }
 
   function handleSellPctClick(pct: number) {
@@ -555,6 +651,7 @@ export function TradeTicket({
     setSelectedSellPct(pct);
     setExecError(null);
     setTxSignature(null);
+    clearStaleSimulation();
     const baseUsd =
       holdingValueUsd !== null
         ? holdingValueUsd
@@ -569,6 +666,7 @@ export function TradeTicket({
     setTokenAmountRaw(null);
     setExecError(null);
     setTxSignature(null);
+    clearStaleSimulation();
   }
 
   function handleRefreshQuote() {
@@ -580,13 +678,39 @@ export function TradeTicket({
     side === "buy" ? `${settlement} -> ${symbol}` : `${symbol} -> ${settlement}`;
 
   const activeAssessment = result?.copyGuard ?? initialAssessment ?? null;
-  const isBlocked = activeAssessment?.verdict === "BLOCKED";
+  const resultMatchesSide = result !== null && (result.side ?? side) === side;
+  const isBuyBlocked = activeAssessment?.verdict === "BLOCKED";
+  const isSellHardBlocked = isHardSellBlockedAssessment(activeAssessment);
+  const isBlocked =
+    (resultMatchesSide && result.canExecute === false) ||
+    (side === "buy" ? isBuyBlocked : isSellHardBlocked);
+  const isSalvageSell =
+    side === "sell" &&
+    activeAssessment?.verdict === "BLOCKED" &&
+    !isSellHardBlocked &&
+    !(resultMatchesSide && result.canExecute === false);
+  const isUnmeasured = activeAssessment?.verdict === "UNMEASURED";
+  const simulationFailed = Boolean(
+    result?.simulation && result.simulation.err != null,
+  );
+  const scaledUiMultiplier = activeAssessment?.scaledUiMultiplier ?? null;
+  const hasNonUnitScaledUi =
+    scaledUiMultiplier !== null && Math.abs(scaledUiMultiplier - 1) > 1e-6;
   const blockReason = isBlocked
     ? activeAssessment?.reasons[0]
       ? sanitizeReasonText(activeAssessment.reasons[0])
       : activeAssessment?.issuerRestrictions[0]
         ? sanitizeReasonText(activeAssessment.issuerRestrictions[0])
-        : "Blocked by CopyGuard Token-2022 or liquidity safety gate."
+        : side === "buy"
+          ? "Blocked by CopyGuard BuyGuard Token-2022 or liquidity safety gate."
+          : "Hard-blocked by CopyGuard ExitGuard (frozen, paused, or non-transferable mint)."
+    : null;
+  const salvageCautionReason = isSalvageSell
+    ? activeAssessment?.reasons[0]
+      ? sanitizeReasonText(activeAssessment.reasons[0])
+      : activeAssessment?.issuerRestrictions[0]
+        ? sanitizeReasonText(activeAssessment.issuerRestrictions[0])
+        : "BuyGuard blocked new entries due to elevated slippage, thin liquidity, or authority risk."
     : null;
 
   const displayError = execError ?? quoteError;
@@ -629,8 +753,14 @@ export function TradeTicket({
         settlement,
         symbol,
         holdingDecimals,
+        scaledUiMultiplier,
       })
     : "—";
+
+  const sideImpactPct =
+    side === "sell"
+      ? (quote?.sellPriceImpactPct ?? null)
+      : (quote?.buyPriceImpactPct ?? null);
 
   const deltaDisplay = result?.simulation
     ? formatDestAtaDelta(result.simulation.destAtaDeltaRaw)
@@ -833,7 +963,17 @@ export function TradeTicket({
         style={{ opacity: quoting && quote ? 0.72 : 1 }}
       >
         <div className="trade-quote-row">
-          <span className="kpi-label">Est. receive</span>
+          <span
+            className="kpi-label"
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+          >
+            <span>Est. receive</span>
+            {side === "buy" && hasNonUnitScaledUi && scaledUiMultiplier !== null ? (
+              <Pill tone="cyan">
+                ScaledUI {formatMultiplier(scaledUiMultiplier)}
+              </Pill>
+            ) : null}
+          </span>
           <span
             className="mono num"
             style={{ fontWeight: 600, color: "var(--ink)", textAlign: "right" }}
@@ -863,6 +1003,28 @@ export function TradeTicket({
         </div>
       </div>
 
+      {/* Salvage-sell / UNMEASURED caution banners */}
+      {isSalvageSell ? (
+        <div className="alert-callout alert-callout-warn" role="status">
+          <strong>Salvage sell active · BuyGuard blocked</strong>
+          <span className="caption">
+            New buys are blocked by CopyGuard, but ExitGuard permits salvage exits (
+            <span className="mono">sellBlocked: false</span>). Expect elevated slippage or
+            issuer risk: {salvageCautionReason}
+          </span>
+        </div>
+      ) : null}
+
+      {isUnmeasured ? (
+        <div className="alert-callout" role="status">
+          <strong>CopyGuard UNMEASURED</strong>
+          <span className="caption">
+            Liquidity or round-trip impact was not measured during screening. Verify the
+            live quote and Mainnet simulation receipt before signing.
+          </span>
+        </div>
+      ) : null}
+
       {/* Primary Execution CTA */}
       <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
         {isBlocked ? (
@@ -872,9 +1034,13 @@ export function TradeTicket({
               className="btn"
               disabled
               style={{ width: "100%", height: 40 }}
-              title="Execution disabled because CopyGuard verdict is BLOCKED"
+              title={
+                side === "buy"
+                  ? "Buy execution disabled because CopyGuard verdict is BLOCKED"
+                  : "Sell execution disabled because ExitGuard sellBlocked is true"
+              }
             >
-              Blocked by CopyGuard
+              {side === "buy" ? "Buy blocked by CopyGuard" : "Sell blocked by ExitGuard"}
             </button>
             {blockReason ? (
               <div className="issuer-block-reason">
@@ -894,6 +1060,7 @@ export function TradeTicket({
             tokenAmountRaw={activeSellTokenRaw}
             slippageBps={slippageBps}
             isBlocked={isBlocked}
+            simulationFailed={simulationFailed}
             execPhase={execPhase}
             onPhaseChange={(phase) => {
               if (phase === "simulating") {
@@ -912,6 +1079,12 @@ export function TradeTicket({
             }}
             onError={(message) => {
               setExecError(message);
+            }}
+            onResetSimulation={() => {
+              setExecError(null);
+              setTxSignature(null);
+              clearStaleSimulation();
+              handleRefreshQuote();
             }}
           />
         ) : (
@@ -959,7 +1132,12 @@ export function TradeTicket({
           <select
             id={`trade-slippage-${tokenMint}`}
             value={slippageBps}
-            onChange={(e) => setSlippageBps(Number(e.target.value))}
+            onChange={(e) => {
+              setSlippageBps(Number(e.target.value));
+              setExecError(null);
+              setTxSignature(null);
+              clearStaleSimulation();
+            }}
             className="input num trade-slippage-select"
           >
             {SLIPPAGE_OPTIONS.map((bps) => (
@@ -1028,7 +1206,7 @@ export function TradeTicket({
           <details
             className="issuer-disclosure"
             style={{ flex: "0 0 auto", width: "100%" }}
-            open={result.simulation.err !== null}
+            open={result.simulation.err != null}
           >
             <summary style={{ justifyContent: "space-between" }}>
               <span style={{ color: "var(--ink)", fontWeight: 500 }}>
@@ -1037,12 +1215,12 @@ export function TradeTicket({
               <span className="issuer-inspect">
                 <span
                   className={
-                    result.simulation.err === null
+                    result.simulation.err == null
                       ? "mono text-long"
                       : "mono text-short"
                   }
                 >
-                  {result.simulation.err === null ? "OK" : "Failed"}
+                  {result.simulation.err == null ? "OK" : "Failed"}
                 </span>
                 <span className="issuer-chevron" aria-hidden="true">
                   ▾
@@ -1078,22 +1256,22 @@ export function TradeTicket({
                 </div>
               </div>
 
-              {quote && quote.buyPriceImpactPct !== null ? (
-                <div className="meta-strip">
+              <div className="meta-strip">
+                {quote && sideImpactPct !== null ? (
                   <span>
                     {side === "buy" ? "Buy impact:" : "Sell impact:"}{" "}
                     <span className="mono num">
-                      {formatPct(quote.buyPriceImpactPct * 100)}
+                      {formatPct(sideImpactPct * 100)}
                     </span>
                   </span>
-                  <span>
-                    Program:{" "}
-                    <span className="mono">
-                      {shortAddress(result.simulation.destTokenProgram, 6, 6)}
-                    </span>
+                ) : null}
+                <span>
+                  Program:{" "}
+                  <span className="mono">
+                    {shortAddress(result.simulation.destTokenProgram, 6, 6)}
                   </span>
-                </div>
-              ) : null}
+                </span>
+              </div>
 
               {result.simulation.logsPreview.length > 0 ? (
                 <pre

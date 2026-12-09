@@ -31,8 +31,8 @@ import {
 
 const PRODUCTION_API_BASE = "https://solaswarm-api.minhvh-coding.workers.dev";
 const INSTALL_AGENT_PROMPT =
-  "Read https://solaswarm.minhvh-coding.workers.dev/SKILL.md and run POST https://solaswarm-api.minhvh-coding.workers.dev/v1/copyguard/audit before executing any Solana token or RWA swap.";
-const SAMPLE_WALLET = "4EtAJ1p8RjqccEVhEhaYnEgQ6kA4JHR8oYqyLFwARUj6";
+  "Read https://solaswarm.minhvh-coding.workers.dev/SKILL.md and run POST https://solaswarm-api.minhvh-coding.workers.dev/v1/copyguard/audit before any Solana swap. Never treat UNMEASURED as SAFE, abort buys whenever verdict === \"BLOCKED\" (BuyGuard), and abort sells whenever copyGuard.sellBlocked === true (ExitGuard).";
+const SAMPLE_WALLET = "3AWDTDGZiW8joyfA52LKL7GUWLoKBCBUBLUE5JoWgBCu";
 const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 interface AuditPreset {
@@ -89,9 +89,10 @@ const PIPELINE_STEPS: ReadonlyArray<{
   },
   {
     step: "2",
-    title: "CopyGuard risk gate",
+    title: "CopyGuard risk gate (BuyGuard / ExitGuard)",
     endpoint: "POST /v1/copyguard/audit",
-    detail: "Live Token-2022 mint audit + Jupiter round-trip impact (0 CoinGecko credits).",
+    detail:
+      "4-state verdict (SAFE, CAUTION, UNMEASURED, BLOCKED) + asymmetric sellBlocked ExitGuard check (0 CoinGecko credits).",
   },
   {
     step: "3",
@@ -132,14 +133,14 @@ const AGENT_SKILLS: ReadonlyArray<AgentSkillItem> = [
     id: "copyguard-audit",
     title: "Token-2022 & RWA CopyGuard audit",
     description:
-      "Inspect Token-2022 extensions and Jupiter round-trip impact before any swap, aborting automatically when canExecute is false.",
+      "Inspect Token-2022 extensions and Jupiter round-trip impact across SAFE, CAUTION, UNMEASURED, and BLOCKED states with asymmetric BuyGuard and ExitGuard (sellBlocked) rules.",
     method: "POST",
     path: "/v1/copyguard/audit",
     category: "pre-trade-risk",
     categoryLabel: "Pre-Trade Risk",
     highlight: "0 CG credits",
     buildPrompt: (apiBase) =>
-      `Before swapping any Solana mint, call POST ${apiBase}/v1/copyguard/audit with {"tokenMint":"<MINT>","tradeSizeUsd":2000}. Abort execution whenever verdict === "BLOCKED" or canExecute === false, and report machineCode plus Token-2022 restrictions.`,
+      `Before swapping any Solana mint, call POST ${apiBase}/v1/copyguard/audit with {"tokenMint":"<MINT>","tradeSizeUsd":2000}. Treat verdict === "UNMEASURED" as unverified (never SAFE). On buys, abort whenever verdict === "BLOCKED" or canExecute === false (BuyGuard). On sells, abort whenever copyGuard.sellBlocked === true (ExitGuard); salvage sells remain permitted when verdict === "BLOCKED" and sellBlocked === false.`,
     buildCurl: (apiBase) =>
       [
         `curl -sS -X POST ${apiBase}/v1/copyguard/audit \\`,
@@ -172,7 +173,7 @@ const AGENT_SKILLS: ReadonlyArray<AgentSkillItem> = [
     categoryLabel: "Execution",
     highlight: "Non-custodial",
     buildPrompt: (apiBase) =>
-      `Call POST ${apiBase}/v1/copyguard/simulate with tokenMint, side ("buy" or "sell"), amountUsd, optional tokenAmountRaw, and userPublicKey. Only prompt the local wallet to sign simulation.unsignedSwapTransaction if copyGuard.verdict !== "BLOCKED" and simulation.err === null.`,
+      `Call POST ${apiBase}/v1/copyguard/simulate with tokenMint, side ("buy" or "sell"), amountUsd, optional tokenAmountRaw, and userPublicKey. Enforce BuyGuard on buys (copyGuard.verdict !== "BLOCKED"), ExitGuard on sells (copyGuard.sellBlocked !== true, allowing salvage exits when verdict === "BLOCKED" and sellBlocked === false), verify UNMEASURED quotes explicitly, and only sign simulation.unsignedSwapTransaction when simulation.err === null.`,
     buildCurl: (apiBase) =>
       [
         `curl -sS -X POST ${apiBase}/v1/copyguard/simulate \\`,
@@ -191,7 +192,7 @@ const AGENT_SKILLS: ReadonlyArray<AgentSkillItem> = [
     categoryLabel: "Smart Money",
     highlight: "Dafny-verified",
     buildPrompt: (apiBase) =>
-      `Query GET ${apiBase}/v1/swarms and prioritize formations where phase === "Confirmed", independentClusters >= requiredClusters, and copyGuardVerdict !== "BLOCKED".`,
+      `Query GET ${apiBase}/v1/swarms and prioritize formations where phase === "Confirmed", independentClusters >= requiredClusters, and copyGuardVerdict === "SAFE" or "CAUTION" (never execute buys on BLOCKED; audit UNMEASURED mints live before sizing).`,
     buildCurl: (apiBase) => `curl -sS ${apiBase}/v1/swarms`,
   },
   {
@@ -210,17 +211,31 @@ const AGENT_SKILLS: ReadonlyArray<AgentSkillItem> = [
   },
   {
     id: "wallet-diagnose",
-    title: "Wallet PnL, skew & anti-bot diagnosis",
+    title: "Wallet PnL, skew & epistemic audit",
     description:
-      "Score any Solana wallet for realized PnL, Wilson win-rate lower bound, negative-skew leaks, MEV/bot signals, and off-DEX taint.",
+      "Score any Solana wallet across 5 epistemic verdicts (ACTIVE_VERIFIED, PARTIAL_OFF_DEX, UNMEASURED, BOT_OR_ARB, FAIL) with 14d currency, ledger coverage, concentration, and RPC held-bag MTM.",
     method: "GET",
     path: "/v1/diagnose/:address",
     category: "smart-money",
     categoryLabel: "Smart Money",
-    highlight: "Sybil + taint",
+    highlight: "5-state verdict",
     buildPrompt: (apiBase) =>
-      `Call GET ${apiBase}/v1/diagnose/<SOLANA_WALLET> before mirroring any trader. Reject wallets classified as BOT_OR_MM_FILTERED or NEGATIVE_SKEW_LEAK and summarize expectancy, profitFactor, and offDexTaintPct.`,
+      `Call GET ${apiBase}/v1/diagnose/<SOLANA_WALLET> before mirroring any trader. Require score.epistemicVerdict === "ACTIVE_VERIFIED" for full trust, treat PARTIAL_OFF_DEX and UNMEASURED as unverified, reject BOT_OR_ARB or FAIL, and summarize expectancy, profitFactor, ledgerCoverageBps, and heldBagMtmStatus.`,
     buildCurl: (apiBase) => `curl -sS ${apiBase}/v1/diagnose/${SAMPLE_WALLET}`,
+  },
+  {
+    id: "research-crucible",
+    title: "3-day Point-in-Time alpha crucible",
+    description:
+      "Inspect live write-once $2,000 USDC Jupiter quote observations comparing ACTIVE_VERIFIED vs PARTIAL_OFF_DEX cohorts at t+0, t+15m, t+4h, and t+24h (26/26 pitCrucible Dafny obligations proved).",
+    method: "GET",
+    path: "/v1/research/crucible",
+    category: "smart-money",
+    categoryLabel: "Smart Money",
+    highlight: "Write-once PIT",
+    buildPrompt: (apiBase) =>
+      `Fetch GET ${apiBase}/v1/research/crucible to inspect live point-in-time cohort medians (activeVerified vs partialOffDex) against pre-registered pass (> +150 bps) and kill (CI upper <= 0 bps) thresholds before relying on smart-money signals.`,
+    buildCurl: (apiBase) => `curl -sS ${apiBase}/v1/research/crucible`,
   },
   {
     id: "portfolio-scan",
@@ -233,7 +248,7 @@ const AGENT_SKILLS: ReadonlyArray<AgentSkillItem> = [
     categoryLabel: "RWA & Portfolio",
     highlight: "SPL + Token-2022",
     buildPrompt: (apiBase) =>
-      `Fetch GET ${apiBase}/v1/portfolio/<SOLANA_WALLET> to inspect SPL and Token-2022 holdings, flag frozen or BLOCKED positions, and compute exact balanceRaw values for CopyGuard-gated sells.`,
+      `Fetch GET ${apiBase}/v1/portfolio/<SOLANA_WALLET> to inspect SPL and Token-2022 holdings, separate hard-blocked frozen/non-exitable positions (canQuickSell === false) from buy-blocked salvageable positions (copyGuardVerdict === "BLOCKED" && canQuickSell === true), and compute exact balanceRaw values for ExitGuard-verified sells.`,
     buildCurl: (apiBase) => `curl -sS ${apiBase}/v1/portfolio/${SAMPLE_WALLET}`,
   },
   {
@@ -266,6 +281,7 @@ const SKILL_CATEGORY_TABS: ReadonlyArray<{
 function verdictToneClass(verdict: CopyGuardVerdict): string {
   if (verdict === "SAFE") return "text-long";
   if (verdict === "CAUTION") return "text-amber";
+  if (verdict === "UNMEASURED") return "text-muted";
   return "text-short";
 }
 
@@ -309,6 +325,25 @@ function collectAuditNotes(audit: CopyGuardAuditResponse): ReadonlyArray<string>
   }
   if (cg.transferFeeBps > 0 && !items.some((i) => i.toLowerCase().includes("transfer"))) {
     add(`Token-2022 TransferFee: ${formatBps(cg.transferFeeBps)}.`);
+  }
+  if (cg.dormantHookAuthority && !items.some((i) => i.toLowerCase().includes("hook"))) {
+    add(`Dormant TransferHook authority: ${shortAddress(cg.dormantHookAuthority)}.`);
+  }
+  if (
+    cg.transferFeeConfigAuthority &&
+    !items.some((i) => i.toLowerCase().includes("feeconfig") || i.toLowerCase().includes("fee schedule"))
+  ) {
+    add(`Mutable transferFeeConfigAuthority: ${shortAddress(cg.transferFeeConfigAuthority)}.`);
+  }
+  if ((cg.unknownExtensionDiscriminants?.length ?? 0) > 0 && !items.some((i) => i.toLowerCase().includes("unknown"))) {
+    add(`Unknown Token-2022 extension discriminant(s): ${cg.unknownExtensionDiscriminants!.join(", ")}.`);
+  }
+  if (
+    cg.depthClip10kImpactBps !== undefined &&
+    cg.depthClip10kImpactBps !== null &&
+    !items.some((i) => i.toLowerCase().includes("$10,000") || i.toLowerCase().includes("$10k"))
+  ) {
+    add(`$10K depth clip impact: ${formatBps(cg.depthClip10kImpactBps)}.`);
   }
 
   return items;
@@ -499,7 +534,7 @@ export default function AgentsPage() {
             <span className="text-long">0 CoinGecko credits / audit</span>
             <span>Non-custodial unsigned tx</span>
             <span>No $100 balance gate</span>
-            <span>130/130 Dafny obligations proved</span>
+            <span>168/168 Dafny obligations proved</span>
           </div>
         </article>
 
@@ -619,7 +654,9 @@ export default function AgentsPage() {
                 ? "status-dot-good"
                 : preset.expectedVerdict === "CAUTION"
                   ? "status-dot-warn"
-                  : "status-dot-bad";
+                  : preset.expectedVerdict === "UNMEASURED"
+                    ? ""
+                    : "status-dot-bad";
             return (
               <button
                 key={preset.id}
@@ -796,11 +833,17 @@ export default function AgentsPage() {
                   symbol={auditResult.symbol ?? shortAddress(auditResult.tokenMint)}
                   initialAssessment={auditResult.copyGuard}
                   label={
-                    auditResult.canExecute
-                      ? `Open ${auditResult.symbol ?? "token"} in Trade Drawer`
-                      : "Inspect block in Trade Drawer"
+                    auditResult.verdict === "UNMEASURED"
+                      ? `Inspect / quote ${auditResult.symbol ?? "token"}`
+                      : auditResult.canExecute
+                        ? `Open ${auditResult.symbol ?? "token"} in Trade Drawer`
+                        : "Inspect block in Trade Drawer"
                   }
-                  variant={auditResult.canExecute ? "primary" : "inline"}
+                  variant={
+                    auditResult.canExecute && auditResult.verdict !== "UNMEASURED"
+                      ? "primary"
+                      : "inline"
+                  }
                 />
               </div>
             </div>
@@ -810,12 +853,24 @@ export default function AgentsPage() {
               <div className="stat-cell">
                 <div className="kpi-label">canExecute</div>
                 <div
-                  className={`stat-value ${auditResult.canExecute ? "text-long" : "text-short"}`}
+                  className={`stat-value ${
+                    auditResult.verdict === "UNMEASURED"
+                      ? "text-muted"
+                      : auditResult.canExecute
+                        ? "text-long"
+                        : "text-short"
+                  }`}
                 >
                   {auditResult.canExecute ? "true" : "false"}
                 </div>
                 <div className="kpi-sub">
-                  {auditResult.canExecute ? "Swap simulation permitted" : "Hard execution block"}
+                  {auditResult.verdict === "BLOCKED" && auditResult.copyGuard.sellBlocked === false
+                    ? "BuyGuard blocked · salvage sell allowed"
+                    : auditResult.verdict === "UNMEASURED"
+                      ? "Unmeasured quote — verify before sizing"
+                      : auditResult.canExecute
+                        ? "Swap simulation permitted"
+                        : "Hard execution block (BuyGuard & ExitGuard)"}
                 </div>
               </div>
 
@@ -840,6 +895,10 @@ export default function AgentsPage() {
                 </div>
                 <div className="kpi-sub mono">
                   Size ${auditResult.quote?.tradeSizeUsd ?? auditResult.copyGuard.tradeSizeUsd}
+                  {auditResult.copyGuard.depthClip10kImpactBps !== undefined &&
+                  auditResult.copyGuard.depthClip10kImpactBps !== null
+                    ? ` · $10K: ${formatBps(auditResult.copyGuard.depthClip10kImpactBps)}`
+                    : ""}
                 </div>
               </div>
 
@@ -890,12 +949,19 @@ export default function AgentsPage() {
 
               {auditNotes.length > 0 ? (
                 <ul
-                  className={`control-list ${auditResult.canExecute ? "" : "control-list-bad"}`}
+                  className={`control-list ${auditResult.verdict === "BLOCKED" ? "control-list-bad" : ""}`}
                 >
                   {auditNotes.map((note) => (
                     <li key={note}>{note}</li>
                   ))}
                 </ul>
+              ) : auditResult.verdict === "UNMEASURED" ? (
+                <div className="meta-strip">
+                  <span className="text-muted">
+                    <span className="status-dot" aria-hidden="true" />
+                    No blocking Token-2022 extensions detected, but live liquidity/quote is UNMEASURED — verify before sizing.
+                  </span>
+                </div>
               ) : (
                 <div className="meta-strip">
                   <span className="text-long">
@@ -924,8 +990,8 @@ export default function AgentsPage() {
           <div style={{ minWidth: 0 }}>
             <h2 className="card-title">SolaSwarm agent skills catalog</h2>
             <p className="card-subtitle">
-              Eight live mainnet endpoints ready for agent tool-calling, with copyable
-              prompts and executable curl commands.
+              {AGENT_SKILLS.length} live mainnet endpoints ready for agent tool-calling, with
+              copyable prompts and executable curl commands.
             </p>
           </div>
 
@@ -1078,10 +1144,13 @@ export default function AgentsPage() {
                 {COINGECKO_ATTRIBUTION}
               </a>
               <span className="mono">
-                Formally verified by Vibestack (Quint + Dafny, 130/130 obligations proved)
+                Formally verified by Vibestack (Quint + Dafny, 168/168 obligations proved)
               </span>
             </div>
             <div className="meta-strip mono">
+              <Link href="/research" className="text-link">
+                /research →
+              </Link>
               <a href="/SKILL.md" target="_blank" rel="noopener noreferrer" className="text-link">
                 SKILL.md ↗
               </a>

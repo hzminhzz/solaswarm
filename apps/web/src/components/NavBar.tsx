@@ -15,6 +15,7 @@ const NAV_LINKS = [
   { href: "/rwas", label: "RWAs" },
   { href: "/agents", label: "Agents" },
   { href: "/proof-wall", label: "Proof Wall" },
+  { href: "/research", label: "Research" },
   { href: "/leaderboard", label: "Leaderboard" },
   { href: "/feed", label: "Feed" },
   { href: "/tape", label: "Tape" },

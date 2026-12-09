@@ -1,21 +1,34 @@
+import { address, none, some } from "@solana/kit";
+import {
+  AccountState,
+  extension,
+  getMintEncoder as getToken2022MintEncoder,
+  type ExtensionArgs,
+} from "@solana-program/token-2022";
 import {
   computeBlockingToken2022Flags,
   maxRoundTripImpactBps,
   minReserveCents,
+  TOKEN_2022_FLAG_MINT_AUTHORITY,
+  TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY,
+  TOKEN_2022_FLAG_UNKNOWN_EXTENSION,
 } from "@solaswarm/swarm-machine";
 import { Effect, Layer, Redacted } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWebHandler } from "../src/app.ts";
 import { AppConfig, DEFAULT_ALARM_INTERVAL_MS, type AppConfigShape } from "../src/config.ts";
 import {
+  CANONICAL_SETTLEMENT_ALLOWLIST_MINTS,
+  CURATED_RWA_ALLOWLIST_MINTS,
   CURATED_RWA_ASSETS,
   evaluateCopyGuard,
   type CopyGuardAuditResponse,
   type CopyGuardSimulateResponse,
+  type HealthResponse,
   type PortfolioResponse,
 } from "../src/domain/index.ts";
-import { RateLimiter } from "../src/rate-limit.ts";
+import { makeSharedRateLimiter, RateLimiter } from "../src/rate-limit.ts";
 import { CoinGeckoClient, type CoinGeckoClientShape } from "../src/services/coingecko.ts";
 import {
   JupiterClient,
@@ -29,9 +42,12 @@ import {
   type JupiterQuoteResponse,
 } from "../src/services/jupiter.ts";
 import {
+  decodeMintAccountBytes,
+  parseTokenAccountsByOwnerEntries,
   SolanaRpcClient,
   SolanaRpcError,
   SPL_TOKEN_PROGRAM_ADDRESS,
+  SYSTEM_PROGRAM_ADDRESS,
   TOKEN_2022_PROGRAM_ADDRESS,
   type MintAudit,
   type SimulateSwapParams,
@@ -58,14 +74,25 @@ function makeAudit(overrides: Partial<MintAudit>): MintAudit {
     extensionKinds: [] as ReadonlyArray<string>,
     transferFeeBps: 0,
     maxTransferFeeBps: 0,
+    transferFeeConfigAuthority: null,
     permanentDelegate: null,
     pausable: false,
     paused: false,
     defaultAccountStateFrozen: false,
     scaledUiMultiplier: null,
+    pendingScaledUiMultiplier: null,
+    pendingScaledUiEffectiveTs: null,
     nonTransferable: false,
     transferHookProgramId: null,
+    dormantHookAuthority: null,
+    mintCloseAuthority: null,
+    interestRateAuthority: null,
+    confidentialTransferMint: false,
+    confidentialMintBurn: false,
+    permissionedBurn: false,
+    unknownExtensionDiscriminants: [] as ReadonlyArray<number>,
     curatedRwaAllowlisted: false,
+    canonicalSettlementAllowlisted: false,
     ...overrides,
   };
 
@@ -83,6 +110,12 @@ function makeAudit(overrides: Partial<MintAudit>): MintAudit {
       freezeAuthority: base.freezeAuthority,
       mintAuthority: base.mintAuthority,
       curatedRwaAllowlisted: base.curatedRwaAllowlisted,
+      canonicalSettlementAllowlisted: base.canonicalSettlementAllowlisted,
+      unknownExtensionDiscriminants: base.unknownExtensionDiscriminants,
+      transferFeeConfigAuthority: base.transferFeeConfigAuthority,
+      mintCloseAuthority: base.mintCloseAuthority,
+      confidentialMintBurn: base.confidentialMintBurn,
+      permissionedBurn: base.permissionedBurn,
     });
 
   return {
@@ -269,6 +302,8 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
               message: `RPC upstream error x-cg-pro-api-key=${SECRET_KEY} SQLITE_ERROR at /home/quant/secret.ts:10:2`,
             }),
           ),
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () => Effect.succeed({ valid: false, owner: null }),
         findFirstSolFunder: () =>
           Effect.fail(
             new SolanaRpcError({
@@ -599,6 +634,9 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
               ),
             ),
           ),
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () =>
+          Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
         findFirstSolFunder: (w) =>
           Effect.succeed({
             walletAddress: w,
@@ -930,6 +968,9 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
               ),
             ),
           ),
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () =>
+          Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
         findFirstSolFunder: (w) =>
           Effect.succeed({
             walletAddress: w,
@@ -1051,7 +1092,7 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
       endpoints: { audit: { path: string }; simulate: { path: string } };
     };
     expect(schemaBody.service).toBe("solaswarm-copyguard");
-    expect(schemaBody.formalGuarantees.dafnyObligationsProved).toBe(130);
+    expect(schemaBody.formalGuarantees.dafnyObligationsProved).toBe(168);
     expect(schemaBody.metering.protocol).toBe("x402-ready / usage-metered");
     expect(schemaBody.metering.auditPlannedUnitPriceUsd).toBe(0.005);
     expect(schemaBody.metering.auditCoingeckoCreditsUsed).toBe(0);
@@ -1220,6 +1261,9 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
               ),
             ),
           ),
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () =>
+          Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
         findFirstSolFunder: (w) =>
           Effect.succeed({
             walletAddress: w,
@@ -1381,6 +1425,9 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
         getWalletTokenAccounts: () => Effect.succeed([]),
         auditMints: (mints) =>
           Effect.succeed(new Map(mints.map((m) => [m, makeAudit({ mint: m })]))),
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () =>
+          Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
         findFirstSolFunder: (w) =>
           Effect.succeed({
             walletAddress: w,
@@ -1491,5 +1538,1256 @@ describe("CopyGuard Safety Engine & Error Sanitization", () => {
     const bodyFallbackSell = (await rFallbackSell.json()) as CopyGuardSimulateResponse;
     expect(bodyFallbackSell.quote?.inputAmountRaw).toBe("10000000");
     expect(bodyFallbackSell.quote?.estimatedOutAmountRaw).toBe("9960000");
+  });
+
+  it("Phase A: Canonical settlement allowlist (USDC/USDT/PYUSD/JitoSOL/dSOL) -> SAFE flags=0, arbitrary SPL mintAuthority -> BLOCKED flags=512, Securitize NVDA -> BLOCKED sellBlocked=true flags=961", () => {
+    const AUTH_ADDR = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+    const canonicalMints = [
+      { sym: "USDC", mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
+      { sym: "USDT", mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" },
+      { sym: "PYUSD", mint: "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo" },
+      { sym: "JitoSOL", mint: "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn" },
+      { sym: "dSOL", mint: "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ" },
+    ];
+
+    for (const item of canonicalMints) {
+      expect(CANONICAL_SETTLEMENT_ALLOWLIST_MINTS.has(item.mint)).toBe(true);
+      const audit = makeAudit({
+        mint: item.mint,
+        tokenProgram: item.sym === "PYUSD" ? TOKEN_2022_PROGRAM_ADDRESS : SPL_TOKEN_PROGRAM_ADDRESS,
+        tokenProgramLabel: item.sym === "PYUSD" ? "Token-2022" : "SPL",
+        mintAuthority: AUTH_ADDR,
+        freezeAuthority: item.sym === "JitoSOL" || item.sym === "dSOL" ? null : AUTH_ADDR,
+        permanentDelegate: item.sym === "PYUSD" ? AUTH_ADDR : null,
+        canonicalSettlementAllowlisted: true,
+      });
+      expect(audit.blockingToken2022Flags).toBe(0);
+      const evalRes = evaluateCopyGuard({
+        mintAudit: audit,
+        symbol: item.sym,
+        poolReserveUsd: 10_000_000,
+        roundTripImpactBps: 12,
+      });
+      expect(evalRes.verdict).toBe("SAFE");
+      expect(evalRes.sellBlocked).toBe(false);
+      // Issuer restrictions remain transparent even though canonical allowlist does not force CAUTION
+      expect(evalRes.issuerRestrictions.length).toBeGreaterThanOrEqual(1);
+    }
+
+    // Arbitrary non-allowlisted SPL mint with active mintAuthority -> BLOCKED (flags: 512)
+    const arbitraryMintAudit = makeAudit({
+      mint: "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
+      mintAuthority: AUTH_ADDR,
+      canonicalSettlementAllowlisted: false,
+      curatedRwaAllowlisted: false,
+    });
+    expect(arbitraryMintAudit.blockingToken2022Flags).toBe(TOKEN_2022_FLAG_MINT_AUTHORITY);
+    const arbEval = evaluateCopyGuard({
+      mintAudit: arbitraryMintAudit,
+      poolReserveUsd: 1_000_000,
+      roundTripImpactBps: 20,
+    });
+    expect(arbEval.verdict).toBe("BLOCKED");
+    expect(arbEval.sellBlocked).toBe(false);
+
+    // Securitize NVDA negative control -> BLOCKED, sellBlocked=true, flags=961 (1+64+128+256+512)
+    expect(CURATED_RWA_ALLOWLIST_MINTS.has(SECURITIZE_FROZEN_MINT)).toBe(false);
+    const nvdaAudit = makeAudit({
+      mint: SECURITIZE_FROZEN_MINT,
+      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+      tokenProgramLabel: "Token-2022",
+      defaultAccountStateFrozen: true,
+      permanentDelegate: AUTH_ADDR,
+      pausable: true,
+      paused: false,
+      freezeAuthority: AUTH_ADDR,
+      mintAuthority: AUTH_ADDR,
+      curatedRwaAllowlisted: false,
+    });
+    expect(nvdaAudit.blockingToken2022Flags).toBe(961);
+    const nvdaEval = evaluateCopyGuard({
+      mintAudit: nvdaAudit,
+      symbol: "NVDA",
+      poolReserveUsd: 1_000_000,
+      roundTripImpactBps: 30,
+    });
+    expect(nvdaEval.verdict).toBe("BLOCKED");
+    expect(nvdaEval.sellBlocked).toBe(true);
+  });
+
+  it("Phase A: Binary Token-2022 TLV decoder fixes expired olderTransferFee, revoked PermanentDelegate/Pausable, dormant TransferHook (PUMP), mutable fee authority (2048), and unknown discriminant >= 29 (1024)", () => {
+    const t22Encoder = getToken2022MintEncoder();
+    const AUTH = address("7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU");
+    const ZERO = address(SYSTEM_PROGRAM_ADDRESS);
+
+    const encodeT22Mint = (exts: ReadonlyArray<ExtensionArgs>) =>
+      new Uint8Array(
+        t22Encoder.encode({
+          mintAuthority: none(),
+          supply: 1_000_000_000n,
+          decimals: 6,
+          isInitialized: true,
+          freezeAuthority: none(),
+          extensions: some([...exts]),
+        }),
+      );
+
+    // 1. Expired olderTransferFee (older=500, newer=100, currentEpoch=900 >= newerEpoch=850) + revoked configAuthority -> NO bit 16, NO bit 2048
+    const expiredFeeBytes = encodeT22Mint([
+      extension("TransferFeeConfig", {
+        transferFeeConfigAuthority: ZERO,
+        withdrawWithheldAuthority: ZERO,
+        withheldAmount: 0n,
+        olderTransferFee: { epoch: 800n, maximumFee: 5000n, transferFeeBasisPoints: 500 },
+        newerTransferFee: { epoch: 850n, maximumFee: 1000n, transferFeeBasisPoints: 100 },
+      }),
+    ]);
+    const expiredFeeAudit = decodeMintAccountBytes(
+      VALID_MINT_CLEAN,
+      TOKEN_2022_PROGRAM_ADDRESS,
+      expiredFeeBytes,
+      { currentEpoch: 900n, nowSec: 1_800_000_000n },
+    );
+    expect(expiredFeeAudit.transferFeeBps).toBe(100);
+    expect(expiredFeeAudit.maxTransferFeeBps).toBe(100);
+    expect(expiredFeeAudit.transferFeeConfigAuthority).toBeNull();
+    expect(expiredFeeAudit.blockingToken2022Flags).toBe(0);
+
+    // 2. Unallowlisted active transferFeeConfigAuthority -> BLOCKED (flags: 2048)
+    const mutableFeeBytes = encodeT22Mint([
+      extension("TransferFeeConfig", {
+        transferFeeConfigAuthority: AUTH,
+        withdrawWithheldAuthority: ZERO,
+        withheldAmount: 0n,
+        olderTransferFee: { epoch: 800n, maximumFee: 100n, transferFeeBasisPoints: 25 },
+        newerTransferFee: { epoch: 850n, maximumFee: 100n, transferFeeBasisPoints: 25 },
+      }),
+    ]);
+    const mutableFeeAudit = decodeMintAccountBytes(
+      VALID_MINT_CLEAN,
+      TOKEN_2022_PROGRAM_ADDRESS,
+      mutableFeeBytes,
+      { currentEpoch: 900n, nowSec: 1_800_000_000n },
+    );
+    expect(mutableFeeAudit.transferFeeConfigAuthority).toBe(String(AUTH));
+    expect(mutableFeeAudit.blockingToken2022Flags).toBe(
+      TOKEN_2022_FLAG_MUTABLE_TRANSFER_FEE_AUTHORITY,
+    );
+
+    // 3. Revoked PermanentDelegate (1111...1111) & revoked PausableConfig (authority=None, paused=false) -> NO false block
+    const revokedControlsBytes = encodeT22Mint([
+      extension("PermanentDelegate", { delegate: ZERO }),
+      extension("PausableConfig", { authority: none(), paused: false }),
+    ]);
+    const revokedControlsAudit = decodeMintAccountBytes(
+      VALID_MINT_CLEAN,
+      TOKEN_2022_PROGRAM_ADDRESS,
+      revokedControlsBytes,
+      { currentEpoch: 900n, nowSec: 1_800_000_000n },
+    );
+    expect(revokedControlsAudit.permanentDelegate).toBeNull();
+    expect(revokedControlsAudit.pausable).toBe(false);
+    expect(revokedControlsAudit.paused).toBe(false);
+    expect(revokedControlsAudit.blockingToken2022Flags).toBe(0);
+
+    // 4. PUMP-style dormant TransferHook (programId=1111...1111, authority=active) -> flags=0, CAUTION (NEVER SAFE, NEVER BLOCKED), sellBlocked=false
+    const pumpDormantBytes = encodeT22Mint([
+      extension("TransferHook", { authority: AUTH, programId: ZERO }),
+    ]);
+    const pumpAudit = decodeMintAccountBytes(
+      "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      TOKEN_2022_PROGRAM_ADDRESS,
+      pumpDormantBytes,
+      { currentEpoch: 900n, nowSec: 1_800_000_000n },
+    );
+    expect(pumpAudit.transferHookProgramId).toBeNull();
+    expect(pumpAudit.dormantHookAuthority).toBe(String(AUTH));
+    expect(pumpAudit.blockingToken2022Flags).toBe(0);
+    const pumpEval = evaluateCopyGuard({
+      mintAudit: pumpAudit,
+      symbol: "PUMP",
+      poolReserveUsd: 5_000_000,
+      roundTripImpactBps: 25,
+    });
+    expect(pumpEval.verdict).toBe("CAUTION");
+    expect(pumpEval.sellBlocked).toBe(false);
+    expect(pumpEval.reasons.some((r) => r.includes("DORMANT_TRANSFER_HOOK_AUTHORITY"))).toBe(true);
+
+    // 5. Unknown Token-2022 discriminant >= 29 -> decodes safely without throwing, fail-closed BLOCKED (flags: 1024)
+    const baseWithFrozen = encodeT22Mint([
+      extension("DefaultAccountState", { state: AccountState.Initialized }),
+    ]);
+    // Append unknown TLV: type=29 (u16le), len=4 (u16le), payload=[1,2,3,4]
+    const withUnknownTlv = new Uint8Array(baseWithFrozen.length + 8);
+    withUnknownTlv.set(baseWithFrozen, 0);
+    const dv = new DataView(withUnknownTlv.buffer);
+    dv.setUint16(baseWithFrozen.length, 29, true);
+    dv.setUint16(baseWithFrozen.length + 2, 4, true);
+    withUnknownTlv.set([1, 2, 3, 4], baseWithFrozen.length + 4);
+
+    const unknownExtAudit = decodeMintAccountBytes(
+      VALID_MINT_CLEAN,
+      TOKEN_2022_PROGRAM_ADDRESS,
+      withUnknownTlv,
+      { currentEpoch: 900n, nowSec: 1_800_000_000n },
+    );
+    expect(unknownExtAudit.unknownExtensionDiscriminants).toEqual([29]);
+    expect(unknownExtAudit.blockingToken2022Flags).toBe(TOKEN_2022_FLAG_UNKNOWN_EXTENSION);
+    const unknownEval = evaluateCopyGuard({
+      mintAudit: unknownExtAudit,
+      poolReserveUsd: 5_000_000,
+      roundTripImpactBps: 20,
+    });
+    expect(unknownEval.verdict).toBe("BLOCKED");
+    expect(unknownEval.reasons.some((r) => r.includes("29"))).toBe(true);
+  });
+
+  it("Phase A: ScaledUiAmount (0.10x, 10.0x, 1.0075x) preserved from RPC uiAmount across multi-ATA, and CoinGecko fallback divides by scaledUiMultiplier", async () => {
+    // 1. Direct RPC jsonParsed parser preserves ScaledUiAmount & sums multi-ATA
+    const parsed = parseTokenAccountsByOwnerEntries(
+      [
+        {
+          account: {
+            data: {
+              parsed: {
+                info: {
+                  mint: "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W", // SPYx 1.0075x across 2 ATAs
+                  state: "initialized",
+                  tokenAmount: { amount: "100000000", decimals: 8, uiAmount: 1.0075, uiAmountString: "1.0075" },
+                },
+              },
+            },
+          },
+        },
+        {
+          account: {
+            data: {
+              parsed: {
+                info: {
+                  mint: "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W",
+                  state: "initialized",
+                  tokenAmount: { amount: "200000000", decimals: 8, uiAmount: 2.015, uiAmountString: "2.015" },
+                },
+              },
+            },
+          },
+        },
+        {
+          account: {
+            data: {
+              parsed: {
+                info: {
+                  mint: "ANTHROPIC1111111111111111111111111111111111", // 10x
+                  state: "initialized",
+                  tokenAmount: { amount: "1000000", decimals: 6, uiAmount: 10.0, uiAmountString: "10.0" },
+                },
+              },
+            },
+          },
+        },
+        {
+          account: {
+            data: {
+              parsed: {
+                info: {
+                  mint: "OPNW111111111111111111111111111111111111111", // 0.10x
+                  state: "initialized",
+                  tokenAmount: { amount: "10000000", decimals: 6, uiAmount: 1.0, uiAmountString: "1.0" },
+                },
+              },
+            },
+          },
+        },
+      ],
+      TOKEN_2022_PROGRAM_ADDRESS,
+      "Token-2022",
+    );
+
+    const spyx = parsed.find((r) => r.mint === "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W");
+    const anth = parsed.find((r) => r.mint === "ANTHROPIC1111111111111111111111111111111111");
+    const opnw = parsed.find((r) => r.mint === "OPNW111111111111111111111111111111111111111");
+    expect(spyx?.ataCount).toBe(2);
+    expect(spyx?.amountRaw).toBe("300000000");
+    expect(spyx?.uiAmount).toBeCloseTo(3.0225, 6);
+    expect(anth?.uiAmount).toBeCloseTo(10.0, 6);
+    expect(opnw?.uiAmount).toBeCloseTo(1.0, 6);
+
+    // 2. CoinGecko fallback in /v1/portfolio divides synthesized balanceRaw by scaledUiMultiplier (10.0x)
+    const SCALED_MINT = "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp";
+    const mockCg: CoinGeckoClientShape = {
+      getMegafilterPools: () => Effect.succeed([]),
+      getTokenTopTraders: () => Effect.succeed([]),
+      getWalletPnl: (w) =>
+        Effect.succeed({ walletAddress: w, totalRealizedPnlUsd: 0, totalUnrealizedPnlUsd: 0, totalTokens: 0, tokenStats: [] }),
+      getWalletTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+      getTokenTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+      getTokenTopHolders: (t) => Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
+      getTokensMulti: () => Effect.succeed([]),
+      getTokenInfo: (t) =>
+        Effect.succeed({
+          address: t, symbol: null, name: null, decimals: null, imageUrl: null,
+          coingeckoCoinId: null, gtScore: null, gtScoreDetails: null, websites: [], socials: {}, description: null,
+        }),
+      getPoolOhlcv: () => Effect.succeed([]),
+      getWalletTransfers: () => Effect.succeed({ transfers: [], nextCursor: null }),
+      getCoinsMarkets: () => Effect.succeed([]),
+      getWalletBalances: (w) =>
+        Effect.succeed({
+          walletAddress: w,
+          totalValueUsd: 1000,
+          totalHoldings: 1,
+          balances: [
+            {
+              rawAddress: SCALED_MINT,
+              mint: SCALED_MINT,
+              tokenType: "non_native",
+              isNative: false,
+              symbol: "AAPLx",
+              name: "Apple xStock",
+              decimals: 6,
+              balanceRaw: null, // forces fallback synthesis from balanceUi / scaledUiMultiplier!
+              balanceUi: 100, // display = 100 at 10x -> true raw = 10 * 10^6 = 10_000_000
+              priceUsd: 10,
+              valueUsd: 1000,
+              h24PriceChangePercentage: 0,
+              totalReserveInUsd: 500_000,
+            },
+          ],
+        }),
+    };
+
+    const rpcFallback = Layer.succeed(
+      SolanaRpcClient,
+      SolanaRpcClient.of({
+        getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000000" }),
+        getSolBalance: () => Effect.succeed({ lamports: 0n, sol: 0 }),
+        getWalletTokenAccounts: () =>
+          Effect.fail(new SolanaRpcError({ method: "getTokenAccountsByOwner", message: "429" })),
+        auditMints: (mints) =>
+          Effect.succeed(
+            new Map(
+              mints.map((m) => [
+                m,
+                makeAudit({
+                  mint: m,
+                  tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+                  tokenProgramLabel: "Token-2022",
+                  scaledUiMultiplier: 10.0,
+                  curatedRwaAllowlisted: true,
+                }),
+              ]),
+            ),
+          ),
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () => Effect.succeed({ valid: false, owner: null }),
+        findFirstSolFunder: (w) =>
+          Effect.succeed({
+            walletAddress: w, funderAddress: null, rootFunderAddress: null, hopChain: [],
+            fundingSignature: null, fundingBlockTime: null, fundingLamports: null,
+            historyTruncated: true, signaturesScanned: 0, method: "none",
+          }),
+        simulateSwapTransaction: () =>
+          Effect.fail(new SolanaRpcError({ method: "simulateSwapTransaction", message: "unused" })),
+      }),
+    );
+
+    const web = createWebHandler(["http://localhost:3000"], {
+      appConfig: Layer.succeed(AppConfig, {
+        host: "127.0.0.1", port: 8787, corsOrigin: "http://localhost:3000", corsOrigins: ["http://localhost:3000"],
+        coingeckoApiKey: undefined, solanaRpcUrl: "https://api.mainnet-beta.solana.com",
+        jupiterApiBaseUrl: "https://lite-api.jup.ag", jupiterApiKey: undefined, jupiterMinSpacingMs: 0,
+        dailyCoingeckoCreditBudget: 1000, dailyDiagnoseCreditBudget: 100, alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+      }),
+      coinGecko: Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(mockCg)),
+      solanaRpc: rpcFallback,
+      rateLimiter: RateLimiter.makeLayer({ generalMax: 50, expensiveMax: 50 }),
+    });
+    disposers.push(web.dispose);
+
+    const rPort = await web.handler(new Request(`http://localhost/v1/portfolio/${TEST_WALLET}`));
+    expect(rPort.status).toBe(200);
+    const portBody = (await rPort.json()) as PortfolioResponse;
+    const row = portBody.holdings.find((h) => h.mint === SCALED_MINT);
+    expect(row?.balanceUi).toBe(100);
+    expect(row?.scaledUiMultiplier).toBe(10);
+    expect(row?.balanceRaw).toBe("10000000");
+  });
+
+  it("Phase A: CAPY null-impact -> UNMEASURED (never SAFE), salvage sell executes at 566 bps, 5M COPE decoupled sell gated, tokenMint===inputMint -> 400, $10k depth cliff, sim.err!==null -> canExecute:false, and feeAccount owner guard", async () => {
+    const CAPY_MINT = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
+    const COPE_MINT = "8HGyAAB1yoM1ttS7pXjHMa3dukTFGQggnFFH3hJZgzQh";
+    const SHDW_MINT = "SHDWyBxihqiCj6YekG2GUr7wqKLeLAMK1gHZck9pL6y";
+    const PUMP_MINT = "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn";
+    const AUTH = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+
+    // 1. CAPY with null impact -> UNMEASURED (never SAFE), sellBlocked: false
+    const capyUnmeasured = evaluateCopyGuard({
+      mintAudit: makeAudit({ mint: CAPY_MINT }),
+      symbol: "CAPY",
+      poolReserveUsd: null,
+      roundTripImpactBps: null,
+    });
+    expect(capyUnmeasured.verdict).toBe("UNMEASURED");
+    expect(capyUnmeasured.sellBlocked).toBe(false);
+    expect(capyUnmeasured.reasons.some((r) => r.includes("Clean mint safety"))).toBe(false);
+
+    let simShouldFail = false;
+    let feeAccountOwner = "FeeTreasuryOwner111111111111111111111111111";
+
+    const mockJupiter: JupiterClientShape = {
+      quote: (params) => {
+        if (params.inputMint === CAPY_MINT) {
+          return Effect.succeed({
+            inputMint: params.inputMint,
+            inAmount: String(params.amountRaw),
+            outputMint: params.outputMint,
+            outAmount: "45000000",
+            priceImpactPct: "0.0566", // 566 bps salvage sell!
+            routePlan: [{ swapInfo: { label: "Raydium" }, percent: 100 }],
+          });
+        }
+        if (params.inputMint === COPE_MINT) {
+          return Effect.succeed({
+            inputMint: params.inputMint,
+            inAmount: String(params.amountRaw),
+            outputMint: params.outputMint,
+            outAmount: "85000000",
+            priceImpactPct: "0.042", // 420 bps decoupled exact-raw sell!
+            routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+          });
+        }
+        return Effect.succeed({
+          inputMint: params.inputMint,
+          inAmount: String(params.amountRaw),
+          outputMint: params.outputMint,
+          outAmount: "995000000",
+          priceImpactPct: "0.001",
+          routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+        });
+      },
+      buildSwap: () =>
+        Effect.succeed({
+          swapTransaction: SAMPLE_SWAP_TX_B64,
+          lastValidBlockHeight: 390_009_000,
+        }),
+      quoteRoundTripImpact: ({ tokenMint, usdcAmountUsd, inputMint, inputAmountRaw }) => {
+        const settleMint = inputMint ?? USDC_MINT;
+        const inRaw = String(inputAmountRaw ?? Math.round(usdcAmountUsd * 1_000_000));
+        // CAPY has 566 bps RT impact (BuyGuard BLOCKED, ExitGuard permits salvage sell!)
+        // SHDW passes $1k at 90 bps, but hits 923 bps on $10,000 depth cliff probe -> CAUTION!
+        const impactBps =
+          tokenMint === CAPY_MINT
+            ? 566
+            : tokenMint === SHDW_MINT && usdcAmountUsd >= 10_000
+              ? 923
+              : tokenMint === COPE_MINT
+                ? 75
+                : 35;
+        const exitRaw = String(Math.round(Number(inRaw) * (1 - impactBps / 10_000)));
+        const buyQuote: JupiterQuoteResponse = {
+          inputMint: settleMint,
+          inAmount: inRaw,
+          outputMint: tokenMint,
+          outAmount: "500000000",
+          priceImpactPct: "0.002",
+          routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+        };
+        const sellQuote: JupiterQuoteResponse = {
+          inputMint: tokenMint,
+          inAmount: "500000000",
+          outputMint: settleMint,
+          outAmount: exitRaw,
+          priceImpactPct: "0.002",
+          routePlan: [{ swapInfo: { label: "Raydium" }, percent: 100 }],
+        };
+        return Effect.succeed({
+          tokenMint,
+          inputMint: settleMint,
+          inputAmountRaw: inRaw,
+          usdcAmountUsd,
+          entryOutAmountRaw: "500000000",
+          exitUsdcAmountRaw: exitRaw,
+          roundTripImpactBps: impactBps,
+          buyPriceImpactPct: 0.002,
+          sellPriceImpactPct: 0.002,
+          routeDexes: ["Orca", "Raydium"],
+          buyQuote,
+          sellQuote,
+        });
+      },
+    };
+
+    const mockRpc = Layer.succeed(
+      SolanaRpcClient,
+      SolanaRpcClient.of({
+        getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000000" }),
+        getSolBalance: () => Effect.succeed({ lamports: 5_000_000_000n, sol: 5 }),
+        getWalletTokenAccounts: () => Effect.succeed([]),
+        auditMints: (mints) =>
+          Effect.succeed(
+            new Map(
+              mints.map((m) =>
+                m === PUMP_MINT
+                  ? [
+                      m,
+                      makeAudit({
+                        mint: PUMP_MINT,
+                        tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+                        tokenProgramLabel: "Token-2022",
+                        dormantHookAuthority: AUTH,
+                      }),
+                    ]
+                  : [m, makeAudit({ mint: m })],
+              ),
+            ),
+          ),
+        getTop10HolderPct: () => Effect.succeed(22.5),
+        validateFeeAccount: () => Effect.succeed({ valid: true, owner: feeAccountOwner }),
+        findFirstSolFunder: (w) =>
+          Effect.succeed({
+            walletAddress: w, funderAddress: null, rootFunderAddress: null, hopChain: [],
+            fundingSignature: null, fundingBlockTime: null, fundingLamports: null,
+            historyTruncated: true, signaturesScanned: 0, method: "none",
+          }),
+        simulateSwapTransaction: ({ outputTokenProgram }) =>
+          Effect.succeed({
+            destAta: "DestAta1111111111111111111111111111111111111",
+            destTokenProgram: outputTokenProgram,
+            err: simShouldFail ? { InstructionError: [2, { Custom: 6001 }] } : null,
+            unitsConsumed: 120_000,
+            postTokenBalancesReturned: true,
+            destAtaDeltaRaw: simShouldFail ? 0n : 45_000_000n,
+            logsPreview: [],
+          }),
+      }),
+    );
+
+    const web = createWebHandler(["http://localhost:3000"], {
+      appConfig: Layer.succeed(AppConfig, {
+        host: "127.0.0.1", port: 8787, corsOrigin: "http://localhost:3000", corsOrigins: ["http://localhost:3000"],
+        coingeckoApiKey: undefined, solanaRpcUrl: "https://api.mainnet-beta.solana.com",
+        jupiterApiBaseUrl: "https://lite-api.jup.ag", jupiterApiKey: undefined, jupiterMinSpacingMs: 0,
+        dailyCoingeckoCreditBudget: 1000, dailyDiagnoseCreditBudget: 100, alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+        swapPlatformFeeBps: 35, swapFeeAccountUsdc: FEE_ATA_USDC, swapFeeAccountSol: FEE_ATA_SOL,
+      }),
+      jupiter: Layer.succeed(JupiterClient, JupiterClient.of(mockJupiter)),
+      solanaRpc: mockRpc,
+      rateLimiter: RateLimiter.makeLayer({ generalMax: 50, expensiveMax: 50 }),
+    });
+    disposers.push(web.dispose);
+
+    // 2. tokenMint === inputMint -> 400 on both /audit and /simulate
+    const rSameAudit = await web.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: USDC_MINT, inputMint: USDC_MINT }),
+      }),
+    );
+    expect(rSameAudit.status).toBe(400);
+
+    const rSameSim = await web.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: SOL_NATIVE_MINT, inputMint: SOL_NATIVE_MINT, amountUsd: 100 }),
+      }),
+    );
+    expect(rSameSim.status).toBe(400);
+
+    // 3. CAPY salvage sell executes at 566 bps (verdict=BLOCKED, sellBlocked=false, simulation built!)
+    const rCapySalvage = await web.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: CAPY_MINT,
+          inputMint: SOL_NATIVE_MINT,
+          side: "sell",
+          tokenAmountRaw: "1000000000",
+          amountUsd: 10,
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rCapySalvage.status).toBe(200);
+    const capyBody = (await rCapySalvage.json()) as CopyGuardSimulateResponse;
+    expect(capyBody.copyGuard.verdict).toBe("BLOCKED");
+    expect(capyBody.copyGuard.sellBlocked).toBe(false);
+    expect(capyBody.canExecute).toBe(true);
+    expect(capyBody.simulation).not.toBeNull();
+    expect(capyBody.quote?.exitUsdcAmountRaw).toBeNull(); // SOL settlement -> exitUsdcAmountRaw MUST be null!
+    expect(capyBody.quote?.sellPriceImpactPct).toBeCloseTo(0.0566, 4);
+
+    // 4. 5M COPE decoupled sell (amountUsd: 1 -> $10 RT probe is 75 bps, but exact sell is 420 bps -> NEVER SAFE!)
+    const rCope = await web.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: COPE_MINT,
+          inputMint: USDC_MINT,
+          side: "sell",
+          tokenAmountRaw: "5000000000000",
+          amountUsd: 1,
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rCope.status).toBe(200);
+    const copeBody = (await rCope.json()) as CopyGuardSimulateResponse;
+    expect(copeBody.copyGuard.verdict).toBe("BLOCKED");
+    expect(copeBody.copyGuard.sellBlocked).toBe(false);
+    expect(copeBody.copyGuard.reasons.some((r) => r.includes("420 bps"))).toBe(true);
+    expect(copeBody.canExecute).toBe(true);
+    expect(copeBody.simulation).not.toBeNull();
+
+    // 5. SHDW $10k depth-cliff probe catches 923 bps -> CAUTION (never SAFE!)
+    const rShdw = await web.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: SHDW_MINT, tradeSizeUsd: 1000 }),
+      }),
+    );
+    expect(rShdw.status).toBe(200);
+    const shdwBody = (await rShdw.json()) as CopyGuardAuditResponse;
+    expect(shdwBody.verdict).toBe("CAUTION");
+    expect(shdwBody.copyGuard.depthClip10kImpactBps).toBe(923);
+
+    // 6. PUMP dormant TransferHook authority -> CAUTION_DORMANT_HOOK
+    const rPump = await web.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ tokenMint: PUMP_MINT, tradeSizeUsd: 1000 }),
+      }),
+    );
+    expect(rPump.status).toBe(200);
+    const pumpBody = (await rPump.json()) as CopyGuardAuditResponse;
+    expect(pumpBody.verdict).toBe("CAUTION");
+    expect(pumpBody.machineCode).toBe("CAUTION_DORMANT_HOOK");
+
+    // 7. Reverting simulation (sim.err !== null) -> returns simulation.err, canExecute=false, increments blockedRefusalCount
+    const healthBeforeErr = (await (
+      await web.handler(new Request("http://localhost/v1/health"))
+    ).json()) as HealthResponse;
+    simShouldFail = true;
+    const rSimErr = await web.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          inputMint: USDC_MINT,
+          side: "buy",
+          amountUsd: 100,
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rSimErr.status).toBe(200);
+    const simErrBody = (await rSimErr.json()) as CopyGuardSimulateResponse;
+    expect(simErrBody.canExecute).toBe(false);
+    expect(simErrBody.simulation?.err).not.toBeNull();
+    const healthAfterErr = (await (
+      await web.handler(new Request("http://localhost/v1/health"))
+    ).json()) as HealthResponse;
+    expect(healthAfterErr.copyGuardExec?.blockedRefusalCount).toBe(
+      (healthBeforeErr.copyGuardExec?.blockedRefusalCount ?? 0) + 1,
+    );
+    expect(healthAfterErr.copyGuardExec?.simExecutionCount).toBe(
+      healthBeforeErr.copyGuardExec?.simExecutionCount,
+    );
+    simShouldFail = false;
+
+    // 8. Native SOL swap with feeAccount.owner === userPublicKey -> HTTP 400 (prevents wSOL ATA closure!)
+    feeAccountOwner = TEST_WALLET;
+    const rFeeCollision = await web.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          inputMint: SOL_NATIVE_MINT,
+          side: "buy",
+          amountUsd: 100,
+          userPublicKey: TEST_WALLET,
+        }),
+      }),
+    );
+    expect(rFeeCollision.status).toBe(400);
+  });
+
+  it("Phase A: SolanaRpcClient sell->SOL computes native lamport delta, isolateErrors skips closed/wrong-owner mints, and shared RateLimiter persists across runtime refreshes", async () => {
+    // 1. Intercept global fetch to test real SolanaRpcClient.layer simulateSwapTransaction (sell->SOL) & auditMints(isolateErrors)
+    const cleanSplBytes = new Uint8Array(82);
+    cleanSplBytes[44] = 6; // decimals=6
+    cleanSplBytes[45] = 1; // isInitialized=true
+    const cleanSplB64 = Buffer.from(cleanSplBytes).toString("base64");
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: unknown[];
+      };
+      let result: unknown = null;
+      if (reqBody.method === "getBalance") {
+        result = { context: { slot: 390_000_000 }, value: 2_000_000_000 }; // 2 SOL pre-balance
+      } else if (reqBody.method === "simulateTransaction") {
+        result = {
+          context: { slot: 390_000_001 },
+          value: {
+            err: null,
+            unitsConsumed: 95_000,
+            logs: ["Program log: Unwrap SOL"],
+            accounts: [
+              { lamports: 2_350_000_000, owner: SYSTEM_PROGRAM_ADDRESS, data: ["", "base64"] }, // +0.35 SOL post!
+              null,
+            ],
+          },
+        };
+      } else if (reqBody.method === "getEpochInfo") {
+        result = { epoch: 900, absoluteSlot: 390_000_000 };
+      } else if (reqBody.method === "getMultipleAccounts") {
+        // 3 mints: [valid SPL, closed(null), wrong owner(system)]
+        result = {
+          context: { slot: 390_000_000 },
+          value: [
+            { owner: SPL_TOKEN_PROGRAM_ADDRESS, data: [cleanSplB64, "base64"], lamports: 1_461_600 },
+            null,
+            { owner: SYSTEM_PROGRAM_ADDRESS, data: ["", "base64"], lamports: 1_000_000 },
+          ],
+        };
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: reqBody.id, result }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const rpcLayer = SolanaRpcClient.layer.pipe(
+        Layer.provide(
+          Layer.succeed(AppConfig, {
+            host: "127.0.0.1", port: 8787, corsOrigin: "http://localhost:3000", corsOrigins: ["http://localhost:3000"],
+            coingeckoApiKey: undefined, solanaRpcUrl: "https://mock-rpc.local",
+            jupiterApiBaseUrl: "https://lite-api.jup.ag", jupiterApiKey: undefined, jupiterMinSpacingMs: 0,
+            dailyCoingeckoCreditBudget: 1000, dailyDiagnoseCreditBudget: 100, alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+          }),
+        ),
+      );
+
+      const { simRes, batchMap } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const rpc = yield* SolanaRpcClient;
+          const simRes = yield* rpc.simulateSwapTransaction({
+            swapTransactionBase64: SAMPLE_SWAP_TX_B64,
+            walletAddress: TEST_WALLET,
+            outputMint: SOL_NATIVE_MINT,
+            outputTokenProgram: SPL_TOKEN_PROGRAM_ADDRESS,
+          });
+          const batchMap = yield* rpc.auditMints(
+            [VALID_MINT_CLEAN, FEE_ATA_USDC, FEE_ATA_SOL],
+            { isolateErrors: true },
+          );
+          return { simRes, batchMap };
+        }).pipe(Effect.provide(rpcLayer)),
+      );
+
+      expect(simRes.destAtaDeltaRaw).toBe(350_000_000n);
+      expect(simRes.destAta).toBe(TEST_WALLET);
+      expect(batchMap.size).toBe(1);
+      expect(batchMap.has(VALID_MINT_CLEAN)).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // 2. Shared RateLimiter preserves window across rebuilt web handlers (simulating 15s Worker isolate refresh)
+    const sharedLimiterLayer = Layer.succeed(
+      RateLimiter,
+      makeSharedRateLimiter({ generalMax: 2, expensiveMax: 2, windowMs: 60_000 }),
+    );
+    const handler1 = createWebHandler(["http://localhost:3000"], { rateLimiter: sharedLimiterLayer });
+    const handler2 = createWebHandler(["http://localhost:3000"], { rateLimiter: sharedLimiterLayer });
+    disposers.push(handler1.dispose, handler2.dispose);
+
+    const ipHeaders = { "cf-connecting-ip": "203.0.113.42" };
+    expect((await handler1.handler(new Request("http://localhost/v1/copyguard/schema", { headers: ipHeaders }))).status).toBe(200);
+    expect((await handler1.handler(new Request("http://localhost/v1/copyguard/schema", { headers: ipHeaders }))).status).toBe(200);
+    // Rebuilt handler #2 shares the same rate-limit bucket -> 3rd request MUST return 429!
+    expect((await handler2.handler(new Request("http://localhost/v1/copyguard/schema", { headers: ipHeaders }))).status).toBe(429);
+  });
+
+  it("Phase A review regressions: canonical top10 exemption, unknown TLV before Frozen, empty priceImpactPct, 503 SOL price fallback, real getTop10HolderPct + validateFeeAccount, and portfolio sellBlocked + mintAudit decimals", async () => {
+    const DSOL_MINT = "Dso1bDeDjCQxTrWHqUUi63oBvV7Mdm6WaobLbQ7gnPQ";
+    const AUTH = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+
+    // 1. Canonical settlement (dSOL) with structural >60% top10 vault concentration stays SAFE while surfacing top10HolderPct
+    const dsolEval = evaluateCopyGuard({
+      mintAudit: makeAudit({
+        mint: DSOL_MINT,
+        mintAuthority: AUTH,
+        canonicalSettlementAllowlisted: true,
+      }),
+      symbol: "dSOL",
+      poolReserveUsd: null,
+      roundTripImpactBps: 18,
+      top10HolderPct: 78.4,
+    });
+    expect(dsolEval.verdict).toBe("SAFE");
+    expect(dsolEval.top10HolderPct).toBe(78.4);
+
+    // Non-allowlisted mint with >60% top10 concentration still gets CAUTION
+    const concentratedNonCanonical = evaluateCopyGuard({
+      mintAudit: makeAudit({ mint: VALID_MINT_CLEAN }),
+      symbol: "WHALE",
+      poolReserveUsd: 500_000,
+      roundTripImpactBps: 18,
+      top10HolderPct: 78.4,
+    });
+    expect(concentratedNonCanonical.verdict).toBe("CAUTION");
+
+    // 2. Unknown discriminant >= 29 placed BEFORE known DefaultAccountState=Frozen decodes BOTH and deduplicates repeated unknowns
+    const t22Encoder = getToken2022MintEncoder();
+    const baseClean = new Uint8Array(
+      t22Encoder.encode({
+        mintAuthority: none(),
+        supply: 1_000_000n,
+        decimals: 6,
+        isInitialized: true,
+        freezeAuthority: none(),
+        extensions: some([extension("DefaultAccountState", { state: AccountState.Frozen })]),
+      }),
+    );
+    const frozenTlv = baseClean.slice(166); // [6, 0, 1, 0, 2]
+    const mixedBytes = new Uint8Array(166 + 8 + 8 + frozenTlv.length);
+    mixedBytes.set(baseClean.subarray(0, 166), 0);
+    const dv = new DataView(mixedBytes.buffer);
+    // Two repeated unknown TLV type=29 entries before the Frozen TLV
+    dv.setUint16(166, 29, true);
+    dv.setUint16(168, 4, true);
+    mixedBytes.set([1, 2, 3, 4], 170);
+    dv.setUint16(174, 29, true);
+    dv.setUint16(176, 4, true);
+    mixedBytes.set([5, 6, 7, 8], 178);
+    mixedBytes.set(frozenTlv, 182);
+
+    const mixedAudit = decodeMintAccountBytes(
+      VALID_MINT_CLEAN,
+      TOKEN_2022_PROGRAM_ADDRESS,
+      mixedBytes,
+      { currentEpoch: 900n, nowSec: 1_800_000_000n },
+    );
+    expect(mixedAudit.unknownExtensionDiscriminants).toEqual([29]);
+    expect(mixedAudit.defaultAccountStateFrozen).toBe(true);
+    expect(mixedAudit.blockingToken2022Flags).toBe(TOKEN_2022_FLAG_UNKNOWN_EXTENSION | 1);
+    const mixedEval = evaluateCopyGuard({
+      mintAudit: mixedAudit,
+      poolReserveUsd: 1_000_000,
+      roundTripImpactBps: 20,
+    });
+    expect(mixedEval.verdict).toBe("BLOCKED");
+    expect(mixedEval.sellBlocked).toBe(true);
+
+    // 3. Real SolanaRpcClient.layer: getTop10HolderPct (exact + 429 null + zero supply) and validateFeeAccount (valid + cache + invalid)
+    let getAccountInfoCalls = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const reqBody = JSON.parse(String(init?.body ?? "{}")) as {
+        id: number;
+        method: string;
+        params?: unknown[];
+      };
+      if (reqBody.method === "getTokenLargestAccounts") {
+        const mintArg = String(reqBody.params?.[0] ?? "");
+        if (mintArg === FEE_ATA_SOL) {
+          return new Response("Too Many Requests", { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: reqBody.id,
+            result: {
+              context: { slot: 390_000_000 },
+              value: [
+                { address: "Acc1", amount: "250000000", decimals: 6 },
+                { address: "Acc2", amount: "150000000", decimals: 6 },
+              ],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (reqBody.method === "getAccountInfo") {
+        getAccountInfoCalls += 1;
+        const acctArg = String(reqBody.params?.[0] ?? "");
+        if (acctArg === FEE_ATA_USDC) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqBody.id,
+              result: {
+                context: { slot: 390_000_000 },
+                value: {
+                  owner: SPL_TOKEN_PROGRAM_ADDRESS,
+                  lamports: 2_039_280,
+                  data: {
+                    program: "spl-token",
+                    parsed: {
+                      type: "account",
+                      info: {
+                        mint: USDC_MINT,
+                        owner: AUTH,
+                        state: "initialized",
+                      },
+                    },
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // Wrong mint or uninitialized -> invalid
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: reqBody.id,
+            result: {
+              context: { slot: 390_000_000 },
+              value: {
+                owner: SPL_TOKEN_PROGRAM_ADDRESS,
+                lamports: 2_039_280,
+                data: {
+                  program: "spl-token",
+                  parsed: {
+                    type: "account",
+                    info: {
+                      mint: VALID_MINT_CLEAN,
+                      owner: AUTH,
+                      state: "frozen",
+                    },
+                  },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: reqBody.id, result: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    try {
+      const rpcLayer = SolanaRpcClient.layer.pipe(
+        Layer.provide(
+          Layer.succeed(AppConfig, {
+            host: "127.0.0.1", port: 8787, corsOrigin: "http://localhost:3000", corsOrigins: ["http://localhost:3000"],
+            coingeckoApiKey: undefined, solanaRpcUrl: "https://mock-rpc.local",
+            jupiterApiBaseUrl: "https://lite-api.jup.ag", jupiterApiKey: undefined, jupiterMinSpacingMs: 0,
+            dailyCoingeckoCreditBudget: 1000, dailyDiagnoseCreditBudget: 100, alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+          }),
+        ),
+      );
+
+      const rpcChecks = await Effect.runPromise(
+        Effect.gen(function* () {
+          const rpc = yield* SolanaRpcClient;
+          const pct = yield* rpc.getTop10HolderPct(VALID_MINT_CLEAN, "1000000000");
+          const pctZero = yield* rpc.getTop10HolderPct(VALID_MINT_CLEAN, "0");
+          const pct429 = yield* rpc.getTop10HolderPct(FEE_ATA_SOL, "1000000000");
+          const feeOk1 = yield* rpc.validateFeeAccount(FEE_ATA_USDC, USDC_MINT);
+          const feeOk2 = yield* rpc.validateFeeAccount(FEE_ATA_USDC, USDC_MINT); // cached!
+          const feeBad = yield* rpc.validateFeeAccount(FEE_ATA_SOL, SOL_NATIVE_MINT);
+          return { pct, pctZero, pct429, feeOk1, feeOk2, feeBad };
+        }).pipe(Effect.provide(rpcLayer)),
+      );
+
+      expect(rpcChecks.pct).toBe(40);
+      expect(rpcChecks.pctZero).toBeNull();
+      expect(rpcChecks.pct429).toBeNull();
+      expect(rpcChecks.feeOk1).toEqual({ valid: true, owner: AUTH });
+      expect(rpcChecks.feeOk2).toEqual({ valid: true, owner: AUTH });
+      expect(rpcChecks.feeBad).toEqual({ valid: false, owner: null });
+      expect(getAccountInfoCalls).toBe(2); // 1 for FEE_ATA_USDC (2nd hit cache) + 1 for FEE_ATA_SOL
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // 4. Empty priceImpactPct ("") on exact-raw sell does NOT coerce to 0 bps / SAFE, and missing SOL price returns 503
+    const EMPTY_IMPACT_MINT = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
+    const SPYX_MINT = "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W";
+    let failSolPriceQuote = true;
+
+    const mockJupEdge: JupiterClientShape = {
+      quote: (params) => {
+        if (params.inputMint === SOL_NATIVE_MINT && params.outputMint === USDC_MINT) {
+          if (failSolPriceQuote) {
+            return Effect.fail(
+              new JupiterRequestError({
+                endpoint: "/swap/v1/quote",
+                status: 503,
+                message: "SOL/USD quote unavailable",
+              }),
+            );
+          }
+          return Effect.succeed({
+            inputMint: SOL_NATIVE_MINT,
+            inAmount: "1000000000",
+            outputMint: USDC_MINT,
+            outAmount: "150000000", // $150 SOL
+            priceImpactPct: "0.0005",
+            routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+          });
+        }
+        if (params.inputMint === EMPTY_IMPACT_MINT) {
+          return Effect.succeed({
+            inputMint: EMPTY_IMPACT_MINT,
+            inAmount: String(params.amountRaw),
+            outputMint: params.outputMint,
+            outAmount: "5000000",
+            priceImpactPct: "", // empty string MUST parse as null, NOT 0 bps!
+            routePlan: [{ swapInfo: { label: "Raydium" }, percent: 100 }],
+          });
+        }
+        return Effect.fail(
+          new JupiterNoRoutesError({
+            inputMint: params.inputMint,
+            outputMint: params.outputMint,
+            amountRaw: String(params.amountRaw),
+            message: "no route",
+          }),
+        );
+      },
+      buildSwap: () =>
+        Effect.succeed({ swapTransaction: SAMPLE_SWAP_TX_B64, lastValidBlockHeight: 390_009_000 }),
+      quoteRoundTripImpact: ({ tokenMint, inputMint, inputAmountRaw }) =>
+        Effect.fail(
+          new JupiterNoRoutesError({
+            inputMint: inputMint ?? USDC_MINT,
+            outputMint: tokenMint,
+            amountRaw: String(inputAmountRaw ?? "10000000"),
+            message: "no buy route",
+          }),
+        ),
+    };
+
+    const mockCgPort: CoinGeckoClientShape = {
+      getMegafilterPools: () => Effect.succeed([]),
+      getTokenTopTraders: () => Effect.succeed([]),
+      getWalletPnl: (w) =>
+        Effect.succeed({ walletAddress: w, totalRealizedPnlUsd: 0, totalUnrealizedPnlUsd: 0, totalTokens: 0, tokenStats: [] }),
+      getWalletTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+      getTokenTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+      getTokenTopHolders: (t) => Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
+      getTokensMulti: () => Effect.succeed([]),
+      getTokenInfo: (t) =>
+        Effect.succeed({
+          address: t, symbol: null, name: null, decimals: null, imageUrl: null,
+          coingeckoCoinId: null, gtScore: null, gtScoreDetails: null, websites: [], socials: {}, description: null,
+        }),
+      getPoolOhlcv: () => Effect.succeed([]),
+      getWalletTransfers: () => Effect.succeed({ transfers: [], nextCursor: null }),
+      getCoinsMarkets: () => Effect.succeed([]),
+      getWalletBalances: (w) =>
+        Effect.succeed({
+          walletAddress: w,
+          totalValueUsd: 5000,
+          totalHoldings: 2,
+          balances: [
+            {
+              rawAddress: SPYX_MINT,
+              mint: SPYX_MINT,
+              tokenType: "non_native",
+              isNative: false,
+              symbol: "SPYx",
+              name: "SPDR S&P 500 xStock",
+              decimals: null, // missing from CG -> MUST use mintAudit.decimals (8)!
+              balanceRaw: null,
+              balanceUi: 10.075, // 10.075 / 1.0075 * 10^8 = 1_000_000_000
+              priceUsd: 500,
+              valueUsd: 5037.5,
+              h24PriceChangePercentage: 0.5,
+              totalReserveInUsd: 2_000_000,
+            },
+            {
+              rawAddress: SECURITIZE_FROZEN_MINT,
+              mint: SECURITIZE_FROZEN_MINT,
+              tokenType: "non_native",
+              isNative: false,
+              symbol: "NVDA",
+              name: "Securitize NVDA",
+              decimals: 8,
+              balanceRaw: "100000000",
+              balanceUi: 1,
+              priceUsd: 120,
+              valueUsd: 120,
+              h24PriceChangePercentage: 0,
+              totalReserveInUsd: null,
+            },
+          ],
+        }),
+    };
+
+    const mockRpcEdge = Layer.succeed(
+      SolanaRpcClient,
+      SolanaRpcClient.of({
+        getEpochAndSlot: () => Effect.succeed({ epoch: "900", slot: "390000000" }),
+        getSolBalance: () => Effect.succeed({ lamports: 1_000_000_000n, sol: 1 }),
+        getWalletTokenAccounts: () =>
+          Effect.fail(new SolanaRpcError({ method: "getTokenAccountsByOwner", message: "429" })),
+        auditMints: (mints) =>
+          Effect.succeed(
+            new Map(
+              mints.map((m) => {
+                if (m === SPYX_MINT) {
+                  return [
+                    m,
+                    makeAudit({
+                      mint: SPYX_MINT,
+                      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+                      tokenProgramLabel: "Token-2022",
+                      decimals: 8,
+                      scaledUiMultiplier: 1.0075,
+                      curatedRwaAllowlisted: true,
+                    }),
+                  ];
+                }
+                if (m === SECURITIZE_FROZEN_MINT) {
+                  return [
+                    m,
+                    makeAudit({
+                      mint: SECURITIZE_FROZEN_MINT,
+                      tokenProgram: TOKEN_2022_PROGRAM_ADDRESS,
+                      tokenProgramLabel: "Token-2022",
+                      decimals: 8,
+                      defaultAccountStateFrozen: true,
+                      curatedRwaAllowlisted: false,
+                    }),
+                  ];
+                }
+                return [m, makeAudit({ mint: m })];
+              }),
+            ),
+          ),
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () => Effect.succeed({ valid: false, owner: null }),
+        findFirstSolFunder: (w) =>
+          Effect.succeed({
+            walletAddress: w, funderAddress: null, rootFunderAddress: null, hopChain: [],
+            fundingSignature: null, fundingBlockTime: null, fundingLamports: null,
+            historyTruncated: true, signaturesScanned: 0, method: "none",
+          }),
+        simulateSwapTransaction: () =>
+          Effect.fail(new SolanaRpcError({ method: "simulateSwapTransaction", message: "unused" })),
+      }),
+    );
+
+    const webEdge = createWebHandler(["http://localhost:3000"], {
+      appConfig: Layer.succeed(AppConfig, {
+        host: "127.0.0.1", port: 8787, corsOrigin: "http://localhost:3000", corsOrigins: ["http://localhost:3000"],
+        coingeckoApiKey: undefined, solanaRpcUrl: "https://api.mainnet-beta.solana.com",
+        jupiterApiBaseUrl: "https://lite-api.jup.ag", jupiterApiKey: undefined, jupiterMinSpacingMs: 0,
+        dailyCoingeckoCreditBudget: 1000, dailyDiagnoseCreditBudget: 100, alarmIntervalMs: DEFAULT_ALARM_INTERVAL_MS,
+      }),
+      coinGecko: Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(mockCgPort)),
+      jupiter: Layer.succeed(JupiterClient, JupiterClient.of(mockJupEdge)),
+      solanaRpc: mockRpcEdge,
+      rateLimiter: RateLimiter.makeLayer({ generalMax: 50, expensiveMax: 50 }),
+      seedOverride: {
+        generatedAt: new Date().toISOString(),
+        solanaEpoch: "900",
+        solanaSlot: "390000000",
+        pulse: {
+          regime: "CHOPPY",
+          conviction: 3,
+          solPriceUsd: null, // forces resolveLiveSolPriceUsd Jupiter lookup!
+          sol24hChangePct: null,
+          activeAccumulationSwarms: 0,
+          activeDistributionSwarms: 0,
+          buySharePct: 50,
+          updatedAt: new Date().toISOString(),
+        },
+        funnel: {
+          scanned: 0, botsRejected: 0, negativePnlRejected: 0, insufficientSampleRejected: 0,
+          sybilCollapsed: 0, provenTierA: 0, provenTierB: 0, provenTotal: 0,
+        },
+        wallets: [],
+        swarms: [],
+        proofWall: [],
+        tape: [],
+        rwas: [],
+        diagnosticPresets: [],
+      },
+    });
+    disposers.push(webEdge.dispose);
+
+    // 4a. Empty priceImpactPct ("") on exact-raw sell -> UNMEASURED (NOT SAFE!), sellPriceImpactPct: null
+    const rEmptyImpact = await webEdge.handler(
+      new Request("http://localhost/v1/copyguard/simulate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: EMPTY_IMPACT_MINT,
+          inputMint: USDC_MINT,
+          side: "sell",
+          tokenAmountRaw: "5000000",
+          amountUsd: 1,
+        }),
+      }),
+    );
+    expect(rEmptyImpact.status).toBe(200);
+    const emptyImpactBody = (await rEmptyImpact.json()) as CopyGuardSimulateResponse;
+    expect(emptyImpactBody.copyGuard.verdict).toBe("UNMEASURED");
+    expect(emptyImpactBody.quote?.sellPriceImpactPct).toBeNull();
+    expect(emptyImpactBody.copyGuard.sellBlocked).toBe(false);
+
+    // 4b. SOL-settled audit with pulse.solPriceUsd === null and failing Jupiter 1 SOL -> USDC returns HTTP 503
+    const rSol503 = await webEdge.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          inputMint: SOL_NATIVE_MINT,
+          tradeSizeUsd: 100,
+        }),
+      }),
+    );
+    expect(rSol503.status).toBe(503);
+
+    // Once Jupiter 1 SOL -> USDC recovers, audit proceeds (200) instead of 503
+    failSolPriceQuote = false;
+    const rSolOk = await webEdge.handler(
+      new Request("http://localhost/v1/copyguard/audit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          tokenMint: VALID_MINT_CLEAN,
+          inputMint: SOL_NATIVE_MINT,
+          tradeSizeUsd: 100,
+        }),
+      }),
+    );
+    expect(rSolOk.status).toBe(200);
+
+    // 4c. /v1/portfolio emits sellBlocked on every holding and uses mintAudit.decimals (8) when CG decimals is null
+    const rPort = await webEdge.handler(new Request(`http://localhost/v1/portfolio/${TEST_WALLET}`));
+    expect(rPort.status).toBe(200);
+    const portBody = (await rPort.json()) as PortfolioResponse;
+    const solRow = portBody.holdings.find((h) => h.mint === SOL_NATIVE_MINT);
+    const spyxRow = portBody.holdings.find((h) => h.mint === SPYX_MINT);
+    const nvdaRow = portBody.holdings.find((h) => h.mint === SECURITIZE_FROZEN_MINT);
+    expect(solRow?.sellBlocked).toBe(false);
+    expect(spyxRow?.decimals).toBe(8);
+    expect(spyxRow?.balanceRaw).toBe("1000000000");
+    expect(spyxRow?.sellBlocked).toBe(false);
+    expect(spyxRow?.canQuickSell).toBe(true);
+    expect(nvdaRow?.sellBlocked).toBe(true);
+    expect(nvdaRow?.canQuickSell).toBe(false);
   });
 });

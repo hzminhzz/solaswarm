@@ -12,7 +12,7 @@ import type {
   ProvenanceMeta,
 } from "./contracts.ts";
 import { CURATED_RWA_ALL_MINTS, CURATED_RWA_BY_MINT } from "./rwa-catalog.ts";
-import type { WalletLeakArchetype } from "./scoring.ts";
+import { computeMatchedTokenLot, type WalletLeakArchetype } from "./scoring.ts";
 
 export interface BuildWalletDiagnosticParams {
   readonly walletAddress: string;
@@ -73,18 +73,23 @@ function archetypeDisplayLabel(archetype: WalletLeakArchetype): string {
       return "Small Track Record";
     case "negative_realized_pnl":
       return "Net Realized Loss";
+    case "below_pnl_floor":
+      return "Below Realized PnL Floor";
     case "weak_profit_factor":
       return "Thin Profit Factor";
   }
 }
 
 function resolveVerdict(row: LeaderboardWalletRow): DiagnosticResponse["verdict"] {
-  if (row.proven) return "PROVEN_EDGE";
+  if (row.epistemicVerdict === "ACTIVE_VERIFIED" || row.proven) return "PROVEN_EDGE";
+  if (row.epistemicVerdict === "PARTIAL_OFF_DEX") {
+    return "DEVELOPING";
+  }
   if (
+    row.epistemicVerdict === "BOT_OR_ARB" ||
     row.isMarketMakerOrArb ||
     row.leakArchetype === "market_maker_or_arb_bot" ||
-    row.leakArchetype === "mev_or_anomalous_flow" ||
-    row.leakArchetype === "off_dex_inventory_taint"
+    row.leakArchetype === "mev_or_anomalous_flow"
   ) {
     return "BOT_OR_MM_FILTERED";
   }
@@ -105,16 +110,19 @@ function formatUsdCompact(value: number): string {
   return `${sign}$${abs.toFixed(0)}`;
 }
 
-function formatHoldDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "<1m";
+function formatHoldDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return "Unmeasured";
+  if (seconds <= 0) return "<1m";
   if (seconds < 60) return `${Math.round(seconds)}s`;
   if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
   if (seconds < 86_400) return `${(seconds / 3600).toFixed(1)}h`;
   return `${(seconds / 86_400).toFixed(1)}d`;
 }
 
-function computeMedian(values: ReadonlyArray<number>): number {
-  const clean = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+function computeMedian(values: ReadonlyArray<number | null | undefined>): number {
+  const clean = values
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => a - b);
   if (clean.length === 0) return 0;
   const mid = Math.floor(clean.length / 2);
   if (clean.length % 2 === 1) return clean[mid]!;
@@ -153,7 +161,7 @@ function round2(value: number): number {
   return Number.isFinite(value) ? Math.round(value * 100) / 100 : 0;
 }
 
-function orderDecidedTokens(
+export function orderDecidedTokens(
   decidedTokens: ReadonlyArray<WalletTokenPnlStat>,
   trades: ReadonlyArray<OnchainTradeRow>,
 ): ReadonlyArray<WalletTokenPnlStat> {
@@ -173,8 +181,9 @@ function orderDecidedTokens(
     const tsA = latestTsByMint.get(a.address);
     const tsB = latestTsByMint.get(b.address);
     if (tsA !== undefined && tsB !== undefined && tsA !== tsB) return tsA - tsB;
-    if (tsA !== undefined && tsB === undefined) return -1;
-    if (tsA === undefined && tsB !== undefined) return 1;
+    // Unmatched older tokens (no recent trade timestamp) precede recent timestamped tokens
+    if (tsA === undefined && tsB !== undefined) return -1;
+    if (tsA !== undefined && tsB === undefined) return 1;
     const volA = a.totalBuyUsd + a.totalSellUsd;
     const volB = b.totalBuyUsd + b.totalSellUsd;
     if (volA !== volB) return volB - volA;
@@ -364,31 +373,47 @@ function buildInsight(
 ): DiagnosticResponse["insight"] {
   const wrPct = `${(row.winRate * 100).toFixed(1)}%`;
   const wilsonPct = `${(row.wilsonLowerBound * 100).toFixed(1)}%`;
-  const pfLabel = `${row.profitFactor.toFixed(2)}x`;
+  const pfLabel = row.profitFactor !== null ? `${row.profitFactor.toFixed(2)}x` : "Unmeasured";
   const pnlLabel = formatUsdCompact(row.realizedPnlUsd);
+  const coveragePct = `${(row.ledgerCoverageBps / 100).toFixed(1)}%`;
+  const concentrationPct = `${(row.top1ConcentrationBps / 100).toFixed(1)}%`;
+  const cadenceLabel = row.tradesPerDay !== null ? `~${row.tradesPerDay} swaps/day` : "Unmeasured cadence";
 
   let headline: string;
-  switch (verdict) {
-    case "PROVEN_EDGE":
-      headline = `Tier ${row.tier} proven smart wallet (${pnlLabel} realized, ${pfLabel} PF, ${wrPct} WR across ${row.decidedTokens} decided tokens).`;
-      break;
-    case "NEGATIVE_SKEW_LEAK":
-      headline = `Classic high-win-rate negative-skew trap: ${wrPct} win rate masks ${pnlLabel} net realized PnL due to oversized tail losses.`;
-      break;
-    case "BOT_OR_MM_FILTERED":
-      headline = `Filtered from copyable alpha: automated/anomalous execution detected (${row.botSignals.join(", ") || `${row.anomalousBps} bps anomalous`}).`;
-      break;
-    case "SMALL_SAMPLE":
-      headline = `Insufficient decided token sample (${row.decidedTokens} tokens; minimum 15 required) to confirm statistically durable edge.`;
-      break;
-    case "DEVELOPING":
-      headline = `Unproven edge profile (${pnlLabel} realized, ${pfLabel} PF, ${wrPct} WR) — fails one or more formal smart-wallet promotion gates.`;
-      break;
+  if (row.epistemicVerdict === "PARTIAL_OFF_DEX") {
+    headline = `Partial Off-DEX Ledger (${coveragePct} matched coverage): ${pnlLabel} matched realized PnL across ${row.decidedTokens} non-base tokens — tracked separately in PIT Crucible, never labeled as bot.`;
+  } else if (row.epistemicVerdict === "UNMEASURED") {
+    headline = `Unmeasured Epistemic State (${pnlLabel} matched PnL, ${pfLabel} PF, ${wrPct} WR) — required hold, cadence, G2 currency, or RPC held-bag MTM measurements are incomplete.`;
+  } else {
+    switch (verdict) {
+      case "PROVEN_EDGE":
+        headline = `Active Verified Tier ${row.tier} smart wallet (${pnlLabel} matched PnL, ${pfLabel} PF, ${wrPct} WR across ${row.decidedTokens} decided tokens).`;
+        break;
+      case "NEGATIVE_SKEW_LEAK":
+        headline = `Classic high-win-rate negative-skew trap: ${wrPct} win rate masks ${pnlLabel} net realized PnL due to oversized tail losses.`;
+        break;
+      case "BOT_OR_MM_FILTERED":
+        headline = `Filtered from copyable alpha: automated/anomalous execution detected (${row.botSignals.join(", ") || `${row.anomalousBps} bps anomalous`}).`;
+        break;
+      case "SMALL_SAMPLE":
+        headline = `Insufficient decided token sample (${row.decidedTokens} tokens; minimum 15 required) to confirm statistically durable edge.`;
+        break;
+      case "DEVELOPING":
+        headline = `Unproven edge profile (${pnlLabel} matched PnL, ${pfLabel} PF, ${wrPct} WR) — fails one or more formal epistemic promotion gates.`;
+        break;
+    }
   }
 
+  const mtmSummary =
+    row.heldBagMtmStatus === "VERIFIED"
+      ? `RPC held-bag MTM: verified (${row.heldBagDrawdownBps !== null ? `${(row.heldBagDrawdownBps / 100).toFixed(1)}% drawdown` : "0% drawdown"}, ${formatUsdCompact(row.verifiedHeldUnrealizedPnlUsd ?? 0)} live unrealized${row.unpricedHeldCostUsd > 0 ? `, ${formatUsdCompact(row.unpricedHeldCostUsd)} unpriced cost` : ""}).`
+      : "RPC held-bag MTM: UNMEASURED (on-chain token balances not verified).";
+
   const subInsights: string[] = [
-    `Track record: ${row.winningTokens} wins / ${row.losingTokens} losses across ${row.decidedTokens} decided tokens (95% Wilson lower bound ${wilsonPct}).`,
-    `Execution cadence: ${formatHoldDuration(row.avgHoldSec)} median hold, ~${row.tradesPerDay} swaps/day, ${(row.anomalousBps / 100).toFixed(2)}% anomalous flow.`,
+    `Epistemic verdict: ${row.epistemicVerdict} · Ledger coverage ${coveragePct} · Top-1 concentration ${concentrationPct} · 14d closed lots: ${row.recentClosedLots14d} · G2 currency: ${row.g2CurrencyStatus}.`,
+    `Track record: ${row.winningTokens} wins / ${row.losingTokens} losses across ${row.decidedTokens} matched non-base tokens (95% Wilson lower bound ${wilsonPct}).`,
+    `Execution cadence: ${formatHoldDuration(row.avgHoldSec)} measured hold, ${cadenceLabel}, ${(row.anomalousBps / 100).toFixed(2)}% anomalous flow.`,
+    mtmSummary,
   ];
 
   if (row.missingTailLossUsd > 0) {
@@ -396,36 +421,68 @@ function buildInsight(
       `Algebraic tail-loss correction applied: ${formatUsdCompact(-row.missingTailLossUsd)} of untruncated token losses folded into Profit Factor.`,
     );
   }
-  if (row.offDexTaintPct > 0.1) {
+  if (row.ledgerCoverageBps < 6500) {
     subInsights.push(
-      `Off-DEX inventory taint: ${(row.offDexTaintPct * 100).toFixed(1)}% of gross profit came from tokens sold without matching on-DEX buys.`,
-    );
-  }
-  if (row.unrealizedPnlUsd < -500) {
-    subInsights.push(
-      `Open bagholding drag: ${formatUsdCompact(row.unrealizedPnlUsd)} unrealized PnL across remaining inventory.`,
+      `Partial off-DEX coverage: ${coveragePct} of positive non-base profit matched to on-DEX buys (excluded from bot bucket; tracked in PIT Crucible).`,
     );
   }
   if (row.rejectionReasons.length > 0) {
-    subInsights.push(`Failed formal gates: ${row.rejectionReasons.slice(0, 3).join("; ")}.`);
+    subInsights.push(`Failed epistemic gates: ${row.rejectionReasons.slice(0, 3).join("; ")}.`);
   }
 
   const chips: Array<{ readonly label: string; readonly tone: "good" | "warn" | "bad" | "neutral" }> = [
     {
-      label: `Tier ${row.tier} · Score ${row.skillScore}`,
-      tone: row.proven ? "good" : row.tier === "C" ? "warn" : "bad",
+      label: row.epistemicVerdict,
+      tone:
+        row.epistemicVerdict === "ACTIVE_VERIFIED"
+          ? "good"
+          : row.epistemicVerdict === "PARTIAL_OFF_DEX" || row.epistemicVerdict === "UNMEASURED"
+            ? "warn"
+            : "bad",
+    },
+    {
+      label: `Coverage ${coveragePct}`,
+      tone: row.ledgerCoverageBps >= 6500 ? "good" : "warn",
+    },
+    {
+      label: `Top-1 ${concentrationPct}`,
+      tone: row.top1ConcentrationBps <= 3500 ? "good" : "bad",
+    },
+    {
+      label: `14d Lots ${row.recentClosedLots14d} · G2 ${row.g2CurrencyStatus}`,
+      tone:
+        row.g2CurrencyStatus === "PASS"
+          ? "good"
+          : row.g2CurrencyStatus === "UNMEASURED"
+            ? "warn"
+            : "bad",
+    },
+    {
+      label:
+        row.heldBagMtmStatus === "VERIFIED"
+          ? `MTM DD ${((row.heldBagDrawdownBps ?? 0) / 100).toFixed(1)}%`
+          : "MTM Unmeasured",
+      tone:
+        row.heldBagMtmStatus === "UNMEASURED"
+          ? "warn"
+          : (row.heldBagDrawdownBps ?? 0) <= 5000
+            ? "good"
+            : "bad",
     },
     {
       label: `PF ${pfLabel}`,
-      tone: row.profitFactor >= 1.5 ? "good" : row.profitFactor >= 1.25 ? "neutral" : "bad",
-    },
-    {
-      label: `WR ${wrPct}`,
-      tone: row.winRate >= 0.55 ? "good" : row.winRate >= 0.45 ? "neutral" : "warn",
+      tone:
+        row.profitFactor === null
+          ? "warn"
+          : row.profitFactor >= 1.5
+            ? "good"
+            : row.profitFactor >= 1.25
+              ? "neutral"
+              : "bad",
     },
     {
       label: `Hold ${formatHoldDuration(row.avgHoldSec)}`,
-      tone: row.avgHoldSec >= 300 ? "good" : "bad",
+      tone: row.avgHoldSec === null ? "warn" : row.avgHoldSec >= 300 ? "good" : "bad",
     },
   ];
 
@@ -454,9 +511,15 @@ export function buildWalletDiagnostic(
   const archetypeLabel = archetypeDisplayLabel(scoreRow.leakArchetype);
   const insight = buildInsight(scoreRow, verdict);
 
-  const decidedTokens = pnl.tokenStats.filter(
-    (t) => t.totalBuyCount > 0 && t.totalSellCount > 0,
-  );
+  const decidedTokens = pnl.tokenStats
+    .map((t) => computeMatchedTokenLot(t))
+    .filter((lot) => lot.isDecided)
+    .map((lot) => ({
+      ...lot.token,
+      realizedPnlUsd: lot.matchedPnlUsd,
+      totalBuyUsd: lot.matchedBuyUsd,
+      totalSellUsd: lot.matchedSellUsd,
+    }));
 
   const orderedDecided = orderDecidedTokens(decidedTokens, tradesPage.trades);
   const expectancy = buildExpectancy(decidedTokens);

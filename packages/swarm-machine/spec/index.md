@@ -33,6 +33,13 @@ type SwarmDirection =
   | Accumulation
   | Distribution
 
+type EpistemicVerdict =
+  | ActiveVerified
+  | PartialOffDex
+  | Unmeasured
+  | BotOrArb
+  | Fail
+
 type SmartWallet = {
   decidedTokens: int,
   realizedPnlCents: int,
@@ -43,6 +50,12 @@ type SmartWallet = {
   tradesPerDay: int,
   walletHash: int,
   funderClusterHash: int,
+  epistemicVerdict: EpistemicVerdict,
+  ledgerCoverageBps: int,
+  top1ConcentrationBps: int,
+  recentClosedLots14d: int,
+  g2CurrencyPass: bool,
+  heldBagDrawdownBps: int,
 }
 
 type LiquidityGate = {
@@ -90,7 +103,11 @@ type SwarmFormation = {
 Smart wallets require at least 15 decided tokens, at least $5,000.00 (`500000`
 cents) realized PnL, at least 1.25x (`12500` bps) profit factor, at most 10%
 (`1000` bps) anomalous trades, non-market-maker/arb status, at least 300s
-average hold duration, and 1..200 trades per day. Swarm promotion requires 3
+average hold duration, 1..200 trades per day, an `ActiveVerified` epistemic
+verdict, at least 65% (`6500`..`10000` bps) ledger coverage, at most 35%
+(`0`..`3500` bps) top-1 PnL concentration, at least 1 recent closed lot within
+14 days, a passing G2 currency check (`g2CurrencyPass`), and at most 50%
+(`0`..`5000` bps) held-bag drawdown. Swarm promotion requires 3
 independent non-Sybil clusters (tracking caps at quorum 3 pairwise-distinct
 wallets and clusters) inside a 300..86400s window (default
 14400s / 4h) for Solana spot accumulation convergence, at least $50,000 (`5000000` cents) pool reserve, at most 250 bps
@@ -104,6 +121,10 @@ pure val maxAnomalousBps = 1000
 pure val minAvgHoldSec = 300
 pure val minTradesPerDay = 1
 pure val maxTradesPerDay = 200
+pure val minLedgerCoverageBps = 6500
+pure val maxTop1ConcentrationBps = 3500
+pure val minRecentClosedLots14d = 1
+pure val maxHeldBagDrawdownBps = 5000
 pure val minClusters = 3
 pure val minWindowSec = 300
 pure val maxWindowSec = 86400
@@ -117,10 +138,14 @@ pure val maxOutcomeReturnBps = 1000000
 
 ### Validated smart wallet and liquidity gate checks
 
-`validSmartWallet` enforces the PnL-gated anti-bot qualification rule and
-positive 31-bit wallet/cluster hashes. `validLiquidityGate` enforces executable
-pool liquidity, bounded round-trip impact, zero blocking Token-2022 flags,
-positive entry price, and a positive 31-bit signal hash.
+`validSmartWallet` enforces the PnL-gated anti-bot qualification rule, positive
+31-bit wallet/cluster hashes, and epistemic ledger-quality gates (`ActiveVerified`
+verdict, `minLedgerCoverageBps..10000` ledger coverage, `0..maxTop1ConcentrationBps`
+top-1 concentration, at least `minRecentClosedLots14d` closed lots in 14d,
+`g2CurrencyPass`, and `0..maxHeldBagDrawdownBps` held-bag drawdown).
+`validLiquidityGate` enforces executable pool liquidity, bounded round-trip
+impact, zero blocking Token-2022 flags, positive entry price, and a positive
+31-bit signal hash.
 
 ```quint
 pure def validSmartWallet(w: SmartWallet): bool =
@@ -136,7 +161,16 @@ pure def validSmartWallet(w: SmartWallet): bool =
   w.walletHash >= 1 and
   w.walletHash <= maxHash and
   w.funderClusterHash >= 1 and
-  w.funderClusterHash <= maxHash
+  w.funderClusterHash <= maxHash and
+  w.epistemicVerdict == ActiveVerified and
+  w.ledgerCoverageBps >= minLedgerCoverageBps and
+  w.ledgerCoverageBps <= 10000 and
+  w.top1ConcentrationBps >= 0 and
+  w.top1ConcentrationBps <= maxTop1ConcentrationBps and
+  w.recentClosedLots14d >= minRecentClosedLots14d and
+  w.g2CurrencyPass and
+  w.heldBagDrawdownBps >= 0 and
+  w.heldBagDrawdownBps <= maxHeldBagDrawdownBps
 
 pure def validLiquidityGate(g: LiquidityGate): bool =
   g.poolReserveCents >= minReserveCents and
@@ -562,6 +596,12 @@ pure val walletA: SmartWallet = {
   tradesPerDay: 8,
   walletHash: 101,
   funderClusterHash: 201,
+  epistemicVerdict: ActiveVerified,
+  ledgerCoverageBps: 9200,
+  top1ConcentrationBps: 1800,
+  recentClosedLots14d: 4,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 1200,
 }
 
 pure val walletB: SmartWallet = {
@@ -574,6 +614,12 @@ pure val walletB: SmartWallet = {
   tradesPerDay: 8,
   walletHash: 102,
   funderClusterHash: 202,
+  epistemicVerdict: ActiveVerified,
+  ledgerCoverageBps: 8100,
+  top1ConcentrationBps: 2400,
+  recentClosedLots14d: 2,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 2100,
 }
 
 pure val walletC: SmartWallet = {
@@ -586,6 +632,12 @@ pure val walletC: SmartWallet = {
   tradesPerDay: 8,
   walletHash: 103,
   funderClusterHash: 203,
+  epistemicVerdict: ActiveVerified,
+  ledgerCoverageBps: 8800,
+  top1ConcentrationBps: 2100,
+  recentClosedLots14d: 3,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 1500,
 }
 
 pure val sybilOfA: SmartWallet = {
@@ -598,6 +650,12 @@ pure val sybilOfA: SmartWallet = {
   tradesPerDay: 8,
   walletHash: 104,
   funderClusterHash: 201,
+  epistemicVerdict: ActiveVerified,
+  ledgerCoverageBps: 7900,
+  top1ConcentrationBps: 1900,
+  recentClosedLots14d: 2,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 800,
 }
 
 pure val duplicateWalletA: SmartWallet = {
@@ -610,6 +668,12 @@ pure val duplicateWalletA: SmartWallet = {
   tradesPerDay: 8,
   walletHash: 101,
   funderClusterHash: 299,
+  epistemicVerdict: ActiveVerified,
+  ledgerCoverageBps: 9200,
+  top1ConcentrationBps: 1800,
+  recentClosedLots14d: 4,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 1200,
 }
 
 pure val negativePnlWallet: SmartWallet = {
@@ -622,6 +686,12 @@ pure val negativePnlWallet: SmartWallet = {
   tradesPerDay: 8,
   walletHash: 105,
   funderClusterHash: 205,
+  epistemicVerdict: Fail,
+  ledgerCoverageBps: 8500,
+  top1ConcentrationBps: 4500,
+  recentClosedLots14d: 0,
+  g2CurrencyPass: false,
+  heldBagDrawdownBps: 6500,
 }
 
 pure val arbBotWallet: SmartWallet = {
@@ -634,6 +704,48 @@ pure val arbBotWallet: SmartWallet = {
   tradesPerDay: 900,
   walletHash: 106,
   funderClusterHash: 206,
+  epistemicVerdict: BotOrArb,
+  ledgerCoverageBps: 4000,
+  top1ConcentrationBps: 1500,
+  recentClosedLots14d: 10,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 500,
+}
+
+pure val partialOffDexWallet: SmartWallet = {
+  decidedTokens: 24,
+  realizedPnlCents: 7500000,
+  profitFactorBps: 17500,
+  anomalousBps: 100,
+  isMarketMakerOrArb: false,
+  avgHoldSec: 3600,
+  tradesPerDay: 6,
+  walletHash: 107,
+  funderClusterHash: 207,
+  epistemicVerdict: PartialOffDex,
+  ledgerCoverageBps: 5200,
+  top1ConcentrationBps: 2000,
+  recentClosedLots14d: 3,
+  g2CurrencyPass: true,
+  heldBagDrawdownBps: 1000,
+}
+
+pure val unmeasuredWallet: SmartWallet = {
+  decidedTokens: 28,
+  realizedPnlCents: 6800000,
+  profitFactorBps: 16800,
+  anomalousBps: 120,
+  isMarketMakerOrArb: false,
+  avgHoldSec: 3600,
+  tradesPerDay: 5,
+  walletHash: 108,
+  funderClusterHash: 208,
+  epistemicVerdict: Unmeasured,
+  ledgerCoverageBps: 9000,
+  top1ConcentrationBps: 4200,
+  recentClosedLots14d: 0,
+  g2CurrencyPass: false,
+  heldBagDrawdownBps: 5500,
 }
 
 pure val safeLiquidityGate: LiquidityGate = {
@@ -660,6 +772,8 @@ pure val walletValues = Set(
   duplicateWalletA,
   negativePnlWallet,
   arbBotWallet,
+  partialOffDexWallet,
+  unmeasuredWallet,
 )
 pure val gateValues = Set(safeLiquidityGate, frozenToken2022Gate)
 pure val dirValues = Set(Accumulation, Distribution)

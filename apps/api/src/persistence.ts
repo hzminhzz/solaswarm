@@ -1,10 +1,16 @@
-import type { SwarmDirection, SwarmFormation, SwarmPhase } from "@solaswarm/swarm-machine";
+import type {
+  HorizonStatus,
+  SwarmDirection,
+  SwarmFormation,
+  SwarmPhase,
+} from "@solaswarm/swarm-machine";
 import { Context, Data, Effect, Layer, Ref } from "effect";
 import { AppConfig } from "./config.ts";
 import type {
   CopyGuardVerdict,
   DataOrigin,
   LeaderboardWalletRow,
+  PitCrucibleObservationRow,
   ProofWallRow,
 } from "./domain/contracts.ts";
 import type { NeonSqlClient, NeonSqlQuery } from "./neon-sql.ts";
@@ -78,6 +84,33 @@ export interface PersistedWalletRecord {
 }
 
 export type TokenFlowBucket = "proven" | "bot";
+
+export interface PersistedPitCrucibleRow extends PitCrucibleObservationRow {
+  readonly h15mExitUsdcRaw: number | null;
+  readonly h4hExitUsdcRaw: number | null;
+  readonly h24hExitUsdcRaw: number | null;
+  readonly clock: number;
+}
+
+export interface PitCrucibleTamperPatch {
+  readonly t0RtImpactBps?: number;
+  readonly t0RecordedAt?: number;
+  readonly t0EntryOutRaw?: string;
+  readonly h15mStatus?: HorizonStatus;
+  readonly h15mTs?: number | null;
+  readonly h15mExitUsdcRaw?: number | null;
+  readonly h15mNetReturnBps?: number | null;
+  readonly h4hStatus?: HorizonStatus;
+  readonly h4hTs?: number | null;
+  readonly h4hExitUsdcRaw?: number | null;
+  readonly h4hNetReturnBps?: number | null;
+  readonly h24hStatus?: HorizonStatus;
+  readonly h24hTs?: number | null;
+  readonly h24hExitUsdcRaw?: number | null;
+  readonly h24hNetReturnBps?: number | null;
+  readonly phase?: "Open" | "Complete";
+  readonly clock?: number;
+}
 
 export interface PersistedTokenFlowRow {
   readonly flowId: string;
@@ -222,6 +255,20 @@ export interface SwarmPersistenceShape {
     readonly sinceTs?: number;
     readonly limit?: number;
   }) => Effect.Effect<ReadonlyArray<PersistedTokenFlowRow>>;
+  readonly listPitCrucibleObservations: () => Effect.Effect<ReadonlyArray<PersistedPitCrucibleRow>>;
+  readonly insertPitCrucibleObservation: (
+    row: PersistedPitCrucibleRow,
+  ) => Effect.Effect<PersistedPitCrucibleRow, PersistenceConstraintError>;
+  readonly updatePitCrucibleObservation: (
+    row: PersistedPitCrucibleRow,
+  ) => Effect.Effect<PersistedPitCrucibleRow, PersistenceConstraintError>;
+  readonly attemptDeletePitCrucibleObservation: (
+    observationId: string,
+  ) => Effect.Effect<void, PersistenceConstraintError>;
+  readonly attemptTamperPitCrucibleObservation: (
+    observationId: string,
+    patch: PitCrucibleTamperPatch,
+  ) => Effect.Effect<void, PersistenceConstraintError>;
 }
 
 function currentUtcDay(): string {
@@ -281,6 +328,268 @@ function mapSqlProofWallRow(raw: Record<string, unknown>): ProofWallRow {
     unrealizedReturnBps: asNullableNumber(raw.unrealized_return_bps),
     resolvedAt: asNullableNumber(raw.resolved_at),
   };
+}
+
+function mapSqlPitCrucibleRow(raw: Record<string, unknown>): PersistedPitCrucibleRow {
+  const verdictRaw = asString(raw.epistemic_verdict, "ACTIVE_VERIFIED");
+  const epistemicVerdict: "ACTIVE_VERIFIED" | "PARTIAL_OFF_DEX" =
+    verdictRaw === "PARTIAL_OFF_DEX" ? "PARTIAL_OFF_DEX" : "ACTIVE_VERIFIED";
+  const phase: "Open" | "Complete" = asString(raw.phase, "Open") === "Complete" ? "Complete" : "Open";
+  const parseHorizon = (val: unknown): HorizonStatus => {
+    const s = asString(val, "HPending");
+    if (s === "HQuoted" || s === "HUnroutable" || s === "HMissed") return s;
+    return "HPending";
+  };
+  const h15mStatus = parseHorizon(raw.h15m_status);
+  const h4hStatus = parseHorizon(raw.h4h_status);
+  const h24hStatus = parseHorizon(raw.h24h_status);
+
+  return {
+    observationId: asString(raw.observation_id),
+    walletAddress: asString(raw.wallet_address),
+    epistemicVerdict,
+    tokenMint: asString(raw.token_mint),
+    tokenSymbol: asString(raw.token_symbol),
+    signalTs: Math.trunc(asNumber(raw.signal_ts, 0)),
+    t0RecordedAt: Math.trunc(asNumber(raw.t0_recorded_at, 0)),
+    t0EntryOutRaw: asString(raw.t0_entry_out_raw),
+    t0RtImpactBps: Math.trunc(asNumber(raw.t0_rt_impact_bps, 0)),
+    phase,
+    h15mStatus,
+    h15mTs: asNullableNumber(raw.h15m_ts),
+    h15mExitUsdcRaw: asNullableNumber(raw.h15m_exit_usdc_raw),
+    h15mNetReturnBps: asNullableNumber(raw.h15m_net_return_bps),
+    h4hStatus,
+    h4hTs: asNullableNumber(raw.h4h_ts),
+    h4hExitUsdcRaw: asNullableNumber(raw.h4h_exit_usdc_raw),
+    h4hNetReturnBps: asNullableNumber(raw.h4h_net_return_bps),
+    h24hStatus,
+    h24hTs: asNullableNumber(raw.h24h_ts),
+    h24hExitUsdcRaw: asNullableNumber(raw.h24h_exit_usdc_raw),
+    h24hNetReturnBps: asNullableNumber(raw.h24h_net_return_bps),
+    clock: Math.trunc(asNumber(raw.clock, asNumber(raw.t0_recorded_at, 0))),
+  };
+}
+
+function validatePitHorizonFields(
+  label: string,
+  t0RecordedAt: number,
+  clock: number,
+  minLag: number,
+  maxLag: number,
+  status: HorizonStatus,
+  ts: number | null,
+  exitUsdcRaw: number | null,
+  netReturnBps: number | null,
+): string | null {
+  if (status === "HPending") {
+    if (ts !== null || exitUsdcRaw !== null || netReturnBps !== null) {
+      return `pit_crucible_observations ${label} pending horizon must have null ts/exit/return`;
+    }
+    return null;
+  }
+  if (ts === null || !Number.isFinite(ts) || ts > clock) {
+    return `pit_crucible_observations ${label} horizon ts cannot be null or exceed clock`;
+  }
+  if (status === "HQuoted") {
+    if (ts < t0RecordedAt + minLag || ts > t0RecordedAt + maxLag) {
+      return `pit_crucible_observations ${label} HQuoted ts outside [${minLag}, ${maxLag}] lag window`;
+    }
+    if (exitUsdcRaw === null || exitUsdcRaw <= 0 || exitUsdcRaw > 2_000_000_000_000 || netReturnBps === null) {
+      return `pit_crucible_observations ${label} HQuoted requires positive bounded exit_usdc_raw and net_return_bps`;
+    }
+    return null;
+  }
+  if (status === "HUnroutable") {
+    if (ts < t0RecordedAt + minLag || ts > t0RecordedAt + maxLag) {
+      return `pit_crucible_observations ${label} HUnroutable ts outside [${minLag}, ${maxLag}] lag window`;
+    }
+    if ((exitUsdcRaw !== null && exitUsdcRaw !== 0) || netReturnBps !== -10_000) {
+      return `pit_crucible_observations ${label} HUnroutable requires zero/null exit and -10000 net_return_bps`;
+    }
+    return null;
+  }
+  // HMissed
+  if (ts <= t0RecordedAt + maxLag) {
+    return `pit_crucible_observations ${label} HMissed ts must exceed maxLag (${maxLag})`;
+  }
+  if (exitUsdcRaw !== null && exitUsdcRaw !== 0) {
+    return `pit_crucible_observations ${label} HMissed cannot carry non-zero exit_usdc_raw`;
+  }
+  return null;
+}
+
+function validatePitCrucibleInsert(row: PersistedPitCrucibleRow): string | null {
+  if (!row.observationId || row.observationId.trim().length === 0) {
+    return "observation_id must be non-empty";
+  }
+  if (row.epistemicVerdict !== "ACTIVE_VERIFIED" && row.epistemicVerdict !== "PARTIAL_OFF_DEX") {
+    return `invalid epistemic_verdict: ${String(row.epistemicVerdict)}`;
+  }
+  if (row.signalTs <= 0 || row.t0RecordedAt < row.signalTs) {
+    return "t0_recorded_at cannot precede signal_ts";
+  }
+  if (!row.t0EntryOutRaw || row.t0EntryOutRaw.trim().length === 0) {
+    return "t0_entry_out_raw must be non-empty";
+  }
+  if (row.t0RtImpactBps < 0 || row.t0RtImpactBps > 10000) {
+    return "t0_rt_impact_bps must be in 0..10000";
+  }
+  if (row.clock < row.t0RecordedAt) {
+    return "clock cannot precede t0_recorded_at";
+  }
+  if (
+    (row.phase === "Complete" && row.h24hStatus === "HPending") ||
+    (row.phase === "Open" && row.h24hStatus !== "HPending")
+  ) {
+    return "pit_crucible_observations phase must match h24h_status completion";
+  }
+  const h15mErr = validatePitHorizonFields(
+    "h15m",
+    row.t0RecordedAt,
+    row.clock,
+    900,
+    3600,
+    row.h15mStatus,
+    row.h15mTs,
+    row.h15mExitUsdcRaw,
+    row.h15mNetReturnBps,
+  );
+  if (h15mErr !== null) return h15mErr;
+  const h4hErr = validatePitHorizonFields(
+    "h4h",
+    row.t0RecordedAt,
+    row.clock,
+    14400,
+    21600,
+    row.h4hStatus,
+    row.h4hTs,
+    row.h4hExitUsdcRaw,
+    row.h4hNetReturnBps,
+  );
+  if (h4hErr !== null) return h4hErr;
+  const h24hErr = validatePitHorizonFields(
+    "h24h",
+    row.t0RecordedAt,
+    row.clock,
+    86400,
+    100800,
+    row.h24hStatus,
+    row.h24hTs,
+    row.h24hExitUsdcRaw,
+    row.h24hNetReturnBps,
+  );
+  if (h24hErr !== null) return h24hErr;
+  return null;
+}
+
+function validatePitCrucibleUpdate(
+  oldRow: PersistedPitCrucibleRow,
+  newRow: PersistedPitCrucibleRow,
+): string | null {
+  if (oldRow.phase === "Complete") {
+    return "pit_crucible_observations is immutable once Complete";
+  }
+  if (
+    oldRow.observationId !== newRow.observationId ||
+    oldRow.walletAddress !== newRow.walletAddress ||
+    oldRow.epistemicVerdict !== newRow.epistemicVerdict ||
+    oldRow.tokenMint !== newRow.tokenMint ||
+    oldRow.tokenSymbol !== newRow.tokenSymbol ||
+    oldRow.signalTs !== newRow.signalTs ||
+    oldRow.t0RecordedAt !== newRow.t0RecordedAt ||
+    oldRow.t0EntryOutRaw !== newRow.t0EntryOutRaw ||
+    oldRow.t0RtImpactBps !== newRow.t0RtImpactBps
+  ) {
+    return "pit_crucible_observations is write-once: t+0 fields cannot be modified";
+  }
+  if (newRow.clock < oldRow.clock) {
+    return "pit_crucible_observations clock must be monotonic";
+  }
+  if (oldRow.h15mStatus === "HPending" && newRow.h15mStatus !== "HPending" && oldRow.h4hStatus !== "HPending") {
+    return "pit_crucible_observations cannot backdate h15m after h4h is resolved";
+  }
+  if (
+    oldRow.h15mStatus !== "HPending" &&
+    (newRow.h15mStatus !== oldRow.h15mStatus ||
+      newRow.h15mTs !== oldRow.h15mTs ||
+      newRow.h15mExitUsdcRaw !== oldRow.h15mExitUsdcRaw ||
+      newRow.h15mNetReturnBps !== oldRow.h15mNetReturnBps)
+  ) {
+    return "pit_crucible_observations h15m horizon is write-once";
+  }
+  if (
+    oldRow.h4hStatus !== "HPending" &&
+    (newRow.h4hStatus !== oldRow.h4hStatus ||
+      newRow.h4hTs !== oldRow.h4hTs ||
+      newRow.h4hExitUsdcRaw !== oldRow.h4hExitUsdcRaw ||
+      newRow.h4hNetReturnBps !== oldRow.h4hNetReturnBps)
+  ) {
+    return "pit_crucible_observations h4h horizon is write-once";
+  }
+  if (
+    oldRow.h24hStatus !== "HPending" &&
+    (newRow.h24hStatus !== oldRow.h24hStatus ||
+      newRow.h24hTs !== oldRow.h24hTs ||
+      newRow.h24hExitUsdcRaw !== oldRow.h24hExitUsdcRaw ||
+      newRow.h24hNetReturnBps !== oldRow.h24hNetReturnBps)
+  ) {
+    return "pit_crucible_observations h24h horizon is write-once";
+  }
+  const h15mErr = validatePitHorizonFields(
+    "h15m",
+    oldRow.t0RecordedAt,
+    newRow.clock,
+    900,
+    3600,
+    newRow.h15mStatus,
+    newRow.h15mTs,
+    newRow.h15mExitUsdcRaw,
+    newRow.h15mNetReturnBps,
+  );
+  if (h15mErr !== null) return h15mErr;
+  const h4hErr = validatePitHorizonFields(
+    "h4h",
+    oldRow.t0RecordedAt,
+    newRow.clock,
+    14400,
+    21600,
+    newRow.h4hStatus,
+    newRow.h4hTs,
+    newRow.h4hExitUsdcRaw,
+    newRow.h4hNetReturnBps,
+  );
+  if (h4hErr !== null) return h4hErr;
+  const h24hErr = validatePitHorizonFields(
+    "h24h",
+    oldRow.t0RecordedAt,
+    newRow.clock,
+    86400,
+    100800,
+    newRow.h24hStatus,
+    newRow.h24hTs,
+    newRow.h24hExitUsdcRaw,
+    newRow.h24hNetReturnBps,
+  );
+  if (h24hErr !== null) return h24hErr;
+  if (
+    (newRow.h15mTs !== null && newRow.h4hTs !== null && newRow.h4hTs < newRow.h15mTs) ||
+    (newRow.h4hTs !== null && newRow.h24hTs !== null && newRow.h24hTs < newRow.h4hTs) ||
+    (newRow.h15mTs !== null && newRow.h24hTs !== null && newRow.h24hTs < newRow.h15mTs)
+  ) {
+    return "pit_crucible_observations horizon timestamps must be non-decreasing";
+  }
+  if (
+    (newRow.phase === "Complete" && newRow.h24hStatus === "HPending") ||
+    (newRow.phase === "Open" && newRow.h24hStatus !== "HPending")
+  ) {
+    return "pit_crucible_observations phase must match h24h_status completion";
+  }
+  return null;
+}
+
+function comparePitCrucibleDesc(a: PersistedPitCrucibleRow, b: PersistedPitCrucibleRow): number {
+  return b.t0RecordedAt - a.t0RecordedAt || a.observationId.localeCompare(b.observationId);
 }
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
@@ -365,9 +674,84 @@ function bootstrapSqliteSchema(sql: SqliteStorageLike): void {
       origin TEXT NOT NULL CHECK (origin IN ('live', 'seed')),
       proven INTEGER NOT NULL CHECK (proven IN (0, 1)),
       skill_score REAL NOT NULL DEFAULT 0,
+      epistemic_verdict TEXT NOT NULL DEFAULT 'UNMEASURED',
+      ledger_coverage_bps INTEGER NOT NULL DEFAULT 0,
+      top1_concentration_bps INTEGER NOT NULL DEFAULT 0,
+      recent_closed_lots_14d INTEGER NOT NULL DEFAULT 0,
+      held_bag_drawdown_bps INTEGER,
       discovered_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`,
+  );
+
+  const existingWalletCols = new Set(
+    sql
+      .exec("SELECT name FROM pragma_table_info('wallets')")
+      .toArray()
+      .map((r) => asString(r.name)),
+  );
+  const walletColumnMigrations: ReadonlyArray<readonly [string, string]> = [
+    ["epistemic_verdict", "ALTER TABLE wallets ADD COLUMN epistemic_verdict TEXT NOT NULL DEFAULT 'UNMEASURED'"],
+    ["ledger_coverage_bps", "ALTER TABLE wallets ADD COLUMN ledger_coverage_bps INTEGER NOT NULL DEFAULT 0"],
+    ["top1_concentration_bps", "ALTER TABLE wallets ADD COLUMN top1_concentration_bps INTEGER NOT NULL DEFAULT 0"],
+    ["recent_closed_lots_14d", "ALTER TABLE wallets ADD COLUMN recent_closed_lots_14d INTEGER NOT NULL DEFAULT 0"],
+    ["held_bag_drawdown_bps", "ALTER TABLE wallets ADD COLUMN held_bag_drawdown_bps INTEGER"],
+  ];
+  for (const [colName, ddl] of walletColumnMigrations) {
+    if (!existingWalletCols.has(colName)) {
+      sql.exec(ddl);
+    }
+  }
+
+  sql.exec(
+    `CREATE TABLE IF NOT EXISTS pit_crucible_observations (
+      observation_id TEXT PRIMARY KEY,
+      wallet_address TEXT NOT NULL,
+      epistemic_verdict TEXT NOT NULL CHECK (epistemic_verdict IN ('ACTIVE_VERIFIED', 'PARTIAL_OFF_DEX')),
+      token_mint TEXT NOT NULL,
+      token_symbol TEXT NOT NULL,
+      signal_ts INTEGER NOT NULL CHECK (signal_ts > 0),
+      t0_recorded_at INTEGER NOT NULL CHECK (t0_recorded_at >= signal_ts),
+      t0_entry_out_raw TEXT NOT NULL CHECK (length(t0_entry_out_raw) > 0),
+      t0_rt_impact_bps INTEGER NOT NULL CHECK (t0_rt_impact_bps >= 0 AND t0_rt_impact_bps <= 10000),
+      phase TEXT NOT NULL DEFAULT 'Open' CHECK (phase IN ('Open', 'Complete')),
+      h15m_status TEXT NOT NULL DEFAULT 'HPending' CHECK (h15m_status IN ('HPending', 'HQuoted', 'HUnroutable', 'HMissed')),
+      h15m_ts INTEGER,
+      h15m_exit_usdc_raw INTEGER,
+      h15m_net_return_bps INTEGER,
+      h4h_status TEXT NOT NULL DEFAULT 'HPending' CHECK (h4h_status IN ('HPending', 'HQuoted', 'HUnroutable', 'HMissed')),
+      h4h_ts INTEGER,
+      h4h_exit_usdc_raw INTEGER,
+      h4h_net_return_bps INTEGER,
+      h24h_status TEXT NOT NULL DEFAULT 'HPending' CHECK (h24h_status IN ('HPending', 'HQuoted', 'HUnroutable', 'HMissed')),
+      h24h_ts INTEGER,
+      h24h_exit_usdc_raw INTEGER,
+      h24h_net_return_bps INTEGER,
+      clock INTEGER NOT NULL CHECK (clock >= t0_recorded_at),
+      CHECK ((phase = 'Complete' AND h24h_status != 'HPending') OR (phase = 'Open' AND h24h_status = 'HPending')),
+      CHECK (
+        (h15m_status = 'HPending' AND h15m_ts IS NULL AND h15m_exit_usdc_raw IS NULL AND h15m_net_return_bps IS NULL) OR
+        (h15m_status = 'HQuoted' AND h15m_ts IS NOT NULL AND h15m_ts >= t0_recorded_at + 900 AND h15m_ts <= t0_recorded_at + 3600 AND h15m_ts <= clock AND h15m_exit_usdc_raw > 0 AND h15m_exit_usdc_raw <= 2000000000000 AND h15m_net_return_bps IS NOT NULL) OR
+        (h15m_status = 'HUnroutable' AND h15m_ts IS NOT NULL AND h15m_ts >= t0_recorded_at + 900 AND h15m_ts <= t0_recorded_at + 3600 AND h15m_ts <= clock AND (h15m_exit_usdc_raw IS NULL OR h15m_exit_usdc_raw = 0) AND h15m_net_return_bps = -10000) OR
+        (h15m_status = 'HMissed' AND h15m_ts IS NOT NULL AND h15m_ts > t0_recorded_at + 3600 AND h15m_ts <= clock AND (h15m_exit_usdc_raw IS NULL OR h15m_exit_usdc_raw = 0))
+      ),
+      CHECK (
+        (h4h_status = 'HPending' AND h4h_ts IS NULL AND h4h_exit_usdc_raw IS NULL AND h4h_net_return_bps IS NULL) OR
+        (h4h_status = 'HQuoted' AND h4h_ts IS NOT NULL AND h4h_ts >= t0_recorded_at + 14400 AND h4h_ts <= t0_recorded_at + 21600 AND h4h_ts <= clock AND h4h_exit_usdc_raw > 0 AND h4h_exit_usdc_raw <= 2000000000000 AND h4h_net_return_bps IS NOT NULL) OR
+        (h4h_status = 'HUnroutable' AND h4h_ts IS NOT NULL AND h4h_ts >= t0_recorded_at + 14400 AND h4h_ts <= t0_recorded_at + 21600 AND h4h_ts <= clock AND (h4h_exit_usdc_raw IS NULL OR h4h_exit_usdc_raw = 0) AND h4h_net_return_bps = -10000) OR
+        (h4h_status = 'HMissed' AND h4h_ts IS NOT NULL AND h4h_ts > t0_recorded_at + 21600 AND h4h_ts <= clock AND (h4h_exit_usdc_raw IS NULL OR h4h_exit_usdc_raw = 0))
+      ),
+      CHECK (
+        (h24h_status = 'HPending' AND h24h_ts IS NULL AND h24h_exit_usdc_raw IS NULL AND h24h_net_return_bps IS NULL) OR
+        (h24h_status = 'HQuoted' AND h24h_ts IS NOT NULL AND h24h_ts >= t0_recorded_at + 86400 AND h24h_ts <= t0_recorded_at + 100800 AND h24h_ts <= clock AND h24h_exit_usdc_raw > 0 AND h24h_exit_usdc_raw <= 2000000000000 AND h24h_net_return_bps IS NOT NULL) OR
+        (h24h_status = 'HUnroutable' AND h24h_ts IS NOT NULL AND h24h_ts >= t0_recorded_at + 86400 AND h24h_ts <= t0_recorded_at + 100800 AND h24h_ts <= clock AND (h24h_exit_usdc_raw IS NULL OR h24h_exit_usdc_raw = 0) AND h24h_net_return_bps = -10000) OR
+        (h24h_status = 'HMissed' AND h24h_ts IS NOT NULL AND h24h_ts > t0_recorded_at + 100800 AND h24h_ts <= clock AND (h24h_exit_usdc_raw IS NULL OR h24h_exit_usdc_raw = 0))
+      )
+    )`,
+  );
+
+  sql.exec(
+    `CREATE INDEX IF NOT EXISTS idx_pit_crucible_phase_t0 ON pit_crucible_observations(phase, t0_recorded_at DESC)`,
   );
 
   sql.exec(
@@ -447,6 +831,63 @@ function bootstrapSqliteSchema(sql: SqliteStorageLike): void {
        SELECT RAISE(ABORT, 'proof_wall_entries is write-once: immutable fields or resolved entries cannot be modified');
      END`,
   );
+
+  sql.exec(
+    `CREATE TRIGGER IF NOT EXISTS pit_crucible_no_delete
+     BEFORE DELETE ON pit_crucible_observations
+     BEGIN
+       SELECT RAISE(ABORT, 'pit_crucible_observations is immutable: DELETE is forbidden');
+     END`,
+  );
+
+  sql.exec(`DROP TRIGGER IF EXISTS pit_crucible_write_once`);
+
+  sql.exec(
+    `CREATE TRIGGER pit_crucible_write_once
+     BEFORE UPDATE ON pit_crucible_observations
+     WHEN
+       OLD.phase = 'Complete' OR
+       OLD.observation_id != NEW.observation_id OR
+       OLD.wallet_address != NEW.wallet_address OR
+       OLD.epistemic_verdict != NEW.epistemic_verdict OR
+       OLD.token_mint != NEW.token_mint OR
+       OLD.token_symbol != NEW.token_symbol OR
+       OLD.signal_ts != NEW.signal_ts OR
+       OLD.t0_recorded_at != NEW.t0_recorded_at OR
+       OLD.t0_entry_out_raw != NEW.t0_entry_out_raw OR
+       OLD.t0_rt_impact_bps != NEW.t0_rt_impact_bps OR
+       NEW.clock < OLD.clock OR
+       (OLD.h15m_status != 'HPending' AND (
+         NEW.h15m_status != OLD.h15m_status OR
+         NEW.h15m_ts IS NOT OLD.h15m_ts OR
+         NEW.h15m_exit_usdc_raw IS NOT OLD.h15m_exit_usdc_raw OR
+         NEW.h15m_net_return_bps IS NOT OLD.h15m_net_return_bps
+       )) OR
+       (OLD.h4h_status != 'HPending' AND (
+         NEW.h4h_status != OLD.h4h_status OR
+         NEW.h4h_ts IS NOT OLD.h4h_ts OR
+         NEW.h4h_exit_usdc_raw IS NOT OLD.h4h_exit_usdc_raw OR
+         NEW.h4h_net_return_bps IS NOT OLD.h4h_net_return_bps
+       )) OR
+       (OLD.h24h_status != 'HPending' AND (
+         NEW.h24h_status != OLD.h24h_status OR
+         NEW.h24h_ts IS NOT OLD.h24h_ts OR
+         NEW.h24h_exit_usdc_raw IS NOT OLD.h24h_exit_usdc_raw OR
+         NEW.h24h_net_return_bps IS NOT OLD.h24h_net_return_bps
+       )) OR
+       (OLD.h15m_status = 'HPending' AND NEW.h15m_status != 'HPending' AND OLD.h4h_status != 'HPending') OR
+       (NEW.h15m_status != 'HPending' AND (NEW.h15m_ts IS NULL OR NEW.h15m_ts < OLD.t0_recorded_at + 900 OR NEW.h15m_ts > NEW.clock)) OR
+       (NEW.h4h_status != 'HPending' AND (NEW.h4h_ts IS NULL OR NEW.h4h_ts < OLD.t0_recorded_at + 14400 OR NEW.h4h_ts > NEW.clock)) OR
+       (NEW.h24h_status != 'HPending' AND (NEW.h24h_ts IS NULL OR NEW.h24h_ts < OLD.t0_recorded_at + 86400 OR NEW.h24h_ts > NEW.clock)) OR
+       (NEW.h15m_ts IS NOT NULL AND NEW.h4h_ts IS NOT NULL AND NEW.h4h_ts < NEW.h15m_ts) OR
+       (NEW.h4h_ts IS NOT NULL AND NEW.h24h_ts IS NOT NULL AND NEW.h24h_ts < NEW.h4h_ts) OR
+       (NEW.h15m_ts IS NOT NULL AND NEW.h24h_ts IS NOT NULL AND NEW.h24h_ts < NEW.h15m_ts) OR
+       (NEW.phase = 'Complete' AND NEW.h24h_status = 'HPending') OR
+       (NEW.phase = 'Open' AND NEW.h24h_status != 'HPending')
+     BEGIN
+       SELECT RAISE(ABORT, 'pit_crucible_observations is write-once: immutable fields, resolved horizons, or Complete rows cannot be modified');
+     END`,
+  );
 }
 
 export class SwarmPersistence extends Context.Service<
@@ -470,6 +911,7 @@ export class SwarmPersistence extends Context.Service<
       );
       const provenFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
       const botFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
+      const pitCrucibleRef = yield* Ref.make(new Map<string, PersistedPitCrucibleRow>());
 
       const listProofWall: SwarmPersistenceShape["listProofWall"] = () =>
         Ref.get(proofWallRef);
@@ -827,6 +1269,125 @@ export class SwarmPersistence extends Context.Service<
           return mergeTokenFlowBuckets(provenRows, botRows, limit);
         });
 
+      const listPitCrucibleObservations: SwarmPersistenceShape["listPitCrucibleObservations"] = () =>
+        Ref.get(pitCrucibleRef).pipe(
+          Effect.map((m) => [...m.values()].sort(comparePitCrucibleDesc)),
+        );
+
+      const insertPitCrucibleObservation: SwarmPersistenceShape["insertPitCrucibleObservation"] = (
+        row,
+      ) =>
+        Effect.gen(function* () {
+          const err = validatePitCrucibleInsert(row);
+          if (err !== null) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "insertPitCrucibleObservation",
+                message: err,
+              }),
+            );
+          }
+          const existing = yield* Ref.get(pitCrucibleRef);
+          if (existing.has(row.observationId)) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "insertPitCrucibleObservation",
+                message: `Duplicate pit_crucible_observations observation_id: ${row.observationId}`,
+              }),
+            );
+          }
+          yield* Ref.update(pitCrucibleRef, (prev) => {
+            const next = new Map(prev);
+            next.set(row.observationId, row);
+            return next;
+          });
+          return row;
+        });
+
+      const updatePitCrucibleObservation: SwarmPersistenceShape["updatePitCrucibleObservation"] = (
+        row,
+      ) =>
+        Effect.gen(function* () {
+          const map = yield* Ref.get(pitCrucibleRef);
+          const existing = map.get(row.observationId);
+          if (!existing) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "updatePitCrucibleObservation",
+                message: `PIT Crucible observation not found: ${row.observationId}`,
+              }),
+            );
+          }
+          const err = validatePitCrucibleUpdate(existing, row);
+          if (err !== null) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "updatePitCrucibleObservation",
+                message: err,
+              }),
+            );
+          }
+          yield* Ref.update(pitCrucibleRef, (prev) => {
+            const next = new Map(prev);
+            next.set(row.observationId, row);
+            return next;
+          });
+          return row;
+        });
+
+      const attemptDeletePitCrucibleObservation: SwarmPersistenceShape["attemptDeletePitCrucibleObservation"] =
+        (observationId) =>
+          Effect.fail(
+            new PersistenceConstraintError({
+              operation: "attemptDeletePitCrucibleObservation",
+              message: `pit_crucible_observations is immutable: DELETE is forbidden (${observationId})`,
+            }),
+          );
+
+      const attemptTamperPitCrucibleObservation: SwarmPersistenceShape["attemptTamperPitCrucibleObservation"] =
+        (observationId, patch) =>
+          Effect.gen(function* () {
+            const map = yield* Ref.get(pitCrucibleRef);
+            const existing = map.get(observationId);
+            if (!existing) {
+              return yield* Effect.fail(
+                new PersistenceConstraintError({
+                  operation: "attemptTamperPitCrucibleObservation",
+                  message: `PIT Crucible observation not found: ${observationId}`,
+                }),
+              );
+            }
+            const candidate: PersistedPitCrucibleRow = {
+              ...existing,
+              ...(patch.t0RtImpactBps !== undefined ? { t0RtImpactBps: patch.t0RtImpactBps } : {}),
+              ...(patch.t0RecordedAt !== undefined ? { t0RecordedAt: patch.t0RecordedAt } : {}),
+              ...(patch.t0EntryOutRaw !== undefined ? { t0EntryOutRaw: patch.t0EntryOutRaw } : {}),
+              ...(patch.h15mStatus !== undefined ? { h15mStatus: patch.h15mStatus } : {}),
+              ...(patch.h15mTs !== undefined ? { h15mTs: patch.h15mTs } : {}),
+              ...(patch.h15mExitUsdcRaw !== undefined ? { h15mExitUsdcRaw: patch.h15mExitUsdcRaw } : {}),
+              ...(patch.h15mNetReturnBps !== undefined ? { h15mNetReturnBps: patch.h15mNetReturnBps } : {}),
+              ...(patch.h4hStatus !== undefined ? { h4hStatus: patch.h4hStatus } : {}),
+              ...(patch.h4hTs !== undefined ? { h4hTs: patch.h4hTs } : {}),
+              ...(patch.h4hExitUsdcRaw !== undefined ? { h4hExitUsdcRaw: patch.h4hExitUsdcRaw } : {}),
+              ...(patch.h4hNetReturnBps !== undefined ? { h4hNetReturnBps: patch.h4hNetReturnBps } : {}),
+              ...(patch.h24hStatus !== undefined ? { h24hStatus: patch.h24hStatus } : {}),
+              ...(patch.h24hTs !== undefined ? { h24hTs: patch.h24hTs } : {}),
+              ...(patch.h24hExitUsdcRaw !== undefined ? { h24hExitUsdcRaw: patch.h24hExitUsdcRaw } : {}),
+              ...(patch.h24hNetReturnBps !== undefined ? { h24hNetReturnBps: patch.h24hNetReturnBps } : {}),
+              ...(patch.phase !== undefined ? { phase: patch.phase } : {}),
+              ...(patch.clock !== undefined ? { clock: patch.clock } : {}),
+            };
+            const err = validatePitCrucibleUpdate(existing, candidate);
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "attemptTamperPitCrucibleObservation",
+                message:
+                  err ??
+                  `pit_crucible_observations is write-once: tamper rejected (${observationId})`,
+              }),
+            );
+          });
+
       return SwarmPersistence.of({
         listProofWall,
         insertProofWallEntry,
@@ -848,6 +1409,11 @@ export class SwarmPersistence extends Context.Service<
         setMeta,
         recordTokenFlows,
         listTokenFlows,
+        listPitCrucibleObservations,
+        insertPitCrucibleObservation,
+        updatePitCrucibleObservation,
+        attemptDeletePitCrucibleObservation,
+        attemptTamperPitCrucibleObservation,
       });
     }),
   );
@@ -1255,14 +1821,24 @@ export class SwarmPersistence extends Context.Service<
                 origin,
                 proven,
                 skill_score,
+                epistemic_verdict,
+                ledger_coverage_bps,
+                top1_concentration_bps,
+                recent_closed_lots_14d,
+                held_bag_drawdown_bps,
                 discovered_at,
                 updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(wallet_address) DO UPDATE SET
                 payload_json = excluded.payload_json,
                 origin = excluded.origin,
                 proven = excluded.proven,
                 skill_score = excluded.skill_score,
+                epistemic_verdict = excluded.epistemic_verdict,
+                ledger_coverage_bps = excluded.ledger_coverage_bps,
+                top1_concentration_bps = excluded.top1_concentration_bps,
+                recent_closed_lots_14d = excluded.recent_closed_lots_14d,
+                held_bag_drawdown_bps = excluded.held_bag_drawdown_bps,
                 updated_at = excluded.updated_at
               WHERE excluded.origin = 'live' OR wallets.origin = 'seed'`,
               stampedWallet.walletAddress,
@@ -1270,6 +1846,13 @@ export class SwarmPersistence extends Context.Service<
               origin,
               stampedWallet.proven ? 1 : 0,
               Number.isFinite(stampedWallet.skillScore) ? stampedWallet.skillScore : 0,
+              stampedWallet.epistemicVerdict ?? (stampedWallet.proven ? "ACTIVE_VERIFIED" : "UNMEASURED"),
+              Math.trunc(Number.isFinite(stampedWallet.ledgerCoverageBps) ? stampedWallet.ledgerCoverageBps : 0),
+              Math.trunc(Number.isFinite(stampedWallet.top1ConcentrationBps) ? stampedWallet.top1ConcentrationBps : 0),
+              Math.trunc(Number.isFinite(stampedWallet.recentClosedLots14d) ? stampedWallet.recentClosedLots14d : 0),
+              stampedWallet.heldBagDrawdownBps !== null && stampedWallet.heldBagDrawdownBps !== undefined
+                ? Math.trunc(stampedWallet.heldBagDrawdownBps)
+                : null,
               record.discoveredAt,
               record.updatedAt,
             );
@@ -1486,6 +2069,225 @@ export class SwarmPersistence extends Context.Service<
           return mergeTokenFlowBuckets(provenRows, botRows, limit);
         });
 
+      const listPitCrucibleObservations: SwarmPersistenceShape["listPitCrucibleObservations"] = () =>
+        Effect.sync(() => {
+          const rows = sql
+            .exec("SELECT * FROM pit_crucible_observations ORDER BY t0_recorded_at DESC, observation_id ASC LIMIT 500")
+            .toArray();
+          return rows.map(mapSqlPitCrucibleRow);
+        });
+
+      const insertPitCrucibleObservation: SwarmPersistenceShape["insertPitCrucibleObservation"] = (
+        row,
+      ) =>
+        Effect.try({
+          try: () => {
+            sql.exec(
+              `INSERT INTO pit_crucible_observations (
+                observation_id,
+                wallet_address,
+                epistemic_verdict,
+                token_mint,
+                token_symbol,
+                signal_ts,
+                t0_recorded_at,
+                t0_entry_out_raw,
+                t0_rt_impact_bps,
+                phase,
+                h15m_status,
+                h15m_ts,
+                h15m_exit_usdc_raw,
+                h15m_net_return_bps,
+                h4h_status,
+                h4h_ts,
+                h4h_exit_usdc_raw,
+                h4h_net_return_bps,
+                h24h_status,
+                h24h_ts,
+                h24h_exit_usdc_raw,
+                h24h_net_return_bps,
+                clock
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              row.observationId,
+              row.walletAddress,
+              row.epistemicVerdict,
+              row.tokenMint,
+              row.tokenSymbol,
+              Math.trunc(row.signalTs),
+              Math.trunc(row.t0RecordedAt),
+              row.t0EntryOutRaw,
+              Math.trunc(row.t0RtImpactBps),
+              row.phase,
+              row.h15mStatus,
+              row.h15mTs !== null ? Math.trunc(row.h15mTs) : null,
+              row.h15mExitUsdcRaw !== null ? Math.trunc(row.h15mExitUsdcRaw) : null,
+              row.h15mNetReturnBps !== null ? Math.trunc(row.h15mNetReturnBps) : null,
+              row.h4hStatus,
+              row.h4hTs !== null ? Math.trunc(row.h4hTs) : null,
+              row.h4hExitUsdcRaw !== null ? Math.trunc(row.h4hExitUsdcRaw) : null,
+              row.h4hNetReturnBps !== null ? Math.trunc(row.h4hNetReturnBps) : null,
+              row.h24hStatus,
+              row.h24hTs !== null ? Math.trunc(row.h24hTs) : null,
+              row.h24hExitUsdcRaw !== null ? Math.trunc(row.h24hExitUsdcRaw) : null,
+              row.h24hNetReturnBps !== null ? Math.trunc(row.h24hNetReturnBps) : null,
+              Math.trunc(row.clock),
+            );
+            const inserted = sql
+              .exec(
+                "SELECT * FROM pit_crucible_observations WHERE observation_id = ?",
+                row.observationId,
+              )
+              .toArray();
+            if (inserted.length === 0) {
+              throw new Error(`Failed to read back inserted pit_crucible_observations row: ${row.observationId}`);
+            }
+            return mapSqlPitCrucibleRow(inserted[0]!);
+          },
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "insertPitCrucibleObservation",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `Failed to insert pit_crucible_observations row: ${row.observationId}`,
+              cause,
+            }),
+        });
+
+      const updatePitCrucibleObservation: SwarmPersistenceShape["updatePitCrucibleObservation"] = (
+        row,
+      ) =>
+        Effect.try({
+          try: () => {
+            const existing = sql
+              .exec(
+                "SELECT observation_id FROM pit_crucible_observations WHERE observation_id = ?",
+                row.observationId,
+              )
+              .toArray();
+            if (existing.length === 0) {
+              throw new Error(`PIT Crucible observation not found: ${row.observationId}`);
+            }
+            sql.exec(
+              `UPDATE pit_crucible_observations
+               SET phase = ?,
+                   h15m_status = ?,
+                   h15m_ts = ?,
+                   h15m_exit_usdc_raw = ?,
+                   h15m_net_return_bps = ?,
+                   h4h_status = ?,
+                   h4h_ts = ?,
+                   h4h_exit_usdc_raw = ?,
+                   h4h_net_return_bps = ?,
+                   h24h_status = ?,
+                   h24h_ts = ?,
+                   h24h_exit_usdc_raw = ?,
+                   h24h_net_return_bps = ?,
+                   clock = ?
+               WHERE observation_id = ?`,
+              row.phase,
+              row.h15mStatus,
+              row.h15mTs !== null ? Math.trunc(row.h15mTs) : null,
+              row.h15mExitUsdcRaw !== null ? Math.trunc(row.h15mExitUsdcRaw) : null,
+              row.h15mNetReturnBps !== null ? Math.trunc(row.h15mNetReturnBps) : null,
+              row.h4hStatus,
+              row.h4hTs !== null ? Math.trunc(row.h4hTs) : null,
+              row.h4hExitUsdcRaw !== null ? Math.trunc(row.h4hExitUsdcRaw) : null,
+              row.h4hNetReturnBps !== null ? Math.trunc(row.h4hNetReturnBps) : null,
+              row.h24hStatus,
+              row.h24hTs !== null ? Math.trunc(row.h24hTs) : null,
+              row.h24hExitUsdcRaw !== null ? Math.trunc(row.h24hExitUsdcRaw) : null,
+              row.h24hNetReturnBps !== null ? Math.trunc(row.h24hNetReturnBps) : null,
+              Math.trunc(row.clock),
+              row.observationId,
+            );
+            const updated = sql
+              .exec(
+                "SELECT * FROM pit_crucible_observations WHERE observation_id = ?",
+                row.observationId,
+              )
+              .toArray();
+            return mapSqlPitCrucibleRow(updated[0]!);
+          },
+          catch: (cause) =>
+            new PersistenceConstraintError({
+              operation: "updatePitCrucibleObservation",
+              message:
+                cause instanceof Error
+                  ? cause.message
+                  : `Failed to update pit_crucible_observations row: ${row.observationId}`,
+              cause,
+            }),
+        });
+
+      const attemptDeletePitCrucibleObservation: SwarmPersistenceShape["attemptDeletePitCrucibleObservation"] =
+        (observationId) =>
+          Effect.try({
+            try: () => {
+              sql.exec(
+                "DELETE FROM pit_crucible_observations WHERE observation_id = ?",
+                observationId,
+              );
+            },
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "attemptDeletePitCrucibleObservation",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `pit_crucible_observations is immutable: DELETE is forbidden (${observationId})`,
+                cause,
+              }),
+          });
+
+      const attemptTamperPitCrucibleObservation: SwarmPersistenceShape["attemptTamperPitCrucibleObservation"] =
+        (observationId, patch) =>
+          Effect.try({
+            try: () => {
+              const sets: string[] = [];
+              const bindings: unknown[] = [];
+              const pushSet = (col: string, val: unknown) => {
+                sets.push(`${col} = ?`);
+                bindings.push(val);
+              };
+              if (patch.t0RtImpactBps !== undefined) pushSet("t0_rt_impact_bps", Math.trunc(patch.t0RtImpactBps));
+              if (patch.t0RecordedAt !== undefined) pushSet("t0_recorded_at", Math.trunc(patch.t0RecordedAt));
+              if (patch.t0EntryOutRaw !== undefined) pushSet("t0_entry_out_raw", patch.t0EntryOutRaw);
+              if (patch.h15mStatus !== undefined) pushSet("h15m_status", patch.h15mStatus);
+              if (patch.h15mTs !== undefined) pushSet("h15m_ts", patch.h15mTs !== null ? Math.trunc(patch.h15mTs) : null);
+              if (patch.h15mExitUsdcRaw !== undefined) pushSet("h15m_exit_usdc_raw", patch.h15mExitUsdcRaw !== null ? Math.trunc(patch.h15mExitUsdcRaw) : null);
+              if (patch.h15mNetReturnBps !== undefined) pushSet("h15m_net_return_bps", patch.h15mNetReturnBps !== null ? Math.trunc(patch.h15mNetReturnBps) : null);
+              if (patch.h4hStatus !== undefined) pushSet("h4h_status", patch.h4hStatus);
+              if (patch.h4hTs !== undefined) pushSet("h4h_ts", patch.h4hTs !== null ? Math.trunc(patch.h4hTs) : null);
+              if (patch.h4hExitUsdcRaw !== undefined) pushSet("h4h_exit_usdc_raw", patch.h4hExitUsdcRaw !== null ? Math.trunc(patch.h4hExitUsdcRaw) : null);
+              if (patch.h4hNetReturnBps !== undefined) pushSet("h4h_net_return_bps", patch.h4hNetReturnBps !== null ? Math.trunc(patch.h4hNetReturnBps) : null);
+              if (patch.h24hStatus !== undefined) pushSet("h24h_status", patch.h24hStatus);
+              if (patch.h24hTs !== undefined) pushSet("h24h_ts", patch.h24hTs !== null ? Math.trunc(patch.h24hTs) : null);
+              if (patch.h24hExitUsdcRaw !== undefined) pushSet("h24h_exit_usdc_raw", patch.h24hExitUsdcRaw !== null ? Math.trunc(patch.h24hExitUsdcRaw) : null);
+              if (patch.h24hNetReturnBps !== undefined) pushSet("h24h_net_return_bps", patch.h24hNetReturnBps !== null ? Math.trunc(patch.h24hNetReturnBps) : null);
+              if (patch.phase !== undefined) pushSet("phase", patch.phase);
+              if (patch.clock !== undefined) pushSet("clock", Math.trunc(patch.clock));
+
+              if (sets.length === 0) {
+                throw new Error("No tamper fields specified");
+              }
+              bindings.push(observationId);
+              sql.exec(
+                `UPDATE pit_crucible_observations SET ${sets.join(", ")} WHERE observation_id = ?`,
+                ...bindings,
+              );
+            },
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "attemptTamperPitCrucibleObservation",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `pit_crucible_observations is write-once: tamper rejected (${observationId})`,
+                cause,
+              }),
+          });
+
       return SwarmPersistence.of({
         listProofWall,
         insertProofWallEntry,
@@ -1507,6 +2309,11 @@ export class SwarmPersistence extends Context.Service<
         setMeta,
         recordTokenFlows,
         listTokenFlows,
+        listPitCrucibleObservations,
+        insertPitCrucibleObservation,
+        updatePitCrucibleObservation,
+        attemptDeletePitCrucibleObservation,
+        attemptTamperPitCrucibleObservation,
       });
     });
   }
@@ -1682,6 +2489,11 @@ function buildWalletsUnnestQuery(
   const payloadJsons: string[] = [];
   const discoveredAts: string[] = [];
   const updatedAts: string[] = [];
+  const epistemicVerdicts: string[] = [];
+  const ledgerCoverageBpss: number[] = [];
+  const top1ConcentrationBpss: number[] = [];
+  const recentClosedLots14ds: number[] = [];
+  const heldBagDrawdownBpss: Array<number | null> = [];
 
   for (const record of deduped) {
     const w = record.wallet;
@@ -1694,6 +2506,21 @@ function buildWalletsUnnestQuery(
     payloadJsons.push(JSON.stringify(w));
     discoveredAts.push(record.discoveredAt);
     updatedAts.push(record.updatedAt);
+    epistemicVerdicts.push(w.epistemicVerdict ?? (w.proven ? "ACTIVE_VERIFIED" : "UNMEASURED"));
+    ledgerCoverageBpss.push(
+      Math.trunc(Number.isFinite(w.ledgerCoverageBps) ? w.ledgerCoverageBps : 0),
+    );
+    top1ConcentrationBpss.push(
+      Math.trunc(Number.isFinite(w.top1ConcentrationBps) ? w.top1ConcentrationBps : 0),
+    );
+    recentClosedLots14ds.push(
+      Math.trunc(Number.isFinite(w.recentClosedLots14d) ? w.recentClosedLots14d : 0),
+    );
+    heldBagDrawdownBpss.push(
+      w.heldBagDrawdownBps !== null && w.heldBagDrawdownBps !== undefined
+        ? Math.trunc(w.heldBagDrawdownBps)
+        : null,
+    );
   }
 
   return {
@@ -1706,7 +2533,12 @@ function buildWalletsUnnestQuery(
       realized_pnl_usd,
       payload_json,
       discovered_at,
-      updated_at
+      updated_at,
+      epistemic_verdict,
+      ledger_coverage_bps,
+      top1_concentration_bps,
+      recent_closed_lots_14d,
+      held_bag_drawdown_bps
     )
     SELECT * FROM UNNEST(
       $1::text[],
@@ -1717,7 +2549,12 @@ function buildWalletsUnnestQuery(
       $6::double precision[],
       $7::jsonb[],
       $8::text[],
-      $9::text[]
+      $9::text[],
+      $10::text[],
+      $11::integer[],
+      $12::integer[],
+      $13::integer[],
+      $14::integer[]
     )
     ON CONFLICT (wallet_address) DO UPDATE SET
       origin = EXCLUDED.origin,
@@ -1726,7 +2563,12 @@ function buildWalletsUnnestQuery(
       skill_score = EXCLUDED.skill_score,
       realized_pnl_usd = EXCLUDED.realized_pnl_usd,
       payload_json = EXCLUDED.payload_json,
-      updated_at = EXCLUDED.updated_at
+      updated_at = EXCLUDED.updated_at,
+      epistemic_verdict = EXCLUDED.epistemic_verdict,
+      ledger_coverage_bps = EXCLUDED.ledger_coverage_bps,
+      top1_concentration_bps = EXCLUDED.top1_concentration_bps,
+      recent_closed_lots_14d = EXCLUDED.recent_closed_lots_14d,
+      held_bag_drawdown_bps = EXCLUDED.held_bag_drawdown_bps
     WHERE EXCLUDED.origin = 'live' OR wallets.origin = 'seed'`,
     params: [
       walletAddresses,
@@ -1738,6 +2580,251 @@ function buildWalletsUnnestQuery(
       payloadJsons,
       discoveredAts,
       updatedAts,
+      epistemicVerdicts,
+      ledgerCoverageBpss,
+      top1ConcentrationBpss,
+      recentClosedLots14ds,
+      heldBagDrawdownBpss,
+    ],
+  };
+}
+
+function buildPitCrucibleInsertUnnestQuery(
+  rows: ReadonlyArray<PersistedPitCrucibleRow>,
+): NeonSqlQuery {
+  const observationIds: string[] = [];
+  const walletAddresses: string[] = [];
+  const epistemicVerdicts: string[] = [];
+  const tokenMints: string[] = [];
+  const tokenSymbols: string[] = [];
+  const signalTss: number[] = [];
+  const t0RecordedAts: number[] = [];
+  const t0EntryOutRaws: string[] = [];
+  const t0RtImpactBpss: number[] = [];
+  const phases: string[] = [];
+  const h15mStatuses: string[] = [];
+  const h15mTss: Array<number | null> = [];
+  const h15mExitUsdcRaws: Array<number | null> = [];
+  const h15mNetReturnBpss: Array<number | null> = [];
+  const h4hStatuses: string[] = [];
+  const h4hTss: Array<number | null> = [];
+  const h4hExitUsdcRaws: Array<number | null> = [];
+  const h4hNetReturnBpss: Array<number | null> = [];
+  const h24hStatuses: string[] = [];
+  const h24hTss: Array<number | null> = [];
+  const h24hExitUsdcRaws: Array<number | null> = [];
+  const h24hNetReturnBpss: Array<number | null> = [];
+  const clocks: number[] = [];
+
+  for (const row of rows) {
+    observationIds.push(row.observationId);
+    walletAddresses.push(row.walletAddress);
+    epistemicVerdicts.push(row.epistemicVerdict);
+    tokenMints.push(row.tokenMint);
+    tokenSymbols.push(row.tokenSymbol);
+    signalTss.push(Math.trunc(row.signalTs));
+    t0RecordedAts.push(Math.trunc(row.t0RecordedAt));
+    t0EntryOutRaws.push(row.t0EntryOutRaw);
+    t0RtImpactBpss.push(Math.trunc(row.t0RtImpactBps));
+    phases.push(row.phase);
+    h15mStatuses.push(row.h15mStatus);
+    h15mTss.push(row.h15mTs !== null ? Math.trunc(row.h15mTs) : null);
+    h15mExitUsdcRaws.push(row.h15mExitUsdcRaw !== null ? Math.trunc(row.h15mExitUsdcRaw) : null);
+    h15mNetReturnBpss.push(row.h15mNetReturnBps !== null ? Math.trunc(row.h15mNetReturnBps) : null);
+    h4hStatuses.push(row.h4hStatus);
+    h4hTss.push(row.h4hTs !== null ? Math.trunc(row.h4hTs) : null);
+    h4hExitUsdcRaws.push(row.h4hExitUsdcRaw !== null ? Math.trunc(row.h4hExitUsdcRaw) : null);
+    h4hNetReturnBpss.push(row.h4hNetReturnBps !== null ? Math.trunc(row.h4hNetReturnBps) : null);
+    h24hStatuses.push(row.h24hStatus);
+    h24hTss.push(row.h24hTs !== null ? Math.trunc(row.h24hTs) : null);
+    h24hExitUsdcRaws.push(row.h24hExitUsdcRaw !== null ? Math.trunc(row.h24hExitUsdcRaw) : null);
+    h24hNetReturnBpss.push(row.h24hNetReturnBps !== null ? Math.trunc(row.h24hNetReturnBps) : null);
+    clocks.push(Math.trunc(row.clock));
+  }
+
+  return {
+    query: `INSERT INTO pit_crucible_observations (
+      observation_id,
+      wallet_address,
+      epistemic_verdict,
+      token_mint,
+      token_symbol,
+      signal_ts,
+      t0_recorded_at,
+      t0_entry_out_raw,
+      t0_rt_impact_bps,
+      phase,
+      h15m_status,
+      h15m_ts,
+      h15m_exit_usdc_raw,
+      h15m_net_return_bps,
+      h4h_status,
+      h4h_ts,
+      h4h_exit_usdc_raw,
+      h4h_net_return_bps,
+      h24h_status,
+      h24h_ts,
+      h24h_exit_usdc_raw,
+      h24h_net_return_bps,
+      clock
+    )
+    SELECT * FROM UNNEST(
+      $1::text[],
+      $2::text[],
+      $3::text[],
+      $4::text[],
+      $5::text[],
+      $6::bigint[],
+      $7::bigint[],
+      $8::text[],
+      $9::integer[],
+      $10::text[],
+      $11::text[],
+      $12::bigint[],
+      $13::bigint[],
+      $14::integer[],
+      $15::text[],
+      $16::bigint[],
+      $17::bigint[],
+      $18::integer[],
+      $19::text[],
+      $20::bigint[],
+      $21::bigint[],
+      $22::integer[],
+      $23::bigint[]
+    )
+    ON CONFLICT (observation_id) DO NOTHING`,
+    params: [
+      observationIds,
+      walletAddresses,
+      epistemicVerdicts,
+      tokenMints,
+      tokenSymbols,
+      signalTss,
+      t0RecordedAts,
+      t0EntryOutRaws,
+      t0RtImpactBpss,
+      phases,
+      h15mStatuses,
+      h15mTss,
+      h15mExitUsdcRaws,
+      h15mNetReturnBpss,
+      h4hStatuses,
+      h4hTss,
+      h4hExitUsdcRaws,
+      h4hNetReturnBpss,
+      h24hStatuses,
+      h24hTss,
+      h24hExitUsdcRaws,
+      h24hNetReturnBpss,
+      clocks,
+    ],
+  };
+}
+
+function buildPitCrucibleUpdateUnnestQuery(
+  rows: ReadonlyArray<PersistedPitCrucibleRow>,
+): NeonSqlQuery {
+  const observationIds: string[] = [];
+  const phases: string[] = [];
+  const h15mStatuses: string[] = [];
+  const h15mTss: Array<number | null> = [];
+  const h15mExitUsdcRaws: Array<number | null> = [];
+  const h15mNetReturnBpss: Array<number | null> = [];
+  const h4hStatuses: string[] = [];
+  const h4hTss: Array<number | null> = [];
+  const h4hExitUsdcRaws: Array<number | null> = [];
+  const h4hNetReturnBpss: Array<number | null> = [];
+  const h24hStatuses: string[] = [];
+  const h24hTss: Array<number | null> = [];
+  const h24hExitUsdcRaws: Array<number | null> = [];
+  const h24hNetReturnBpss: Array<number | null> = [];
+  const clocks: number[] = [];
+
+  for (const row of rows) {
+    observationIds.push(row.observationId);
+    phases.push(row.phase);
+    h15mStatuses.push(row.h15mStatus);
+    h15mTss.push(row.h15mTs !== null ? Math.trunc(row.h15mTs) : null);
+    h15mExitUsdcRaws.push(row.h15mExitUsdcRaw !== null ? Math.trunc(row.h15mExitUsdcRaw) : null);
+    h15mNetReturnBpss.push(row.h15mNetReturnBps !== null ? Math.trunc(row.h15mNetReturnBps) : null);
+    h4hStatuses.push(row.h4hStatus);
+    h4hTss.push(row.h4hTs !== null ? Math.trunc(row.h4hTs) : null);
+    h4hExitUsdcRaws.push(row.h4hExitUsdcRaw !== null ? Math.trunc(row.h4hExitUsdcRaw) : null);
+    h4hNetReturnBpss.push(row.h4hNetReturnBps !== null ? Math.trunc(row.h4hNetReturnBps) : null);
+    h24hStatuses.push(row.h24hStatus);
+    h24hTss.push(row.h24hTs !== null ? Math.trunc(row.h24hTs) : null);
+    h24hExitUsdcRaws.push(row.h24hExitUsdcRaw !== null ? Math.trunc(row.h24hExitUsdcRaw) : null);
+    h24hNetReturnBpss.push(row.h24hNetReturnBps !== null ? Math.trunc(row.h24hNetReturnBps) : null);
+    clocks.push(Math.trunc(row.clock));
+  }
+
+  return {
+    query: `UPDATE pit_crucible_observations AS t
+    SET phase = v.phase,
+        h15m_status = v.h15m_status,
+        h15m_ts = v.h15m_ts,
+        h15m_exit_usdc_raw = v.h15m_exit_usdc_raw,
+        h15m_net_return_bps = v.h15m_net_return_bps,
+        h4h_status = v.h4h_status,
+        h4h_ts = v.h4h_ts,
+        h4h_exit_usdc_raw = v.h4h_exit_usdc_raw,
+        h4h_net_return_bps = v.h4h_net_return_bps,
+        h24h_status = v.h24h_status,
+        h24h_ts = v.h24h_ts,
+        h24h_exit_usdc_raw = v.h24h_exit_usdc_raw,
+        h24h_net_return_bps = v.h24h_net_return_bps,
+        clock = v.clock
+    FROM UNNEST(
+      $1::text[],
+      $2::text[],
+      $3::text[],
+      $4::bigint[],
+      $5::bigint[],
+      $6::integer[],
+      $7::text[],
+      $8::bigint[],
+      $9::bigint[],
+      $10::integer[],
+      $11::text[],
+      $12::bigint[],
+      $13::bigint[],
+      $14::integer[],
+      $15::bigint[]
+    ) AS v(
+      observation_id,
+      phase,
+      h15m_status,
+      h15m_ts,
+      h15m_exit_usdc_raw,
+      h15m_net_return_bps,
+      h4h_status,
+      h4h_ts,
+      h4h_exit_usdc_raw,
+      h4h_net_return_bps,
+      h24h_status,
+      h24h_ts,
+      h24h_exit_usdc_raw,
+      h24h_net_return_bps,
+      clock
+    )
+    WHERE t.observation_id = v.observation_id`,
+    params: [
+      observationIds,
+      phases,
+      h15mStatuses,
+      h15mTss,
+      h15mExitUsdcRaws,
+      h15mNetReturnBpss,
+      h4hStatuses,
+      h4hTss,
+      h4hExitUsdcRaws,
+      h4hNetReturnBpss,
+      h24hStatuses,
+      h24hTss,
+      h24hExitUsdcRaws,
+      h24hNetReturnBpss,
+      clocks,
     ],
   };
 }
@@ -1896,6 +2983,8 @@ export function makeNeonPersistenceRuntime(
   let dirtyWalletsRef: Ref.Ref<Map<string, PersistedWalletRecord>> | null = null;
   let dirtyProvenFlowsRef: Ref.Ref<Map<string, PersistedTokenFlowRow>> | null = null;
   let dirtyBotFlowsRef: Ref.Ref<Map<string, PersistedTokenFlowRow>> | null = null;
+  let dirtyPitInsertsRef: Ref.Ref<Map<string, PersistedPitCrucibleRow>> | null = null;
+  let dirtyPitUpdatesRef: Ref.Ref<Map<string, PersistedPitCrucibleRow>> | null = null;
 
   const clearFlushedMapKeys = <V>(
     ref: Ref.Ref<Map<string, V>> | null,
@@ -1933,6 +3022,12 @@ export function makeNeonPersistenceRuntime(
       const botFlowsSnapshot = dirtyBotFlowsRef
         ? yield* Ref.get(dirtyBotFlowsRef)
         : new Map<string, PersistedTokenFlowRow>();
+      const pitInsertsSnapshot = dirtyPitInsertsRef
+        ? yield* Ref.get(dirtyPitInsertsRef)
+        : new Map<string, PersistedPitCrucibleRow>();
+      const pitUpdatesSnapshot = dirtyPitUpdatesRef
+        ? yield* Ref.get(dirtyPitUpdatesRef)
+        : new Map<string, PersistedPitCrucibleRow>();
       const creditEntries = [...pendingCreditDeltas.entries()]
         .filter(([, delta]) => delta.globalDelta > 0 || delta.diagnoseDelta > 0)
         .map(
@@ -1966,6 +3061,12 @@ export function makeNeonPersistenceRuntime(
           buildTokenFlowUnnestQuery("wallet_token_flows", [...botFlowsSnapshot.values()]),
         );
       }
+      if (pitInsertsSnapshot.size > 0) {
+        queries.push(buildPitCrucibleInsertUnnestQuery([...pitInsertsSnapshot.values()]));
+      }
+      if (pitUpdatesSnapshot.size > 0) {
+        queries.push(buildPitCrucibleUpdateUnnestQuery([...pitUpdatesSnapshot.values()]));
+      }
 
       let creditQueryIndex = -1;
       if (creditEntries.length > 0) {
@@ -1985,6 +3086,8 @@ export function makeNeonPersistenceRuntime(
       yield* clearFlushedMapKeys(dirtyWalletsRef, walletsSnapshot);
       yield* clearFlushedMapKeys(dirtyProvenFlowsRef, provenFlowsSnapshot);
       yield* clearFlushedMapKeys(dirtyBotFlowsRef, botFlowsSnapshot);
+      yield* clearFlushedMapKeys(dirtyPitInsertsRef, pitInsertsSnapshot);
+      yield* clearFlushedMapKeys(dirtyPitUpdatesRef, pitUpdatesSnapshot);
 
       if (creditEntries.length > 0) {
         for (const [dayUtc, flushed] of creditEntries) {
@@ -2119,6 +3222,10 @@ export function makeNeonPersistenceRuntime(
             params: [todayUtc],
           },
           { query: "SELECT wallet_address, payload_json FROM funder_cache" },
+          {
+            query:
+              "SELECT * FROM pit_crucible_observations ORDER BY t0_recorded_at DESC, observation_id ASC LIMIT 500",
+          },
         ]),
       );
 
@@ -2195,6 +3302,14 @@ export function makeNeonPersistenceRuntime(
         initialFunderCache.set(address, parsed);
       }
 
+      const initialPitCrucible = new Map<string, PersistedPitCrucibleRow>();
+      for (const raw of bootstrapResults[8] ?? []) {
+        const mapped = mapSqlPitCrucibleRow(raw);
+        if (mapped.observationId) {
+          initialPitCrucible.set(mapped.observationId, mapped);
+        }
+      }
+
       const formationsRef = yield* Ref.make(initialFormations);
       const proofWallRef = yield* Ref.make<ReadonlyArray<ProofWallRow>>(initialProofWall);
       const walletsRef = yield* Ref.make(initialWallets);
@@ -2203,6 +3318,7 @@ export function makeNeonPersistenceRuntime(
       const botFlowsRef = yield* Ref.make(initialBotFlows);
       const creditUsageRef = yield* Ref.make(initialCredits);
       const funderCacheRef = yield* Ref.make(initialFunderCache);
+      const pitCrucibleRef = yield* Ref.make(initialPitCrucible);
 
       const localDirtyFormationsRef = yield* Ref.make(new Map<string, PersistedFormationRow>());
       const localDirtyMetaRef = yield* Ref.make(
@@ -2212,6 +3328,8 @@ export function makeNeonPersistenceRuntime(
       const localDirtyWalletsRef = yield* Ref.make(new Map<string, PersistedWalletRecord>());
       const localDirtyProvenFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
       const localDirtyBotFlowsRef = yield* Ref.make(new Map<string, PersistedTokenFlowRow>());
+      const localDirtyPitInsertsRef = yield* Ref.make(new Map<string, PersistedPitCrucibleRow>());
+      const localDirtyPitUpdatesRef = yield* Ref.make(new Map<string, PersistedPitCrucibleRow>());
 
       activeCreditUsageRef = creditUsageRef;
       dirtyFormationsRef = localDirtyFormationsRef;
@@ -2220,6 +3338,8 @@ export function makeNeonPersistenceRuntime(
       dirtyWalletsRef = localDirtyWalletsRef;
       dirtyProvenFlowsRef = localDirtyProvenFlowsRef;
       dirtyBotFlowsRef = localDirtyBotFlowsRef;
+      dirtyPitInsertsRef = localDirtyPitInsertsRef;
+      dirtyPitUpdatesRef = localDirtyPitUpdatesRef;
 
       const listProofWall: SwarmPersistenceShape["listProofWall"] = () => Ref.get(proofWallRef);
 
@@ -2964,6 +4084,315 @@ export function makeNeonPersistenceRuntime(
           return mergeTokenFlowBuckets(provenRows, botRows, limit);
         });
 
+      const listPitCrucibleObservations: SwarmPersistenceShape["listPitCrucibleObservations"] = () =>
+        Ref.get(pitCrucibleRef).pipe(
+          Effect.map((m) => [...m.values()].sort(comparePitCrucibleDesc)),
+        );
+
+      const insertPitCrucibleObservation: SwarmPersistenceShape["insertPitCrucibleObservation"] = (
+        row,
+      ) =>
+        Effect.gen(function* () {
+          const err = validatePitCrucibleInsert(row);
+          if (err !== null) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "insertPitCrucibleObservation",
+                message: err,
+              }),
+            );
+          }
+          const existing = yield* Ref.get(pitCrucibleRef);
+          if (existing.has(row.observationId)) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "insertPitCrucibleObservation",
+                message: `Duplicate pit_crucible_observations observation_id: ${row.observationId}`,
+              }),
+            );
+          }
+
+          if (batchWrites) {
+            yield* Ref.update(pitCrucibleRef, (prev) => {
+              const next = new Map(prev);
+              next.set(row.observationId, row);
+              return next;
+            });
+            yield* Ref.update(localDirtyPitInsertsRef, (prev) => {
+              const next = new Map(prev);
+              next.set(row.observationId, row);
+              return next;
+            });
+            return row;
+          }
+
+          const rows = yield* Effect.tryPromise({
+            try: () =>
+              client.query(
+                `INSERT INTO pit_crucible_observations (
+                  observation_id,
+                  wallet_address,
+                  epistemic_verdict,
+                  token_mint,
+                  token_symbol,
+                  signal_ts,
+                  t0_recorded_at,
+                  t0_entry_out_raw,
+                  t0_rt_impact_bps,
+                  phase,
+                  h15m_status,
+                  h15m_ts,
+                  h15m_exit_usdc_raw,
+                  h15m_net_return_bps,
+                  h4h_status,
+                  h4h_ts,
+                  h4h_exit_usdc_raw,
+                  h4h_net_return_bps,
+                  h24h_status,
+                  h24h_ts,
+                  h24h_exit_usdc_raw,
+                  h24h_net_return_bps,
+                  clock
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+                RETURNING *`,
+                [
+                  row.observationId,
+                  row.walletAddress,
+                  row.epistemicVerdict,
+                  row.tokenMint,
+                  row.tokenSymbol,
+                  Math.trunc(row.signalTs),
+                  Math.trunc(row.t0RecordedAt),
+                  row.t0EntryOutRaw,
+                  Math.trunc(row.t0RtImpactBps),
+                  row.phase,
+                  row.h15mStatus,
+                  row.h15mTs !== null ? Math.trunc(row.h15mTs) : null,
+                  row.h15mExitUsdcRaw !== null ? Math.trunc(row.h15mExitUsdcRaw) : null,
+                  row.h15mNetReturnBps !== null ? Math.trunc(row.h15mNetReturnBps) : null,
+                  row.h4hStatus,
+                  row.h4hTs !== null ? Math.trunc(row.h4hTs) : null,
+                  row.h4hExitUsdcRaw !== null ? Math.trunc(row.h4hExitUsdcRaw) : null,
+                  row.h4hNetReturnBps !== null ? Math.trunc(row.h4hNetReturnBps) : null,
+                  row.h24hStatus,
+                  row.h24hTs !== null ? Math.trunc(row.h24hTs) : null,
+                  row.h24hExitUsdcRaw !== null ? Math.trunc(row.h24hExitUsdcRaw) : null,
+                  row.h24hNetReturnBps !== null ? Math.trunc(row.h24hNetReturnBps) : null,
+                  Math.trunc(row.clock),
+                ],
+              ),
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "insertPitCrucibleObservation",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `Failed to insert pit_crucible_observations row: ${row.observationId}`,
+                cause,
+              }),
+          });
+          const inserted = rows.length > 0 ? mapSqlPitCrucibleRow(rows[0]!) : row;
+          yield* Ref.update(pitCrucibleRef, (prev) => {
+            const next = new Map(prev);
+            next.set(inserted.observationId, inserted);
+            return next;
+          });
+          return inserted;
+        });
+
+      const updatePitCrucibleObservation: SwarmPersistenceShape["updatePitCrucibleObservation"] = (
+        row,
+      ) =>
+        Effect.gen(function* () {
+          const map = yield* Ref.get(pitCrucibleRef);
+          const existing = map.get(row.observationId);
+          if (!existing) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "updatePitCrucibleObservation",
+                message: `PIT Crucible observation not found: ${row.observationId}`,
+              }),
+            );
+          }
+          const err = validatePitCrucibleUpdate(existing, row);
+          if (err !== null) {
+            return yield* Effect.fail(
+              new PersistenceConstraintError({
+                operation: "updatePitCrucibleObservation",
+                message: err,
+              }),
+            );
+          }
+
+          if (batchWrites) {
+            yield* Ref.update(pitCrucibleRef, (prev) => {
+              const next = new Map(prev);
+              next.set(row.observationId, row);
+              return next;
+            });
+            const pendingInserts = yield* Ref.get(localDirtyPitInsertsRef);
+            if (pendingInserts.has(row.observationId)) {
+              yield* Ref.update(localDirtyPitInsertsRef, (prev) => {
+                const next = new Map(prev);
+                next.set(row.observationId, row);
+                return next;
+              });
+            } else {
+              yield* Ref.update(localDirtyPitUpdatesRef, (prev) => {
+                const next = new Map(prev);
+                next.set(row.observationId, row);
+                return next;
+              });
+            }
+            return row;
+          }
+
+          const rows = yield* Effect.tryPromise({
+            try: () =>
+              client.query(
+                `UPDATE pit_crucible_observations
+                 SET phase = $1,
+                     h15m_status = $2,
+                     h15m_ts = $3,
+                     h15m_exit_usdc_raw = $4,
+                     h15m_net_return_bps = $5,
+                     h4h_status = $6,
+                     h4h_ts = $7,
+                     h4h_exit_usdc_raw = $8,
+                     h4h_net_return_bps = $9,
+                     h24h_status = $10,
+                     h24h_ts = $11,
+                     h24h_exit_usdc_raw = $12,
+                     h24h_net_return_bps = $13,
+                     clock = $14
+                 WHERE observation_id = $15
+                 RETURNING *`,
+                [
+                  row.phase,
+                  row.h15mStatus,
+                  row.h15mTs !== null ? Math.trunc(row.h15mTs) : null,
+                  row.h15mExitUsdcRaw !== null ? Math.trunc(row.h15mExitUsdcRaw) : null,
+                  row.h15mNetReturnBps !== null ? Math.trunc(row.h15mNetReturnBps) : null,
+                  row.h4hStatus,
+                  row.h4hTs !== null ? Math.trunc(row.h4hTs) : null,
+                  row.h4hExitUsdcRaw !== null ? Math.trunc(row.h4hExitUsdcRaw) : null,
+                  row.h4hNetReturnBps !== null ? Math.trunc(row.h4hNetReturnBps) : null,
+                  row.h24hStatus,
+                  row.h24hTs !== null ? Math.trunc(row.h24hTs) : null,
+                  row.h24hExitUsdcRaw !== null ? Math.trunc(row.h24hExitUsdcRaw) : null,
+                  row.h24hNetReturnBps !== null ? Math.trunc(row.h24hNetReturnBps) : null,
+                  Math.trunc(row.clock),
+                  row.observationId,
+                ],
+              ),
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "updatePitCrucibleObservation",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `Failed to update pit_crucible_observations row: ${row.observationId}`,
+                cause,
+              }),
+          });
+          const updated = rows.length > 0 ? mapSqlPitCrucibleRow(rows[0]!) : row;
+          yield* Ref.update(pitCrucibleRef, (prev) => {
+            const next = new Map(prev);
+            next.set(updated.observationId, updated);
+            return next;
+          });
+          return updated;
+        });
+
+      const attemptDeletePitCrucibleObservation: SwarmPersistenceShape["attemptDeletePitCrucibleObservation"] =
+        (observationId) =>
+          Effect.tryPromise({
+            try: () =>
+              client.query("DELETE FROM pit_crucible_observations WHERE observation_id = $1", [
+                observationId,
+              ]),
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "attemptDeletePitCrucibleObservation",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `pit_crucible_observations is immutable: DELETE is forbidden (${observationId})`,
+                cause,
+              }),
+          }).pipe(
+            Effect.flatMap(() =>
+              Effect.fail(
+                new PersistenceConstraintError({
+                  operation: "attemptDeletePitCrucibleObservation",
+                  message: `pit_crucible_observations is immutable: DELETE is forbidden (${observationId})`,
+                }),
+              ),
+            ),
+          );
+
+      const attemptTamperPitCrucibleObservation: SwarmPersistenceShape["attemptTamperPitCrucibleObservation"] =
+        (observationId, patch) => {
+          const sets: string[] = [];
+          const params: unknown[] = [];
+          const pushSet = (col: string, val: unknown) => {
+            params.push(val);
+            sets.push(`${col} = $${params.length}`);
+          };
+          if (patch.t0RtImpactBps !== undefined) pushSet("t0_rt_impact_bps", Math.trunc(patch.t0RtImpactBps));
+          if (patch.t0RecordedAt !== undefined) pushSet("t0_recorded_at", Math.trunc(patch.t0RecordedAt));
+          if (patch.t0EntryOutRaw !== undefined) pushSet("t0_entry_out_raw", patch.t0EntryOutRaw);
+          if (patch.h15mStatus !== undefined) pushSet("h15m_status", patch.h15mStatus);
+          if (patch.h15mTs !== undefined) pushSet("h15m_ts", patch.h15mTs !== null ? Math.trunc(patch.h15mTs) : null);
+          if (patch.h15mExitUsdcRaw !== undefined) pushSet("h15m_exit_usdc_raw", patch.h15mExitUsdcRaw !== null ? Math.trunc(patch.h15mExitUsdcRaw) : null);
+          if (patch.h15mNetReturnBps !== undefined) pushSet("h15m_net_return_bps", patch.h15mNetReturnBps !== null ? Math.trunc(patch.h15mNetReturnBps) : null);
+          if (patch.h4hStatus !== undefined) pushSet("h4h_status", patch.h4hStatus);
+          if (patch.h4hTs !== undefined) pushSet("h4h_ts", patch.h4hTs !== null ? Math.trunc(patch.h4hTs) : null);
+          if (patch.h4hExitUsdcRaw !== undefined) pushSet("h4h_exit_usdc_raw", patch.h4hExitUsdcRaw !== null ? Math.trunc(patch.h4hExitUsdcRaw) : null);
+          if (patch.h4hNetReturnBps !== undefined) pushSet("h4h_net_return_bps", patch.h4hNetReturnBps !== null ? Math.trunc(patch.h4hNetReturnBps) : null);
+          if (patch.h24hStatus !== undefined) pushSet("h24h_status", patch.h24hStatus);
+          if (patch.h24hTs !== undefined) pushSet("h24h_ts", patch.h24hTs !== null ? Math.trunc(patch.h24hTs) : null);
+          if (patch.h24hExitUsdcRaw !== undefined) pushSet("h24h_exit_usdc_raw", patch.h24hExitUsdcRaw !== null ? Math.trunc(patch.h24hExitUsdcRaw) : null);
+          if (patch.h24hNetReturnBps !== undefined) pushSet("h24h_net_return_bps", patch.h24hNetReturnBps !== null ? Math.trunc(patch.h24hNetReturnBps) : null);
+          if (patch.phase !== undefined) pushSet("phase", patch.phase);
+          if (patch.clock !== undefined) pushSet("clock", Math.trunc(patch.clock));
+
+          if (sets.length === 0) {
+            return Effect.fail(
+              new PersistenceConstraintError({
+                operation: "attemptTamperPitCrucibleObservation",
+                message: `No tamper fields specified for ${observationId}`,
+              }),
+            );
+          }
+          params.push(observationId);
+          return Effect.tryPromise({
+            try: () =>
+              client.query(
+                `UPDATE pit_crucible_observations SET ${sets.join(", ")} WHERE observation_id = $${params.length}`,
+                params,
+              ),
+            catch: (cause) =>
+              new PersistenceConstraintError({
+                operation: "attemptTamperPitCrucibleObservation",
+                message:
+                  cause instanceof Error
+                    ? cause.message
+                    : `pit_crucible_observations is write-once: tamper rejected (${observationId})`,
+                cause,
+              }),
+          }).pipe(
+            Effect.flatMap(() =>
+              Effect.fail(
+                new PersistenceConstraintError({
+                  operation: "attemptTamperPitCrucibleObservation",
+                  message: `pit_crucible_observations is write-once: tamper rejected (${observationId})`,
+                }),
+              ),
+            ),
+          );
+        };
+
       return SwarmPersistence.of({
         listProofWall,
         insertProofWallEntry,
@@ -2985,6 +4414,11 @@ export function makeNeonPersistenceRuntime(
         setMeta,
         recordTokenFlows,
         listTokenFlows,
+        listPitCrucibleObservations,
+        insertPitCrucibleObservation,
+        updatePitCrucibleObservation,
+        attemptDeletePitCrucibleObservation,
+        attemptTamperPitCrucibleObservation,
       });
     }),
   );

@@ -60,6 +60,13 @@ export function TradeDrawer() {
 
   const assessment =
     latestResult?.copyGuard ?? activeTrade.initialAssessment ?? null;
+  const isHardSellBlocked = assessment
+    ? assessment.sellBlocked === true ||
+      (assessment.sellBlocked === undefined &&
+        (assessment.defaultAccountStateFrozen ||
+          assessment.paused ||
+          assessment.nonTransferable))
+    : false;
 
   async function handleCopyMint() {
     if (!activeTrade) return;
@@ -153,7 +160,14 @@ export function TradeDrawer() {
               >
                 <div className="card-header">
                   <h3 className="card-title">CopyGuard Token-2022 audit</h3>
-                  <CopyGuardBadge verdict={assessment.verdict} />
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {assessment.verdict === "BLOCKED" && assessment.sellBlocked === false ? (
+                      <Pill tone="warn">Salvage sell allowed</Pill>
+                    ) : isHardSellBlocked ? (
+                      <Pill tone="bad">Sell blocked</Pill>
+                    ) : null}
+                    <CopyGuardBadge verdict={assessment.verdict} />
+                  </div>
                 </div>
 
                 <div className="wallet-drawer-kpi-grid">
@@ -198,6 +212,36 @@ export function TradeDrawer() {
                     </span>
                   </div>
                 </div>
+
+                {assessment.dormantHookAuthority ||
+                assessment.transferFeeConfigAuthority ||
+                (assessment.unknownExtensionDiscriminants?.length ?? 0) > 0 ||
+                (assessment.depthClip10kImpactBps !== undefined &&
+                  assessment.depthClip10kImpactBps !== null) ? (
+                  <div className="wallet-drawer-badges">
+                    {assessment.dormantHookAuthority ? (
+                      <Pill tone="warn">
+                        DormantHookAuth: {shortAddress(assessment.dormantHookAuthority)}
+                      </Pill>
+                    ) : null}
+                    {assessment.transferFeeConfigAuthority ? (
+                      <Pill tone="warn">
+                        FeeConfigAuth: {shortAddress(assessment.transferFeeConfigAuthority)}
+                      </Pill>
+                    ) : null}
+                    {(assessment.unknownExtensionDiscriminants?.length ?? 0) > 0 ? (
+                      <Pill tone="bad">
+                        UnknownExt: {assessment.unknownExtensionDiscriminants!.join(", ")}
+                      </Pill>
+                    ) : null}
+                    {assessment.depthClip10kImpactBps !== undefined &&
+                    assessment.depthClip10kImpactBps !== null ? (
+                      <Pill tone="neutral">
+                        $10K impact: {formatBps(assessment.depthClip10kImpactBps)}
+                      </Pill>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {assessment.extensionKinds.length > 0 ? (
                   <div className="wallet-drawer-badges">

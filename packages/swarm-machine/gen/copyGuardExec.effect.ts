@@ -21,39 +21,47 @@ export function validPlatformFee(feeBps: number, feeAccountMatched: boolean): bo
 /** Domain / Inductive safety invariants (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function alwaysFeeBoundedAndAccounted(s: CopyGuardExecState): boolean { return M.alwaysFeeBoundedAndAccounted(s); }
 /** Domain / Inductive safety invariants (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
-export function alwaysBlockedNeverExecutes(s: CopyGuardExecState): boolean { return M.alwaysBlockedNeverExecutes(s); }
+export function alwaysBuyBlockedNeverExecutes(s: CopyGuardExecState): boolean { return M.alwaysBuyBlockedNeverExecutes(s); }
+/** Domain / Inductive safety invariants (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function alwaysHardSellBlockedNeverExecutes(s: CopyGuardExecState): boolean { return M.alwaysHardSellBlockedNeverExecutes(s); }
+/** Domain / Inductive safety invariants (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function alwaysSellBlockedImpliesBlocked(s: CopyGuardExecState): boolean { return M.alwaysSellBlockedImpliesBlocked(s); }
 /** Domain / Inductive safety invariants (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function alwaysB2bAuditZeroCoinGecko(s: CopyGuardExecState): boolean { return M.alwaysB2bAuditZeroCoinGecko(s); }
 /** Domain / Inductive safety invariants (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function alwaysCountersNonNegative(s: CopyGuardExecState): boolean { return M.alwaysCountersNonNegative(s); }
-/** Domain / Monotonic audit, refusal, and execution counter step law (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+/** Domain / Monotonic counter and justified-refusal step laws (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function stepMonotonicAuditAndExecCounters(before: CopyGuardExecState, after: CopyGuardExecState): boolean { return M.stepMonotonicAuditAndExecCounters(before, after); }
+/** Domain / Monotonic counter and justified-refusal step laws (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function stepRefusalOnlyWhenBlocked(before: CopyGuardExecState, after: CopyGuardExecState): boolean { return M.stepRefusalOnlyWhenBlocked(before, after); }
 /** Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configuring execution fees enforces the 0..100 bps cap and fee account match (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function canConfigureExecutionFee(s: CopyGuardExecState, feeBps: number, feeAccountMatched: boolean): boolean { return M.canConfigureExecutionFee(s, feeBps, feeAccountMatched); }
 /** Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configuring execution fees enforces the 0..100 bps cap and fee account match (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function configureExecutionFee(s: CopyGuardExecState, feeBps: number, feeAccountMatched: boolean): CopyGuardExecState { return M.configureExecutionFee(s, feeBps, feeAccountMatched); }
 /** Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Recording a B2B audit requires zero CoinGecko credits and updates verdict and counters (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
-export function canRecordB2bAudit(s: CopyGuardExecState, verdict: ExecVerdict, cgCreditsUsed: number): boolean { return M.canRecordB2bAudit(s, verdict, cgCreditsUsed); }
+export function canRecordB2bAudit(s: CopyGuardExecState, verdict: ExecVerdict, sellBlocked: boolean, cgCreditsUsed: number): boolean { return M.canRecordB2bAudit(s, verdict, sellBlocked, cgCreditsUsed); }
 /** Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Recording a B2B audit requires zero CoinGecko credits and updates verdict and counters (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
-export function recordB2bAudit(s: CopyGuardExecState, verdict: ExecVerdict, cgCreditsUsed: number): CopyGuardExecState { return M.recordB2bAudit(s, verdict, cgCreditsUsed); }
+export function recordB2bAudit(s: CopyGuardExecState, verdict: ExecVerdict, sellBlocked: boolean, cgCreditsUsed: number): CopyGuardExecState { return M.recordB2bAudit(s, verdict, sellBlocked, cgCreditsUsed); }
 /** Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configured commercial fees and zero-credit B2B audits are both reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function sometimesFeeConfigured(s: CopyGuardExecState): boolean { return M.sometimesFeeConfigured(s); }
 /** Story: Execution Fee Configuration and Zero-CoinGecko B2B Risk Auditing / Configured commercial fees and zero-credit B2B audits are both reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function sometimesB2bAuditRecorded(s: CopyGuardExecState): boolean { return M.sometimesB2bAuditRecorded(s); }
-/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Preparing a gated swap requires a non-Blocked verdict and valid bounded fee (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
-export function canPrepareGatedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict, feeBps: number, feeAccountMatched: boolean): boolean { return M.canPrepareGatedSwap(s, side, settlement, verdict, feeBps, feeAccountMatched); }
-/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Preparing a gated swap requires a non-Blocked verdict and valid bounded fee (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
-export function prepareGatedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict, feeBps: number, feeAccountMatched: boolean): CopyGuardExecState { return M.prepareGatedSwap(s, side, settlement, verdict, feeBps, feeAccountMatched); }
-/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Refusing a blocked swap requires a Blocked verdict, disables execution, and increments refusals (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
-export function canRefuseBlockedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict): boolean { return M.canRefuseBlockedSwap(s, side, settlement, verdict); }
-/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Refusing a blocked swap requires a Blocked verdict, disables execution, and increments refusals (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
-export function refuseBlockedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict): CopyGuardExecState { return M.refuseBlockedSwap(s, side, settlement, verdict); }
-/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, and Caution SOL sells are reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Preparing a gated swap enforces BuyGuard on buys, ExitGuard on sells, and valid bounded fee (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function canPrepareGatedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict, sellBlocked: boolean, feeBps: number, feeAccountMatched: boolean): boolean { return M.canPrepareGatedSwap(s, side, settlement, verdict, sellBlocked, feeBps, feeAccountMatched); }
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Preparing a gated swap enforces BuyGuard on buys, ExitGuard on sells, and valid bounded fee (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function prepareGatedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict, sellBlocked: boolean, feeBps: number, feeAccountMatched: boolean): CopyGuardExecState { return M.prepareGatedSwap(s, side, settlement, verdict, sellBlocked, feeBps, feeAccountMatched); }
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Refusing a blocked swap enforces BuyGuard or ExitGuard refusal, disables execution, and increments refusals (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function canRefuseBlockedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict, sellBlocked: boolean): boolean { return M.canRefuseBlockedSwap(s, side, settlement, verdict, sellBlocked); }
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Refusing a blocked swap enforces BuyGuard or ExitGuard refusal, disables execution, and increments refusals (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function refuseBlockedSwap(s: CopyGuardExecState, side: TradeSide, settlement: SettlementAsset, verdict: ExecVerdict, sellBlocked: boolean): CopyGuardExecState { return M.refuseBlockedSwap(s, side, settlement, verdict, sellBlocked); }
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, Caution SOL sells, and salvage sells are reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function sometimesGatedSwapPrepared(s: CopyGuardExecState): boolean { return M.sometimesGatedSwapPrepared(s); }
-/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, and Caution SOL sells are reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, Caution SOL sells, and salvage sells are reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function sometimesBlockedSwapRefused(s: CopyGuardExecState): boolean { return M.sometimesBlockedSwapRefused(s); }
-/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, and Caution SOL sells are reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, Caution SOL sells, and salvage sells are reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
 export function sometimesCautionSellSolPrepared(s: CopyGuardExecState): boolean { return M.sometimesCautionSellSolPrepared(s); }
+/** Story: CopyGuard Gated Swap Preparation and Blocked Swap Refusal / Prepared gated swaps, blocked refusals, Caution SOL sells, and salvage sells are reachable (spec/copyGuardExec/index.md) @throws {never} @throws {never} */
+export function sometimesSalvageSellOnBuyBlockedPrepared(s: CopyGuardExecState): boolean { return M.sometimesSalvageSellOnBuyBlockedPrepared(s); }
 /** Do the rules allow this event in this state? @throws {never} @throws {never} */
 export function enabled(current: CopyGuardExecState, event: Event): boolean { return M.enabled(current, event); }
 /** Apply an event. An event the rules do not allow leaves the state unchanged. @throws {never} @throws {never} */
@@ -137,11 +145,11 @@ function adapter_prove_copyGuardExec<A, B extends { readonly type: string }>(sta
 import * as adapter_codec from "effect/Schema";
 
 const adapter_int = adapter_codec.Int.check(adapter_codec.isBetween({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }));
-const adapter_schema_ExecVerdict: adapter_codec.Codec<T.ExecVerdict> = adapter_codec.Literals(["Safe","Caution","Blocked"]);
+const adapter_schema_ExecVerdict: adapter_codec.Codec<T.ExecVerdict> = adapter_codec.Literals(["Safe","Caution","Unmeasured","Blocked"]);
 const adapter_schema_TradeSide: adapter_codec.Codec<T.TradeSide> = adapter_codec.Literals(["Buy","Sell"]);
 const adapter_schema_SettlementAsset: adapter_codec.Codec<T.SettlementAsset> = adapter_codec.Literals(["Usdc","Sol"]);
-const adapter_schema_CopyGuardExecState: adapter_codec.Codec<T.CopyGuardExecState> = adapter_codec.Struct({ verdict: adapter_schema_ExecVerdict, lastSide: adapter_schema_TradeSide, lastSettlement: adapter_schema_SettlementAsset, platformFeeBps: adapter_int, feeAccountMatched: adapter_codec.Boolean, canExecute: adapter_codec.Boolean, txBuilt: adapter_codec.Boolean, auditCount: adapter_int, b2bAuditCoingeckoCredits: adapter_int, blockedRefusalCount: adapter_int, simExecutionCount: adapter_int });
-const adapter_schema_Event: adapter_codec.Codec<T.Event> = adapter_codec.Union([adapter_codec.Struct({ type: adapter_codec.Literal("configureExecutionFee"), feeBps: adapter_int, feeAccountMatched: adapter_codec.Boolean }), adapter_codec.Struct({ type: adapter_codec.Literal("recordB2bAudit"), verdict: adapter_schema_ExecVerdict, cgCreditsUsed: adapter_int }), adapter_codec.Struct({ type: adapter_codec.Literal("prepareGatedSwap"), side: adapter_schema_TradeSide, settlement: adapter_schema_SettlementAsset, verdict: adapter_schema_ExecVerdict, feeBps: adapter_int, feeAccountMatched: adapter_codec.Boolean }), adapter_codec.Struct({ type: adapter_codec.Literal("refuseBlockedSwap"), side: adapter_schema_TradeSide, settlement: adapter_schema_SettlementAsset, verdict: adapter_schema_ExecVerdict })]);
+const adapter_schema_CopyGuardExecState: adapter_codec.Codec<T.CopyGuardExecState> = adapter_codec.Struct({ verdict: adapter_schema_ExecVerdict, sellBlocked: adapter_codec.Boolean, lastSide: adapter_schema_TradeSide, lastSettlement: adapter_schema_SettlementAsset, platformFeeBps: adapter_int, feeAccountMatched: adapter_codec.Boolean, canExecute: adapter_codec.Boolean, txBuilt: adapter_codec.Boolean, auditCount: adapter_int, b2bAuditCoingeckoCredits: adapter_int, blockedRefusalCount: adapter_int, simExecutionCount: adapter_int });
+const adapter_schema_Event: adapter_codec.Codec<T.Event> = adapter_codec.Union([adapter_codec.Struct({ type: adapter_codec.Literal("configureExecutionFee"), feeBps: adapter_int, feeAccountMatched: adapter_codec.Boolean }), adapter_codec.Struct({ type: adapter_codec.Literal("recordB2bAudit"), verdict: adapter_schema_ExecVerdict, sellBlocked: adapter_codec.Boolean, cgCreditsUsed: adapter_int }), adapter_codec.Struct({ type: adapter_codec.Literal("prepareGatedSwap"), side: adapter_schema_TradeSide, settlement: adapter_schema_SettlementAsset, verdict: adapter_schema_ExecVerdict, sellBlocked: adapter_codec.Boolean, feeBps: adapter_int, feeAccountMatched: adapter_codec.Boolean }), adapter_codec.Struct({ type: adapter_codec.Literal("refuseBlockedSwap"), side: adapter_schema_TradeSide, settlement: adapter_schema_SettlementAsset, verdict: adapter_schema_ExecVerdict, sellBlocked: adapter_codec.Boolean })]);
 /**
  * A Schema for each type of gen/copyGuardExec.ts, by the type's name: a value of that type as `parseEvent` and `parseState`
  * take one (whole numbers held exactly, sets that hold nothing twice), to decode, encode or generate. A state also

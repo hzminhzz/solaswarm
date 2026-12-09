@@ -62,6 +62,12 @@ function summarizeIssuerControls(asset: RwaAssetRow): IssuerControlSummary {
   if (cg.transferFeeBps > 0 && !mentioned("transferfee")) {
     add(`TransferFee ${formatBps(cg.transferFeeBps)}`);
   }
+  if (cg.dormantHookAuthority && !mentioned("hook")) {
+    add(`DormantHookAuthority ${shortAddress(cg.dormantHookAuthority)}`);
+  }
+  if (cg.transferFeeConfigAuthority && !mentioned("feeconfig")) {
+    add(`TransferFeeConfigAuthority ${shortAddress(cg.transferFeeConfigAuthority)}`);
+  }
 
   const extraExtensions = cg.extensionKinds.filter((ext) => !mentioned(ext));
 
@@ -84,6 +90,17 @@ function IssuerControls({ asset }: { asset: RwaAssetRow }) {
   const hasDetail = controls.length > 0 || extraExtensions.length > 0;
 
   if (!hasDetail) {
+    if (cg.verdict === "UNMEASURED") {
+      return (
+        <div className="meta-strip" style={{ flex: "1 1 260px" }}>
+          <span className="text-muted">
+            <span className="status-dot" aria-hidden="true" />
+            Quote unmeasured — verify route before sizing
+          </span>
+          <span>{cg.tokenProgramLabel}</span>
+        </div>
+      );
+    }
     return (
       <div className="meta-strip" style={{ flex: "1 1 260px" }}>
         <span className="text-long">
@@ -403,7 +420,11 @@ export default function RwasPage() {
                   <div className={`stat-value ${impactTone(asset.roundTripImpactBps)}`}>
                     {asset.roundTripImpactBps !== null ? formatBps(asset.roundTripImpactBps) : "—"}
                   </div>
-                  <div className="kpi-sub">Jupiter quote</div>
+                  <div className="kpi-sub">
+                    {cg.depthClip10kImpactBps !== undefined && cg.depthClip10kImpactBps !== null
+                      ? `$10K clip: ${formatBps(cg.depthClip10kImpactBps)}`
+                      : "Jupiter quote"}
+                  </div>
                 </div>
                 <div className="stat-cell">
                   <div className="kpi-label">ScaledUI multiplier</div>
@@ -432,9 +453,16 @@ export default function RwasPage() {
                     label={
                       asset.copyGuard.verdict === "BLOCKED"
                         ? "Inspect block"
-                        : `Buy ${asset.symbol}`
+                        : asset.copyGuard.verdict === "UNMEASURED"
+                          ? "Inspect / quote"
+                          : `Buy ${asset.symbol}`
                     }
-                    variant={asset.copyGuard.verdict === "BLOCKED" ? "inline" : "primary"}
+                    variant={
+                      asset.copyGuard.verdict === "BLOCKED" ||
+                      asset.copyGuard.verdict === "UNMEASURED"
+                        ? "inline"
+                        : "primary"
+                    }
                   />
                   <Link href={`/token?mint=${encodeURIComponent(asset.mint)}`} className="text-link">
                     Details →

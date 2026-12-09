@@ -14,19 +14,37 @@ export function CopyGuardPanel({
 }: {
   assessment: CopyGuardAssessment;
 }) {
+  const isHardSellBlocked =
+    assessment.sellBlocked === true ||
+    (assessment.sellBlocked === undefined &&
+      (assessment.defaultAccountStateFrozen ||
+        assessment.paused ||
+        assessment.nonTransferable));
+  const isSalvageSellAllowed =
+    assessment.verdict === "BLOCKED" && assessment.sellBlocked === false;
+  const hasNonUnitScaledUi =
+    assessment.scaledUiMultiplier !== null &&
+    Math.abs(assessment.scaledUiMultiplier - 1) > 1e-6;
+
   const calloutTone =
     assessment.verdict === "SAFE"
       ? "alert-callout alert-callout-good"
       : assessment.verdict === "CAUTION"
         ? "alert-callout alert-callout-warn"
-        : "alert-callout alert-callout-bad";
+        : assessment.verdict === "UNMEASURED"
+          ? "alert-callout"
+          : "alert-callout alert-callout-bad";
 
   const verdictDescription =
     assessment.verdict === "SAFE"
       ? "Token passes Token-2022 safety inspection, reserve depth, and Jupiter round-trip impact thresholds."
       : assessment.verdict === "CAUTION"
         ? "Tradeable with elevated execution friction or issuer controls. Inspect restrictions before sizing."
-        : "Blocked by CopyGuard invariants. Do not execute until blocking Token-2022 or liquidity conditions clear.";
+        : assessment.verdict === "UNMEASURED"
+          ? "Mint safety inspection ran, but live liquidity or Jupiter round-trip quote could not be measured. Never treat as SAFE until a live quote succeeds."
+          : isSalvageSellAllowed
+            ? "BuyGuard blocked new entries due to Token-2022 risk or liquidity bounds. ExitGuard salvage sells remain permitted for existing holders."
+            : "Blocked by CopyGuard BuyGuard & ExitGuard invariants. Do not execute until blocking Token-2022 or liquidity conditions clear.";
 
   return (
     <section className="card" aria-label="CopyGuard safety assessment">
@@ -50,6 +68,14 @@ export function CopyGuardPanel({
           </span>
           {assessment.curatedRwaAllowlisted ? (
             <span className="text-cyan">Curated RWA allowlist</span>
+          ) : null}
+          {assessment.canonicalSettlementAllowlisted ? (
+            <span className="text-cyan">Canonical settlement allowlist</span>
+          ) : null}
+          {isSalvageSellAllowed ? (
+            <Pill tone="warn">Salvage sell allowed (ExitGuard)</Pill>
+          ) : isHardSellBlocked ? (
+            <Pill tone="bad">Sell hard-blocked (ExitGuard)</Pill>
           ) : null}
           <CopyGuardBadge verdict={assessment.verdict} />
         </div>
@@ -82,19 +108,23 @@ export function CopyGuardPanel({
           <span className="kpi-label">Round-trip impact</span>
           <span
             className={
-              assessment.roundTripImpactBps !== null &&
-              assessment.roundTripImpactBps > 250
-                ? "stat-value text-short"
-                : assessment.roundTripImpactBps !== null &&
-                    assessment.roundTripImpactBps > 120
-                  ? "stat-value text-amber"
-                  : "stat-value text-long"
+              assessment.roundTripImpactBps === null
+                ? "stat-value text-muted"
+                : assessment.roundTripImpactBps > 250
+                  ? "stat-value text-short"
+                  : assessment.roundTripImpactBps > 120
+                    ? "stat-value text-amber"
+                    : "stat-value text-long"
             }
           >
             {formatBps(assessment.roundTripImpactBps)}
           </span>
           <span className="kpi-sub">
             At {formatCompactUsd(assessment.tradeSizeUsd)} clip
+            {assessment.depthClip10kImpactBps !== undefined &&
+            assessment.depthClip10kImpactBps !== null
+              ? ` · $10K clip: ${formatBps(assessment.depthClip10kImpactBps)}`
+              : ""}
           </span>
         </div>
 
@@ -157,9 +187,32 @@ export function CopyGuardPanel({
               TransferHook: {shortAddress(assessment.transferHookProgramId)}
             </Pill>
           ) : null}
-          {assessment.scaledUiMultiplier !== null ? (
+          {assessment.dormantHookAuthority ? (
+            <Pill tone="warn">
+              DormantHookAuth: {shortAddress(assessment.dormantHookAuthority)}
+            </Pill>
+          ) : null}
+          {assessment.transferFeeConfigAuthority ? (
+            <Pill tone="warn">
+              FeeConfigAuth: {shortAddress(assessment.transferFeeConfigAuthority)}
+            </Pill>
+          ) : null}
+          {(assessment.unknownExtensionDiscriminants?.length ?? 0) > 0 ? (
+            <Pill tone="bad">
+              UnknownExt: {assessment.unknownExtensionDiscriminants!.join(", ")}
+            </Pill>
+          ) : null}
+          {hasNonUnitScaledUi && assessment.scaledUiMultiplier !== null ? (
             <Pill tone="cyan">
               ScaledUi: {formatMultiplier(assessment.scaledUiMultiplier)}
+            </Pill>
+          ) : null}
+          {assessment.pendingScaledUiMultiplier !== undefined &&
+          assessment.pendingScaledUiMultiplier !== null &&
+          Math.abs(assessment.pendingScaledUiMultiplier - (assessment.scaledUiMultiplier ?? 1)) >
+            1e-6 ? (
+            <Pill tone="warn">
+              Pending ScaledUi: {formatMultiplier(assessment.pendingScaledUiMultiplier)}
             </Pill>
           ) : null}
         </div>

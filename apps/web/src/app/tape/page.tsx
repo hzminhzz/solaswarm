@@ -2,7 +2,12 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { DirectionBadge, Pill, TierBadge } from "@/components/Badges";
+import {
+  DirectionBadge,
+  EpistemicVerdictBadge,
+  Pill,
+  TierBadge,
+} from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
 import { TradeTrigger } from "@/components/TradeTrigger";
 import { WalletTrigger } from "@/components/WalletTrigger";
@@ -341,7 +346,29 @@ export default function TapePage() {
         </div>
 
         {displayedRows.length === 0 ? (
-          <div className="empty-state">No tape fills match the current filters.</div>
+          <div className="empty-state" style={{ gap: 8 }}>
+            {provenOnly ? (
+              <>
+                <div style={{ fontWeight: 600, color: "var(--ink)" }}>
+                  0 tape fills from ACTIVE_VERIFIED / proven wallets in this window
+                </div>
+                <p className="text-muted" style={{ margin: 0, maxWidth: 520 }}>
+                  Cold-start epistemic honesty: wallets that have not yet cleared active 14d
+                  currency, ≥65% ledger coverage, and RPC held-bag MTM checks are excluded when
+                  &quot;Proven cohort only&quot; is enabled.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setProvenOnly(false)}
+                >
+                  Show all tracked wallet fills
+                </button>
+              </>
+            ) : (
+              <div>No tape fills match the current filters.</div>
+            )}
+          </div>
         ) : (
           <div className="data-table-wrap">
             <table className="data-table">
@@ -381,8 +408,11 @@ export default function TapePage() {
                     <td>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <WalletTrigger address={row.walletAddress} />
+                        <EpistemicVerdictBadge verdict={row.walletEpistemicVerdict} />
                         {row.walletTier ? <TierBadge tier={row.walletTier} /> : null}
-                        {row.walletProven ? <Pill tone="good">Proven</Pill> : null}
+                        {!row.walletEpistemicVerdict && row.walletProven ? (
+                          <Pill tone="good">Proven</Pill>
+                        ) : null}
                       </div>
                     </td>
                     <td

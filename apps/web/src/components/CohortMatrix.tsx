@@ -289,8 +289,19 @@ export function CohortMatrix({
                 tokenMint={selectedBreakdown.row.mint}
                 symbol={selectedBreakdown.row.symbol}
                 priceUsd={selectedBreakdown.row.priceUsd}
-                label={`Buy ${selectedBreakdown.row.symbol}`}
-                variant="primary"
+                label={
+                  selectedBreakdown.row.copyGuardVerdict === "BLOCKED"
+                    ? `Inspect block`
+                    : selectedBreakdown.row.copyGuardVerdict === "UNMEASURED"
+                      ? `Inspect / quote`
+                      : `Buy ${selectedBreakdown.row.symbol}`
+                }
+                variant={
+                  selectedBreakdown.row.copyGuardVerdict === "BLOCKED" ||
+                  selectedBreakdown.row.copyGuardVerdict === "UNMEASURED"
+                    ? "inline"
+                    : "primary"
+                }
               />
               <Link
                 href={`/token?mint=${encodeURIComponent(selectedBreakdown.row.mint)}`}
@@ -374,9 +385,13 @@ export function CohortMatrix({
       {/* 2D Cohort Positioning Matrix Table */}
       {filteredRows.length === 0 ? (
         <section className="card empty-state" style={{ gap: 10 }}>
-          <div>
-            No tokens match the current filters in the {WINDOW_LABELS[recencyWindow]}.
+          <div style={{ fontWeight: 600, color: "var(--ink)" }}>
+            No cohort flows recorded in the {WINDOW_LABELS[recencyWindow]}
           </div>
+          <p className="text-muted" style={{ margin: 0, maxWidth: 560 }}>
+            SolaSwarm does not fabricate placeholder flows when 0 wallets currently satisfy active
+            14-day + RPC-verified held-bag MTM gates in the selected window.
+          </p>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
             {searchQuery.trim().length > 0 ? (
               <button
@@ -396,6 +411,12 @@ export function CohortMatrix({
                 Expand to all time
               </button>
             ) : null}
+            <Link href="/leaderboard" className="btn btn-ghost">
+              Inspect wallet verdicts →
+            </Link>
+            <Link href="/research" className="btn btn-ghost">
+              3d Crucible →
+            </Link>
           </div>
         </section>
       ) : (
@@ -505,7 +526,12 @@ export function CohortMatrix({
                           tokenMint={row.mint}
                           symbol={row.symbol}
                           priceUsd={row.priceUsd}
-                          label="Buy"
+                          label={
+                            row.copyGuardVerdict === "BLOCKED" ||
+                            row.copyGuardVerdict === "UNMEASURED"
+                              ? "Inspect"
+                              : "Buy"
+                          }
                           variant="inline"
                         />
                       </div>

@@ -31,6 +31,7 @@ import {
   releaseNeonWorkerLock,
   SwarmPersistence,
   type PersistedFormationRow,
+  type PersistedPitCrucibleRow,
   type PersistedTokenFlowRow,
   type PersistedWalletRecord,
 } from "../src/persistence.ts";
@@ -66,12 +67,24 @@ function makeWalletRecord(
   skillScore: number,
   updatedAt: string = "2026-06-01T00:00:00.000Z",
 ): PersistedWalletRecord {
+  const isProven = skillScore >= 55;
   const wallet: LeaderboardWalletRow = {
     walletAddress: address,
     label: null,
     tier: skillScore >= 70 ? "A" : "B",
     skillScore,
-    proven: skillScore >= 55,
+    proven: isProven,
+    epistemicVerdict: isProven ? "ACTIVE_VERIFIED" : "FAIL",
+    ledgerCoverageBps: 9_800,
+    top1ConcentrationBps: 2_100,
+    recentClosedLots14d: isProven ? 4 : 0,
+    g2CurrencyPass: isProven,
+    g2CurrencyStatus: isProven ? "PASS" : "FAIL",
+    heldBagDrawdownBps: 150,
+    heldBagMtmStatus: "VERIFIED",
+    verifiedHeldUnrealizedPnlUsd: 1_200,
+    unpricedHeldCostUsd: 0,
+    measuredHoldSec: 7_200,
     decidedTokens: 12,
     winningTokens: 8,
     losingTokens: 4,
@@ -357,7 +370,7 @@ describe("makeNeonHttpSqlClient", () => {
 });
 
 describe("makeNeonPersistenceRuntime & SwarmPersistence.neonPostgresLayer", () => {
-  it("bootstraps all 8 tables in exact 1 transaction() call and serves warm reads with 0 extra HTTP calls", async () => {
+  it("bootstraps all 9 tables in exact 1 transaction() call and serves warm reads with 0 extra HTTP calls", async () => {
     const todayUtc = new Date().toISOString().slice(0, 10);
     const sampleFormation = makeFormationRow("live:JUP:pool1");
     const sampleWallet = makeWalletRecord("Wallet1111111111111111111111111111111111111", "live", 88);
@@ -379,7 +392,7 @@ describe("makeNeonPersistenceRuntime & SwarmPersistence.neonPostgresLayer", () =
 
     const mock = createCountingMockClient({
       onTransaction: (queries) => {
-        expect(queries).toHaveLength(8);
+        expect(queries).toHaveLength(9);
         return [
           // 1. swarm_formations (already-parsed JSONB object)
           [{ formation_key: sampleFormation.formationKey, payload_json: sampleFormation }],
@@ -450,6 +463,33 @@ describe("makeNeonPersistenceRuntime & SwarmPersistence.neonPostgresLayer", () =
           [{ day_utc: todayUtc, global_used: 25, diagnose_used: 6 }],
           // 8. funder_cache
           [{ wallet_address: sampleFunder.walletAddress, payload_json: sampleFunder }],
+          // 9. pit_crucible_observations
+          [
+            {
+              observation_id: "pit:sample:1",
+              wallet_address: sampleWallet.wallet.walletAddress,
+              epistemic_verdict: "ACTIVE_VERIFIED",
+              token_mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+              token_symbol: "JUP",
+              signal_ts: 1_765_000_500,
+              t0_recorded_at: 1_765_000_505,
+              t0_entry_out_raw: "800000000",
+              t0_rt_impact_bps: 35,
+              phase: "Open",
+              h15m_status: "HPending",
+              h15m_ts: null,
+              h15m_exit_usdc_raw: null,
+              h15m_net_return_bps: null,
+              h4h_status: "HPending",
+              h4h_ts: null,
+              h4h_exit_usdc_raw: null,
+              h4h_net_return_bps: null,
+              h24h_status: "HPending",
+              h24h_ts: null,
+              h24h_exit_usdc_raw: null,
+              h24h_net_return_bps: null,
+            },
+          ],
         ];
       },
     });
@@ -468,8 +508,9 @@ describe("makeNeonPersistenceRuntime & SwarmPersistence.neonPostgresLayer", () =
         const flows = yield* persistence.listTokenFlows();
         const funder = yield* persistence.getFunderCache(sampleFunder.walletAddress);
         const credits = yield* persistence.getCreditUsage(todayUtc);
+        const pitRows = yield* persistence.listPitCrucibleObservations();
 
-        return { formations, proofWall, wallets, tickCount, flows, funder, credits };
+        return { formations, proofWall, wallets, tickCount, flows, funder, credits, pitRows };
       }).pipe(Effect.provide(runtime.layer)),
     );
 
@@ -486,6 +527,9 @@ describe("makeNeonPersistenceRuntime & SwarmPersistence.neonPostgresLayer", () =
     expect(result.flows[0]!.flowId).toBe("flow:proven:1");
     expect(result.funder?.rootFunderAddress).toBe(sampleFunder.rootFunderAddress);
     expect(result.credits).toEqual({ dayUtc: todayUtc, globalUsed: 25, diagnoseUsed: 6 });
+    expect(result.pitRows).toHaveLength(1);
+    expect(result.pitRows[0]!.observationId).toBe("pit:sample:1");
+    expect(result.pitRows[0]!.epistemicVerdict).toBe("ACTIVE_VERIFIED");
   });
 
   it("batches upsertWallets into 1 UNNEST query, dedupes duplicate walletAddress, and preserves live over seed", async () => {
@@ -518,14 +562,25 @@ describe("makeNeonPersistenceRuntime & SwarmPersistence.neonPostgresLayer", () =
     expect(call.sql).toContain("WHERE EXCLUDED.origin = 'live' OR wallets.origin = 'seed'");
 
     const params = call.params!;
+    expect(params).toHaveLength(14);
     const addresses = params[0] as ReadonlyArray<string>;
     const origins = params[1] as ReadonlyArray<string>;
     const skillScores = params[4] as ReadonlyArray<number>;
+    const verdicts = params[9] as ReadonlyArray<string>;
+    const coverages = params[10] as ReadonlyArray<number>;
+    const concentrations = params[11] as ReadonlyArray<number>;
+    const recent14d = params[12] as ReadonlyArray<number>;
+    const drawdowns = params[13] as ReadonlyArray<number | null>;
     expect(addresses).toHaveLength(4);
     expect(new Set(addresses).size).toBe(4);
     const dupIdx = addresses.indexOf(wDup);
     expect(origins[dupIdx]).toBe("live");
     expect(skillScores[dupIdx]).toBe(91);
+    expect(verdicts[dupIdx]).toBe("ACTIVE_VERIFIED");
+    expect(coverages[dupIdx]).toBe(9_800);
+    expect(concentrations[dupIdx]).toBe(2_100);
+    expect(recent14d[dupIdx]).toBe(4);
+    expect(drawdowns[dupIdx]).toBe(150);
 
     expect(wallets).toHaveLength(4);
     expect(wallets[0]!.wallet.walletAddress).toBe(wDup);
@@ -955,6 +1010,138 @@ describe("makeNeonPersistenceRuntime & SwarmPersistence.neonPostgresLayer", () =
       }).pipe(Effect.provide(runtime.layer)),
     );
   });
+
+  it("buffers PIT Crucible inserts & updates inside flushPendingWrites single transaction and maps trigger errors", async () => {
+    const mock = createCountingMockClient({
+      onQuery: (sql) => {
+        if (sql.includes("DELETE FROM pit_crucible_observations")) {
+          throw new NeonSqlError({
+            message: "pit_crucible_observations rows cannot be deleted (append-only PIT ledger)",
+          });
+        }
+        if (sql.includes("UPDATE pit_crucible_observations")) {
+          throw new NeonSqlError({
+            message: "pit_crucible_observations write-once fields cannot be modified",
+          });
+        }
+        return [];
+      },
+    });
+    const runtime = makeNeonPersistenceRuntime(mock.client, {
+      batchWrites: true,
+      flushCreditsImmediately: false,
+    });
+
+    const obs: PersistedPitCrucibleRow = {
+      observationId: "pit:batch:1",
+      walletAddress: "WalletBatch11111111111111111111111111111111",
+      epistemicVerdict: "ACTIVE_VERIFIED",
+      tokenMint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      tokenSymbol: "JUP",
+      signalTs: 1_765_000_000,
+      t0RecordedAt: 1_765_000_005,
+      t0EntryOutRaw: "800000000",
+      t0RtImpactBps: 40,
+      phase: "Open",
+      h15mStatus: "HPending",
+      h15mTs: null,
+      h15mExitUsdcRaw: null,
+      h15mNetReturnBps: null,
+      h4hStatus: "HPending",
+      h4hTs: null,
+      h4hExitUsdcRaw: null,
+      h4hNetReturnBps: null,
+      h24hStatus: "HPending",
+      h24hTs: null,
+      h24hExitUsdcRaw: null,
+      h24hNetReturnBps: null,
+      clock: 1_765_000_005,
+    };
+    const obsResolved15m: PersistedPitCrucibleRow = {
+      ...obs,
+      h15mStatus: "HQuoted",
+      h15mTs: 1_765_001_000,
+      h15mExitUsdcRaw: 2_050_000_000,
+      h15mNetReturnBps: 250,
+      clock: 1_765_001_000,
+    };
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const persistence = yield* SwarmPersistence;
+        expect(mock.totalHttpCalls()).toBe(1); // bootstrap only
+
+        // Insert + update buffered in memory -> 0 extra HTTP calls until flush
+        yield* persistence.insertPitCrucibleObservation(obs);
+        yield* persistence.updatePitCrucibleObservation(obsResolved15m);
+        expect(mock.totalHttpCalls()).toBe(1);
+
+        const listed = yield* persistence.listPitCrucibleObservations();
+        expect(listed).toHaveLength(1);
+        expect(listed[0]!.h15mStatus).toBe("HQuoted");
+        expect(listed[0]!.h15mNetReturnBps).toBe(250);
+
+        yield* runtime.flushPendingWrites();
+        expect(mock.transactionCalls).toHaveLength(2);
+        expect(mock.queryCalls).toHaveLength(0);
+
+        const flushTx = mock.transactionCalls[1]!;
+        expect(flushTx).toHaveLength(1);
+        expect(flushTx[0]!.query).toContain("INSERT INTO pit_crucible_observations");
+        expect(flushTx[0]!.query).toContain("UNNEST(");
+
+        // Reject horizon timestamp exceeding clock (Dafny invariant ts <= clock)
+        const badClockExit = yield* Effect.exit(
+          persistence.updatePitCrucibleObservation({
+            ...obsResolved15m,
+            h4hStatus: "HUnroutable",
+            h4hTs: 1_765_015_000,
+            h4hExitUsdcRaw: null,
+            h4hNetReturnBps: -10_000,
+            clock: obsResolved15m.clock,
+          }),
+        );
+        expect(Exit.isFailure(badClockExit)).toBe(true);
+
+        // Subsequent update on already-flushed row flushes via UPDATE ... FROM UNNEST
+        const obs4h: PersistedPitCrucibleRow = {
+          ...obsResolved15m,
+          h4hStatus: "HUnroutable",
+          h4hTs: 1_765_015_000,
+          h4hExitUsdcRaw: null,
+          h4hNetReturnBps: -10_000,
+          clock: 1_765_015_000,
+        };
+        yield* persistence.updatePitCrucibleObservation(obs4h);
+        expect(mock.transactionCalls).toHaveLength(2);
+        yield* runtime.flushPendingWrites();
+        expect(mock.transactionCalls).toHaveLength(3);
+        const updateTx = mock.transactionCalls[2]!;
+        expect(updateTx).toHaveLength(1);
+        expect(updateTx[0]!.query).toContain("UPDATE pit_crucible_observations");
+        expect(updateTx[0]!.query).toContain("UNNEST(");
+
+        // Trigger enforcement maps NeonSqlError to PersistenceConstraintError
+        const deleteExit = yield* Effect.exit(
+          persistence.attemptDeletePitCrucibleObservation(obs.observationId),
+        );
+        expect(Exit.isFailure(deleteExit)).toBe(true);
+        if (Exit.isFailure(deleteExit)) {
+          expect(Cause.squash(deleteExit.cause)).toBeInstanceOf(PersistenceConstraintError);
+        }
+
+        const tamperExit = yield* Effect.exit(
+          persistence.attemptTamperPitCrucibleObservation(obs.observationId, {
+            t0RtImpactBps: 0,
+          }),
+        );
+        expect(Exit.isFailure(tamperExit)).toBe(true);
+        if (Exit.isFailure(tamperExit)) {
+          expect(Cause.squash(tamperExit.cause)).toBeInstanceOf(PersistenceConstraintError);
+        }
+      }).pipe(Effect.provide(runtime.layer)),
+    );
+  });
 });
 
 describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
@@ -982,14 +1169,25 @@ describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
       extensionKinds: [],
       transferFeeBps: 0,
       maxTransferFeeBps: 0,
+      transferFeeConfigAuthority: null,
       permanentDelegate: null,
       pausable: false,
       paused: false,
       defaultAccountStateFrozen: false,
       scaledUiMultiplier: null,
+      pendingScaledUiMultiplier: null,
+      pendingScaledUiEffectiveTs: null,
       nonTransferable: false,
       transferHookProgramId: null,
+      dormantHookAuthority: null,
+      mintCloseAuthority: null,
+      interestRateAuthority: null,
+      confidentialTransferMint: false,
+      confidentialMintBurn: false,
+      permissionedBurn: false,
+      unknownExtensionDiscriminants: [],
       curatedRwaAllowlisted: false,
+      canonicalSettlementAllowlisted: false,
       blockingToken2022Flags: 0,
     };
   }
@@ -1089,6 +1287,7 @@ describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
     const dbBotFlows = new Map<string, Record<string, unknown>>();
     const dbCredits = new Map<string, { global_used: number; diagnose_used: number }>();
     const dbFunders = new Map<string, FirstFunderResult>();
+    const dbPitCrucible = new Map<string, Record<string, unknown>>();
     let proofWallSeq = dbProofWall.length + 1;
     let lockHolder: string | null = null;
 
@@ -1142,8 +1341,8 @@ describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
       },
       transaction: async (queries) => {
         invocationNeonHttp += 1;
-        // Bootstrap transaction (8 SELECT statements)
-        if (queries.length === 8 && queries[0]!.query.startsWith("SELECT formation_key")) {
+        // Bootstrap transaction (9 SELECT statements)
+        if (queries.length === 9 && queries[0]!.query.startsWith("SELECT formation_key")) {
           const todayUtc = String(queries[6]!.params?.[0] ?? new Date().toISOString().slice(0, 10));
           const credit = dbCredits.get(todayUtc);
           return [
@@ -1169,6 +1368,7 @@ describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
               wallet_address: f.walletAddress,
               payload_json: f,
             })),
+            [...dbPitCrucible.values()],
           ];
         }
 
@@ -1269,6 +1469,93 @@ describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
               out.push({ day_utc: days[i]!, ...next });
             }
             return out;
+          } else if (q.query.includes("INSERT INTO pit_crucible_observations")) {
+            const ids = p[0] as string[];
+            const wallets = p[1] as string[];
+            const verdicts = p[2] as string[];
+            const mints = p[3] as string[];
+            const symbols = p[4] as string[];
+            const signalTss = p[5] as number[];
+            const t0Recs = p[6] as number[];
+            const t0Outs = p[7] as string[];
+            const t0Rts = p[8] as number[];
+            const phases = p[9] as string[];
+            const h15Statuses = p[10] as string[];
+            const h15Tss = p[11] as Array<number | null>;
+            const h15Exits = p[12] as Array<string | null>;
+            const h15Bps = p[13] as Array<number | null>;
+            const h4Statuses = p[14] as string[];
+            const h4Tss = p[15] as Array<number | null>;
+            const h4Exits = p[16] as Array<string | null>;
+            const h4Bps = p[17] as Array<number | null>;
+            const h24Statuses = p[18] as string[];
+            const h24Tss = p[19] as Array<number | null>;
+            const h24Exits = p[20] as Array<string | null>;
+            const h24Bps = p[21] as Array<number | null>;
+            for (let i = 0; i < ids.length; i++) {
+              if (!dbPitCrucible.has(ids[i]!)) {
+                dbPitCrucible.set(ids[i]!, {
+                  observation_id: ids[i],
+                  wallet_address: wallets[i],
+                  epistemic_verdict: verdicts[i],
+                  token_mint: mints[i],
+                  token_symbol: symbols[i],
+                  signal_ts: signalTss[i],
+                  t0_recorded_at: t0Recs[i],
+                  t0_entry_out_raw: t0Outs[i],
+                  t0_rt_impact_bps: t0Rts[i],
+                  phase: phases[i],
+                  h15m_status: h15Statuses[i],
+                  h15m_ts: h15Tss[i],
+                  h15m_exit_usdc_raw: h15Exits[i],
+                  h15m_net_return_bps: h15Bps[i],
+                  h4h_status: h4Statuses[i],
+                  h4h_ts: h4Tss[i],
+                  h4h_exit_usdc_raw: h4Exits[i],
+                  h4h_net_return_bps: h4Bps[i],
+                  h24h_status: h24Statuses[i],
+                  h24h_ts: h24Tss[i],
+                  h24h_exit_usdc_raw: h24Exits[i],
+                  h24h_net_return_bps: h24Bps[i],
+                });
+              }
+            }
+          } else if (q.query.includes("UPDATE pit_crucible_observations")) {
+            const ids = p[0] as string[];
+            const phases = p[1] as string[];
+            const h15Statuses = p[2] as string[];
+            const h15Tss = p[3] as Array<number | null>;
+            const h15Exits = p[4] as Array<string | null>;
+            const h15Bps = p[5] as Array<number | null>;
+            const h4Statuses = p[6] as string[];
+            const h4Tss = p[7] as Array<number | null>;
+            const h4Exits = p[8] as Array<string | null>;
+            const h4Bps = p[9] as Array<number | null>;
+            const h24Statuses = p[10] as string[];
+            const h24Tss = p[11] as Array<number | null>;
+            const h24Exits = p[12] as Array<string | null>;
+            const h24Bps = p[13] as Array<number | null>;
+            for (let i = 0; i < ids.length; i++) {
+              const prev = dbPitCrucible.get(ids[i]!);
+              if (prev) {
+                dbPitCrucible.set(ids[i]!, {
+                  ...prev,
+                  phase: phases[i],
+                  h15m_status: h15Statuses[i],
+                  h15m_ts: h15Tss[i],
+                  h15m_exit_usdc_raw: h15Exits[i],
+                  h15m_net_return_bps: h15Bps[i],
+                  h4h_status: h4Statuses[i],
+                  h4h_ts: h4Tss[i],
+                  h4h_exit_usdc_raw: h4Exits[i],
+                  h4h_net_return_bps: h4Bps[i],
+                  h24h_status: h24Statuses[i],
+                  h24h_ts: h24Tss[i],
+                  h24h_exit_usdc_raw: h24Exits[i],
+                  h24h_net_return_bps: h24Bps[i],
+                });
+              }
+            }
           }
           return [];
         });
@@ -1671,6 +1958,9 @@ describe("SwarmEngine + Neon buffered cron subrequest ceiling", () => {
           invocationUpstreamHttp += 2;
           return Effect.succeed(new Map(mints.map((m) => [m, makeCleanSplAudit(m)])));
         },
+        getTop10HolderPct: () => Effect.succeed(null),
+        validateFeeAccount: () =>
+          Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
         findFirstSolFunder: (walletAddress) => {
           // Reserve realistic multi-hop RPC HTTP count (2-4 calls; count 4 worst-case)
           invocationUpstreamHttp += 4;

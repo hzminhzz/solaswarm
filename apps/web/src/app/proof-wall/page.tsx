@@ -122,9 +122,14 @@ export default function ProofWallPage() {
               ) : null}
             </div>
           </div>
-          <Link href="/swarms" className="text-link">
-            View live swarms →
-          </Link>
+          <div style={{ display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
+            <Link href="/research" className="text-link">
+              Research &amp; 3d Crucible →
+            </Link>
+            <Link href="/swarms" className="text-link">
+              View live swarms →
+            </Link>
+          </div>
         </div>
       </section>
 

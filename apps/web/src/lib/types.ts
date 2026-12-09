@@ -21,11 +21,20 @@ export type WalletLeakArchetype =
   | "off_dex_inventory_taint"
   | "bagholding_drag"
   | "insufficient_sample"
+  | "below_pnl_floor"
   | "negative_realized_pnl"
   | "weak_profit_factor";
 
 export type MarketRegime = "RISK-ON" | "CHOPPY" | "RISK-OFF";
-export type CopyGuardVerdict = "SAFE" | "CAUTION" | "BLOCKED";
+export type CopyGuardVerdict = "SAFE" | "CAUTION" | "UNMEASURED" | "BLOCKED";
+export type ApiEpistemicVerdict =
+  | "ACTIVE_VERIFIED"
+  | "PARTIAL_OFF_DEX"
+  | "UNMEASURED"
+  | "BOT_OR_ARB"
+  | "FAIL";
+export type HeldBagMtmStatus = "VERIFIED" | "UNMEASURED";
+export type G2CurrencyStatus = "PASS" | "FAIL" | "UNMEASURED";
 export type AssetClass = "crypto" | "rwa" | "stable";
 export type DataOrigin = "live" | "seed";
 export type ProvenanceOrigin = "live" | "mixed" | "seed";
@@ -117,10 +126,10 @@ export interface LeaderboardWalletRow {
   readonly wilsonLowerBound: number;
   readonly realizedPnlUsd: number;
   readonly unrealizedPnlUsd: number;
-  readonly profitFactor: number;
+  readonly profitFactor: number | null;
   readonly anomalousBps: number;
-  readonly avgHoldSec: number;
-  readonly tradesPerDay: number;
+  readonly avgHoldSec: number | null;
+  readonly tradesPerDay: number | null;
   readonly offDexTaintPct: number;
   readonly missingTailLossUsd: number;
   readonly portfolioValueUsd: number | null;
@@ -134,6 +143,17 @@ export interface LeaderboardWalletRow {
   readonly sourceTokenSymbol: string | null;
   readonly origin?: DataOrigin;
   readonly scoredAt?: string;
+  readonly epistemicVerdict?: ApiEpistemicVerdict;
+  readonly ledgerCoverageBps?: number;
+  readonly top1ConcentrationBps?: number;
+  readonly recentClosedLots14d?: number;
+  readonly g2CurrencyPass?: boolean;
+  readonly g2CurrencyStatus?: G2CurrencyStatus;
+  readonly heldBagDrawdownBps?: number | null;
+  readonly heldBagMtmStatus?: HeldBagMtmStatus;
+  readonly verifiedHeldUnrealizedPnlUsd?: number | null;
+  readonly unpricedHeldCostUsd?: number;
+  readonly measuredHoldSec?: number | null;
 }
 
 export interface SwarmFormationRow {
@@ -218,6 +238,7 @@ export interface TapeTradeRow {
   readonly walletAddress: string;
   readonly walletTier: WalletTier | null;
   readonly walletProven: boolean;
+  readonly walletEpistemicVerdict?: ApiEpistemicVerdict | null;
   readonly kind: "buy" | "sell";
   readonly volumeInUsd: number;
   readonly priceUsd: number | null;
@@ -250,10 +271,18 @@ export interface CopyGuardAssessment {
   readonly nonTransferable: boolean;
   readonly permanentDelegate: string | null;
   readonly transferHookProgramId: string | null;
+  readonly dormantHookAuthority?: string | null;
+  readonly transferFeeConfigAuthority?: string | null;
   readonly scaledUiMultiplier: number | null;
+  readonly pendingScaledUiMultiplier?: number | null;
+  readonly pendingScaledUiEffectiveTs?: number | null;
+  readonly unknownExtensionDiscriminants?: ReadonlyArray<number>;
   readonly curatedRwaAllowlisted: boolean;
+  readonly canonicalSettlementAllowlisted?: boolean;
+  readonly sellBlocked?: boolean;
   readonly poolReserveUsd: number | null;
   readonly roundTripImpactBps: number | null;
+  readonly depthClip10kImpactBps?: number | null;
   readonly routeDexes: ReadonlyArray<string>;
   readonly gtScore: number | null;
   readonly top10HolderPct: number | null;
@@ -476,9 +505,9 @@ export interface DiagnosticResponse {
   }>;
   readonly peerComparison: {
     readonly cohortMedianWinRate: number;
-    readonly cohortMedianProfitFactor: number;
+    readonly cohortMedianProfitFactor: number | null;
     readonly cohortMedianRealizedPnlUsd: number;
-    readonly cohortMedianHoldSec: number;
+    readonly cohortMedianHoldSec: number | null;
     readonly cohortSize: number;
   };
   readonly holdings: ReadonlyArray<{
@@ -520,6 +549,7 @@ export interface CopyGuardSimulateResponse {
   readonly amountUsd: number;
   readonly slippageBps: number;
   readonly side?: CopyGuardTradeSide;
+  readonly canExecute?: boolean;
   readonly executionFee?: CopyGuardExecutionFee;
   readonly copyGuard: CopyGuardAssessment;
   readonly quote: {
@@ -528,6 +558,7 @@ export interface CopyGuardSimulateResponse {
     readonly exitUsdcAmountRaw: string | null;
     readonly roundTripImpactBps: number | null;
     readonly buyPriceImpactPct: number | null;
+    readonly sellPriceImpactPct?: number | null;
     readonly routeDexes: ReadonlyArray<string>;
   } | null;
   readonly simulation: {
@@ -551,12 +582,28 @@ export interface CopyGuardAuditRequest {
   readonly slippageBps?: number;
 }
 
+export type CopyGuardAuditMachineCode =
+  | "PASS_SAFE"
+  | "PASS_CAUTION_ALLOWLISTED_RWA"
+  | "PASS_CAUTION_WARN"
+  | "CAUTION_DORMANT_HOOK"
+  | "PASS_UNMEASURED_DEPTH"
+  | "BLOCK_FROZEN_DEFAULT"
+  | "BLOCK_PAUSED_OR_NON_TRANSFERABLE"
+  | "BLOCK_TRANSFER_FEE_EXCEEDED"
+  | "BLOCK_MUTABLE_FEE_AUTHORITY"
+  | "BLOCK_UNKNOWN_EXTENSION"
+  | "BLOCK_UNALLOWLISTED_AUTHORITY"
+  | "BLOCK_THIN_DEPTH_CLIFF"
+  | "BLOCK_LIQUIDITY_OR_SLIPPAGE"
+  | "BLOCK_NO_ROUTE";
+
 export interface CopyGuardAuditResponse {
   readonly tokenMint: string;
   readonly symbol: string | null;
   readonly verdict: CopyGuardVerdict;
   readonly canExecute: boolean;
-  readonly machineCode: string;
+  readonly machineCode: CopyGuardAuditMachineCode | (string & {});
   readonly copyGuard: CopyGuardAssessment;
   readonly quote: {
     readonly inputMint: string;
@@ -742,6 +789,7 @@ export interface PortfolioHoldingRow {
   readonly scaledUiMultiplier: number | null;
   readonly defaultAccountStateFrozen: boolean;
   readonly blockingToken2022Flags: number;
+  readonly sellBlocked?: boolean;
   readonly canQuickSell: boolean;
   readonly isSettlementAsset: boolean;
 }
@@ -755,8 +803,66 @@ export interface PortfolioResponse {
   readonly token2022Count: number;
   readonly safeCount: number;
   readonly cautionCount: number;
+  readonly unmeasuredCount?: number;
   readonly blockedCount: number;
   readonly holdings: ReadonlyArray<PortfolioHoldingRow>;
   readonly provenance: ProvenanceMeta;
   readonly disclaimer: string;
+}
+
+export interface CohortCrucibleSummary {
+  readonly count: number;
+  readonly completeCount: number;
+  readonly unroutableCount: number;
+  readonly medianT0RtImpactBps: number | null;
+  readonly median15mNetBps: number | null;
+  readonly median4hNetBps: number | null;
+  readonly median24hNetBps: number | null;
+}
+
+export interface PitCrucibleObservationRow {
+  readonly observationId: string;
+  readonly walletAddress: string;
+  readonly epistemicVerdict: "ACTIVE_VERIFIED" | "PARTIAL_OFF_DEX";
+  readonly tokenMint: string;
+  readonly tokenSymbol: string;
+  readonly signalTs: number;
+  readonly t0RecordedAt: number;
+  readonly t0EntryOutRaw: string;
+  readonly t0RtImpactBps: number;
+  readonly phase: "Open" | "Complete";
+  readonly h15mStatus: "HPending" | "HQuoted" | "HUnroutable" | "HMissed";
+  readonly h15mTs: number | null;
+  readonly h15mNetReturnBps: number | null;
+  readonly h4hStatus: "HPending" | "HQuoted" | "HUnroutable" | "HMissed";
+  readonly h4hTs: number | null;
+  readonly h4hNetReturnBps: number | null;
+  readonly h24hStatus: "HPending" | "HQuoted" | "HUnroutable" | "HMissed";
+  readonly h24hTs: number | null;
+  readonly h24hNetReturnBps: number | null;
+}
+
+export interface PitCrucibleResponse {
+  readonly summary: {
+    readonly totalObservations: number;
+    readonly openCount: number;
+    readonly completeCount: number;
+    readonly activeVerified: CohortCrucibleSummary;
+    readonly partialOffDex: CohortCrucibleSummary;
+    readonly preRegisteredBar: {
+      readonly minLiveEntries: number;
+      readonly windowDays: number;
+      readonly passMedianNetExcessBps: number;
+      readonly killCiUpperBps: number;
+    };
+    readonly formalGuarantee: {
+      readonly engine: "Vibestack 0.4.0 (Quint + Dafny)";
+      readonly dafnyObligationsProved: number;
+      readonly pitCrucibleObligations: number;
+      readonly mutantsKilledPct: number;
+      readonly writeOnceSqlTriggers: boolean;
+    };
+  };
+  readonly observations: ReadonlyArray<PitCrucibleObservationRow>;
+  readonly provenance: ProvenanceMeta;
 }

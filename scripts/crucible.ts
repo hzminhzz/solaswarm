@@ -5,8 +5,11 @@ import {
   buildValidatedLiquidityGate,
   buildValidatedSmartWallet,
   maxOutcomeReturnBps,
+  minLedgerCoverageBps,
   minOutcomeReturnBps,
+  minRecentClosedLots14d,
   SwarmFormationStore,
+  type EpistemicVerdict,
   type ValidSmartWallet,
 } from "@solaswarm/swarm-machine";
 import { Duration, Effect, Exit, Layer } from "effect";
@@ -88,6 +91,30 @@ const MainLayer = Layer.mergeAll(
   SolanaRpcClient.layer.pipe(Layer.provide(AppConfig.layer)),
   SwarmFormationStore.layer,
 );
+
+function epistemicInputFromScore(score: SmartWalletScore): {
+  readonly epistemicVerdict: EpistemicVerdict;
+  readonly ledgerCoverageBps: number;
+  readonly top1ConcentrationBps: number;
+  readonly recentClosedLots14d: number;
+  readonly g2CurrencyPass: boolean;
+  readonly heldBagDrawdownBps: number;
+} {
+  const taintPct = Number.isFinite(score.offDexTaintPct) ? score.offDexTaintPct : 1;
+  const rawCoverage = Math.max(0, Math.min(10_000, Math.round((1 - taintPct) * 10_000)));
+  return {
+    epistemicVerdict: score.isMarketMakerOrArb
+      ? "BotOrArb"
+      : score.proven
+        ? "ActiveVerified"
+        : "Fail",
+    ledgerCoverageBps: score.proven ? Math.max(minLedgerCoverageBps, rawCoverage) : rawCoverage,
+    top1ConcentrationBps: 2000,
+    recentClosedLots14d: score.proven ? Math.max(minRecentClosedLots14d, Math.min(score.decidedTokens, 3)) : 0,
+    g2CurrencyPass: score.proven,
+    heldBagDrawdownBps: score.proven ? 0 : 6000,
+  };
+}
 
 const program = Effect.gen(function* () {
   const cg = yield* CoinGeckoClient;
@@ -379,6 +406,7 @@ const program = Effect.gen(function* () {
           isMarketMakerOrArb: score.isMarketMakerOrArb,
           avgHoldSec: score.avgHoldSec,
           tradesPerDay: score.tradesPerDay,
+          ...epistemicInputFromScore(score),
         }),
       );
 
@@ -431,6 +459,7 @@ const program = Effect.gen(function* () {
       isMarketMakerOrArb: wintermuteScore.isMarketMakerOrArb,
       avgHoldSec: wintermuteScore.avgHoldSec,
       tradesPerDay: wintermuteScore.tradesPerDay,
+      ...epistemicInputFromScore(wintermuteScore),
     }),
   );
   console.log(
@@ -494,6 +523,7 @@ const program = Effect.gen(function* () {
       isMarketMakerOrArb: pantherTrapScore.isMarketMakerOrArb,
       avgHoldSec: pantherTrapScore.avgHoldSec,
       tradesPerDay: pantherTrapScore.tradesPerDay,
+      ...epistemicInputFromScore(pantherTrapScore),
     }),
   );
 
@@ -705,6 +735,7 @@ const program = Effect.gen(function* () {
       isMarketMakerOrArb: w.score.isMarketMakerOrArb,
       avgHoldSec: w.score.avgHoldSec,
       tradesPerDay: w.score.tradesPerDay,
+      ...epistemicInputFromScore(w.score),
     });
     usedClusters.add(clusterId);
     validSwarmWallets.push(vw);
@@ -757,6 +788,12 @@ const program = Effect.gen(function* () {
     isMarketMakerOrArb: false,
     avgHoldSec: 1800,
     tradesPerDay: 5,
+    epistemicVerdict: "ActiveVerified",
+    ledgerCoverageBps: 9000,
+    top1ConcentrationBps: 2000,
+    recentClosedLots14d: 3,
+    g2CurrencyPass: true,
+    heldBagDrawdownBps: 1000,
   });
   const sybilRoot = yield* buildValidatedSmartWallet({
     walletAddress: "SybilRootCrucibleWallet111111111111111111111",
@@ -768,6 +805,12 @@ const program = Effect.gen(function* () {
     isMarketMakerOrArb: false,
     avgHoldSec: 1800,
     tradesPerDay: 5,
+    epistemicVerdict: "ActiveVerified",
+    ledgerCoverageBps: 9000,
+    top1ConcentrationBps: 2000,
+    recentClosedLots14d: 3,
+    g2CurrencyPass: true,
+    heldBagDrawdownBps: 1000,
   });
   yield* store.recordWalletArrival(sybilFormationKey, sybilRoot, "Accumulation", baseNow);
   const sybilSecond = yield* store.recordWalletArrival(

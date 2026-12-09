@@ -4,7 +4,9 @@ datatype SwarmPhase = Quiet | Watching | Confirmed | Exhausted | Invalidated
 
 datatype SwarmDirection = Accumulation | Distribution
 
-datatype SmartWallet = SmartWallet(decidedTokens: int, realizedPnlCents: int, profitFactorBps: int, anomalousBps: int, isMarketMakerOrArb: bool, avgHoldSec: int, tradesPerDay: int, walletHash: int, funderClusterHash: int)
+datatype EpistemicVerdict = ActiveVerified | PartialOffDex | Unmeasured | BotOrArb | Fail
+
+datatype SmartWallet = SmartWallet(decidedTokens: int, realizedPnlCents: int, profitFactorBps: int, anomalousBps: int, isMarketMakerOrArb: bool, avgHoldSec: int, tradesPerDay: int, walletHash: int, funderClusterHash: int, epistemicVerdict: EpistemicVerdict, ledgerCoverageBps: int, top1ConcentrationBps: int, recentClosedLots14d: int, g2CurrencyPass: bool, heldBagDrawdownBps: int)
 
 datatype LiquidityGate = LiquidityGate(poolReserveCents: int, roundTripImpactBps: int, blockingToken2022Flags: int, entryPriceMicroUsd: int, signalHash: int)
 
@@ -19,7 +21,7 @@ function inv(current: SwarmFormation): bool
 
 function validSmartWallet(w: SmartWallet): bool
 {
-  (((((((((((((w.decidedTokens >= minDecidedTokens) && (w.realizedPnlCents >= minRealizedPnlCents)) && (w.profitFactorBps >= minProfitFactorBps)) && (w.anomalousBps >= 0)) && (w.anomalousBps <= maxAnomalousBps)) && !(w.isMarketMakerOrArb)) && (w.avgHoldSec >= minAvgHoldSec)) && (w.tradesPerDay >= minTradesPerDay)) && (w.tradesPerDay <= maxTradesPerDay)) && (w.walletHash >= 1)) && (w.walletHash <= maxHash)) && (w.funderClusterHash >= 1)) && (w.funderClusterHash <= maxHash))
+  ((((((((((((((((((((((w.decidedTokens >= minDecidedTokens) && (w.realizedPnlCents >= minRealizedPnlCents)) && (w.profitFactorBps >= minProfitFactorBps)) && (w.anomalousBps >= 0)) && (w.anomalousBps <= maxAnomalousBps)) && !(w.isMarketMakerOrArb)) && (w.avgHoldSec >= minAvgHoldSec)) && (w.tradesPerDay >= minTradesPerDay)) && (w.tradesPerDay <= maxTradesPerDay)) && (w.walletHash >= 1)) && (w.walletHash <= maxHash)) && (w.funderClusterHash >= 1)) && (w.funderClusterHash <= maxHash)) && w.epistemicVerdict.ActiveVerified?) && (w.ledgerCoverageBps >= minLedgerCoverageBps)) && (w.ledgerCoverageBps <= 10000)) && (w.top1ConcentrationBps >= 0)) && (w.top1ConcentrationBps <= maxTop1ConcentrationBps)) && (w.recentClosedLots14d >= minRecentClosedLots14d)) && w.g2CurrencyPass) && (w.heldBagDrawdownBps >= 0)) && (w.heldBagDrawdownBps <= maxHeldBagDrawdownBps))
 }
 
 function validLiquidityGate(g: LiquidityGate): bool
@@ -410,6 +412,14 @@ const minTradesPerDay: int := 1
 
 const maxTradesPerDay: int := 200
 
+const minLedgerCoverageBps: int := 6500
+
+const maxTop1ConcentrationBps: int := 3500
+
+const minRecentClosedLots14d: int := 1
+
+const maxHeldBagDrawdownBps: int := 5000
+
 const minClusters: int := 3
 
 const minWindowSec: int := 300
@@ -430,19 +440,23 @@ const maxOutcomeReturnBps: int := 1000000
 
 const initial: SwarmFormation := SwarmFormation(Quiet, Accumulation, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, defaultWindowSec, 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0)
 
-const walletA: SmartWallet := SmartWallet(25, 18500000, 21000, 150, false, 3600, 8, 101, 201)
+const walletA: SmartWallet := SmartWallet(25, 18500000, 21000, 150, false, 3600, 8, 101, 201, ActiveVerified, 9200, 1800, 4, true, 1200)
 
-const walletB: SmartWallet := SmartWallet(18, 4200000, 15500, 400, false, 3600, 8, 102, 202)
+const walletB: SmartWallet := SmartWallet(18, 4200000, 15500, 400, false, 3600, 8, 102, 202, ActiveVerified, 8100, 2400, 2, true, 2100)
 
-const walletC: SmartWallet := SmartWallet(32, 9100000, 18200, 200, false, 3600, 8, 103, 203)
+const walletC: SmartWallet := SmartWallet(32, 9100000, 18200, 200, false, 3600, 8, 103, 203, ActiveVerified, 8800, 2100, 3, true, 1500)
 
-const sybilOfA: SmartWallet := SmartWallet(20, 3100000, 14000, 100, false, 3600, 8, 104, 201)
+const sybilOfA: SmartWallet := SmartWallet(20, 3100000, 14000, 100, false, 3600, 8, 104, 201, ActiveVerified, 7900, 1900, 2, true, 800)
 
-const duplicateWalletA: SmartWallet := SmartWallet(25, 18500000, 21000, 150, false, 3600, 8, 101, 299)
+const duplicateWalletA: SmartWallet := SmartWallet(25, 18500000, 21000, 150, false, 3600, 8, 101, 299, ActiveVerified, 9200, 1800, 4, true, 1200)
 
-const negativePnlWallet: SmartWallet := SmartWallet(40, -66379916, 8500, 100, false, 3600, 8, 105, 205)
+const negativePnlWallet: SmartWallet := SmartWallet(40, -66379916, 8500, 100, false, 3600, 8, 105, 205, Fail, 8500, 4500, 0, false, 6500)
 
-const arbBotWallet: SmartWallet := SmartWallet(50, 12000000, 25000, 50, true, 12, 900, 106, 206)
+const arbBotWallet: SmartWallet := SmartWallet(50, 12000000, 25000, 50, true, 12, 900, 106, 206, BotOrArb, 4000, 1500, 10, true, 500)
+
+const partialOffDexWallet: SmartWallet := SmartWallet(24, 7500000, 17500, 100, false, 3600, 6, 107, 207, PartialOffDex, 5200, 2000, 3, true, 1000)
+
+const unmeasuredWallet: SmartWallet := SmartWallet(28, 6800000, 16800, 120, false, 3600, 5, 108, 208, Unmeasured, 9000, 4200, 0, false, 5500)
 
 const safeLiquidityGate: LiquidityGate := LiquidityGate(25000000, 85, 0, 1425000, 7001)
 

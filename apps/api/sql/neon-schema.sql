@@ -136,13 +136,173 @@ CREATE TABLE IF NOT EXISTS wallets (
   tier TEXT NOT NULL DEFAULT 'C',
   skill_score INTEGER NOT NULL DEFAULT 0,
   realized_pnl_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+  epistemic_verdict TEXT NOT NULL DEFAULT 'UNMEASURED',
+  ledger_coverage_bps INTEGER NOT NULL DEFAULT 0,
+  top1_concentration_bps INTEGER NOT NULL DEFAULT 0,
+  recent_closed_lots_14d INTEGER NOT NULL DEFAULT 0,
+  held_bag_drawdown_bps INTEGER,
   payload_json JSONB NOT NULL,
   discovered_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
+ALTER TABLE wallets ADD COLUMN IF NOT EXISTS epistemic_verdict TEXT NOT NULL DEFAULT 'UNMEASURED';
+ALTER TABLE wallets ADD COLUMN IF NOT EXISTS ledger_coverage_bps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE wallets ADD COLUMN IF NOT EXISTS top1_concentration_bps INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE wallets ADD COLUMN IF NOT EXISTS recent_closed_lots_14d INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE wallets ADD COLUMN IF NOT EXISTS held_bag_drawdown_bps INTEGER;
+
 CREATE INDEX IF NOT EXISTS idx_wallets_origin_proven
   ON wallets (origin, proven, skill_score DESC);
+
+CREATE INDEX IF NOT EXISTS idx_wallets_epistemic_verdict
+  ON wallets (epistemic_verdict, realized_pnl_usd DESC);
+
+CREATE TABLE IF NOT EXISTS pit_crucible_observations (
+  observation_id TEXT PRIMARY KEY,
+  wallet_address TEXT NOT NULL,
+  epistemic_verdict TEXT NOT NULL CHECK (epistemic_verdict IN ('ACTIVE_VERIFIED', 'PARTIAL_OFF_DEX')),
+  token_mint TEXT NOT NULL,
+  token_symbol TEXT NOT NULL,
+  signal_ts BIGINT NOT NULL CHECK (signal_ts > 0),
+  t0_recorded_at BIGINT NOT NULL CHECK (t0_recorded_at >= signal_ts),
+  t0_entry_out_raw TEXT NOT NULL CHECK (length(t0_entry_out_raw) > 0),
+  t0_rt_impact_bps INTEGER NOT NULL CHECK (t0_rt_impact_bps >= 0 AND t0_rt_impact_bps <= 10000),
+  phase TEXT NOT NULL DEFAULT 'Open' CHECK (phase IN ('Open', 'Complete')),
+  h15m_status TEXT NOT NULL DEFAULT 'HPending' CHECK (h15m_status IN ('HPending', 'HQuoted', 'HUnroutable', 'HMissed')),
+  h15m_ts BIGINT,
+  h15m_exit_usdc_raw BIGINT,
+  h15m_net_return_bps INTEGER,
+  h4h_status TEXT NOT NULL DEFAULT 'HPending' CHECK (h4h_status IN ('HPending', 'HQuoted', 'HUnroutable', 'HMissed')),
+  h4h_ts BIGINT,
+  h4h_exit_usdc_raw BIGINT,
+  h4h_net_return_bps INTEGER,
+  h24h_status TEXT NOT NULL DEFAULT 'HPending' CHECK (h24h_status IN ('HPending', 'HQuoted', 'HUnroutable', 'HMissed')),
+  h24h_ts BIGINT,
+  h24h_exit_usdc_raw BIGINT,
+  h24h_net_return_bps INTEGER,
+  clock BIGINT NOT NULL CHECK (clock >= t0_recorded_at),
+  CHECK ((phase = 'Complete' AND h24h_status <> 'HPending') OR (phase = 'Open' AND h24h_status = 'HPending')),
+  CHECK (
+    (h15m_status = 'HPending' AND h15m_ts IS NULL AND h15m_exit_usdc_raw IS NULL AND h15m_net_return_bps IS NULL)
+    OR (h15m_status = 'HQuoted' AND h15m_ts IS NOT NULL AND h15m_ts >= t0_recorded_at + 900 AND h15m_ts <= t0_recorded_at + 3600 AND h15m_ts <= clock AND h15m_exit_usdc_raw > 0 AND h15m_exit_usdc_raw <= 2000000000000 AND h15m_net_return_bps IS NOT NULL)
+    OR (h15m_status = 'HUnroutable' AND h15m_ts IS NOT NULL AND h15m_ts >= t0_recorded_at + 900 AND h15m_ts <= t0_recorded_at + 3600 AND h15m_ts <= clock AND (h15m_exit_usdc_raw IS NULL OR h15m_exit_usdc_raw = 0) AND h15m_net_return_bps = -10000)
+    OR (h15m_status = 'HMissed' AND h15m_ts IS NOT NULL AND h15m_ts > t0_recorded_at + 3600 AND h15m_ts <= clock AND (h15m_exit_usdc_raw IS NULL OR h15m_exit_usdc_raw = 0))
+  ),
+  CHECK (
+    (h4h_status = 'HPending' AND h4h_ts IS NULL AND h4h_exit_usdc_raw IS NULL AND h4h_net_return_bps IS NULL)
+    OR (h4h_status = 'HQuoted' AND h4h_ts IS NOT NULL AND h4h_ts >= t0_recorded_at + 14400 AND h4h_ts <= t0_recorded_at + 21600 AND h4h_ts <= clock AND h4h_exit_usdc_raw > 0 AND h4h_exit_usdc_raw <= 2000000000000 AND h4h_net_return_bps IS NOT NULL)
+    OR (h4h_status = 'HUnroutable' AND h4h_ts IS NOT NULL AND h4h_ts >= t0_recorded_at + 14400 AND h4h_ts <= t0_recorded_at + 21600 AND h4h_ts <= clock AND (h4h_exit_usdc_raw IS NULL OR h4h_exit_usdc_raw = 0) AND h4h_net_return_bps = -10000)
+    OR (h4h_status = 'HMissed' AND h4h_ts IS NOT NULL AND h4h_ts > t0_recorded_at + 21600 AND h4h_ts <= clock AND (h4h_exit_usdc_raw IS NULL OR h4h_exit_usdc_raw = 0))
+  ),
+  CHECK (
+    (h24h_status = 'HPending' AND h24h_ts IS NULL AND h24h_exit_usdc_raw IS NULL AND h24h_net_return_bps IS NULL)
+    OR (h24h_status = 'HQuoted' AND h24h_ts IS NOT NULL AND h24h_ts >= t0_recorded_at + 86400 AND h24h_ts <= t0_recorded_at + 100800 AND h24h_ts <= clock AND h24h_exit_usdc_raw > 0 AND h24h_exit_usdc_raw <= 2000000000000 AND h24h_net_return_bps IS NOT NULL)
+    OR (h24h_status = 'HUnroutable' AND h24h_ts IS NOT NULL AND h24h_ts >= t0_recorded_at + 86400 AND h24h_ts <= t0_recorded_at + 100800 AND h24h_ts <= clock AND (h24h_exit_usdc_raw IS NULL OR h24h_exit_usdc_raw = 0) AND h24h_net_return_bps = -10000)
+    OR (h24h_status = 'HMissed' AND h24h_ts IS NOT NULL AND h24h_ts > t0_recorded_at + 100800 AND h24h_ts <= clock AND (h24h_exit_usdc_raw IS NULL OR h24h_exit_usdc_raw = 0))
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_pit_crucible_phase_t0
+  ON pit_crucible_observations (phase, t0_recorded_at DESC);
+
+CREATE OR REPLACE FUNCTION solaswarm_pit_crucible_no_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  RAISE EXCEPTION 'pit_crucible_observations is immutable: DELETE is forbidden';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS pit_crucible_no_delete ON pit_crucible_observations;
+CREATE TRIGGER pit_crucible_no_delete
+BEFORE DELETE ON pit_crucible_observations
+FOR EACH ROW
+EXECUTE FUNCTION solaswarm_pit_crucible_no_delete();
+
+CREATE OR REPLACE FUNCTION solaswarm_pit_crucible_write_once()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF OLD.phase = 'Complete' THEN
+    RAISE EXCEPTION 'pit_crucible_observations is immutable once Complete';
+  END IF;
+
+  IF NEW.observation_id <> OLD.observation_id
+     OR NEW.wallet_address <> OLD.wallet_address
+     OR NEW.epistemic_verdict <> OLD.epistemic_verdict
+     OR NEW.token_mint <> OLD.token_mint
+     OR NEW.token_symbol <> OLD.token_symbol
+     OR NEW.signal_ts <> OLD.signal_ts
+     OR NEW.t0_recorded_at <> OLD.t0_recorded_at
+     OR NEW.t0_entry_out_raw <> OLD.t0_entry_out_raw
+     OR NEW.t0_rt_impact_bps <> OLD.t0_rt_impact_bps THEN
+    RAISE EXCEPTION 'pit_crucible_observations is write-once: t+0 fields cannot be modified';
+  END IF;
+
+  IF NEW.clock < OLD.clock THEN
+    RAISE EXCEPTION 'pit_crucible_observations clock must be monotonic';
+  END IF;
+
+  IF OLD.h15m_status <> 'HPending' AND (
+       NEW.h15m_status <> OLD.h15m_status
+       OR NEW.h15m_ts IS DISTINCT FROM OLD.h15m_ts
+       OR NEW.h15m_exit_usdc_raw IS DISTINCT FROM OLD.h15m_exit_usdc_raw
+       OR NEW.h15m_net_return_bps IS DISTINCT FROM OLD.h15m_net_return_bps
+     ) THEN
+    RAISE EXCEPTION 'pit_crucible_observations h15m horizon is write-once';
+  END IF;
+
+  IF OLD.h4h_status <> 'HPending' AND (
+       NEW.h4h_status <> OLD.h4h_status
+       OR NEW.h4h_ts IS DISTINCT FROM OLD.h4h_ts
+       OR NEW.h4h_exit_usdc_raw IS DISTINCT FROM OLD.h4h_exit_usdc_raw
+       OR NEW.h4h_net_return_bps IS DISTINCT FROM OLD.h4h_net_return_bps
+     ) THEN
+    RAISE EXCEPTION 'pit_crucible_observations h4h horizon is write-once';
+  END IF;
+
+  IF OLD.h24h_status <> 'HPending' AND (
+       NEW.h24h_status <> OLD.h24h_status
+       OR NEW.h24h_ts IS DISTINCT FROM OLD.h24h_ts
+       OR NEW.h24h_exit_usdc_raw IS DISTINCT FROM OLD.h24h_exit_usdc_raw
+       OR NEW.h24h_net_return_bps IS DISTINCT FROM OLD.h24h_net_return_bps
+     ) THEN
+    RAISE EXCEPTION 'pit_crucible_observations h24h horizon is write-once';
+  END IF;
+
+  IF OLD.h15m_status = 'HPending' AND NEW.h15m_status <> 'HPending' AND OLD.h4h_status <> 'HPending' THEN
+    RAISE EXCEPTION 'pit_crucible_observations cannot backdate h15m after h4h is resolved';
+  END IF;
+
+  IF (NEW.h15m_status <> 'HPending' AND (NEW.h15m_ts IS NULL OR NEW.h15m_ts < OLD.t0_recorded_at + 900 OR NEW.h15m_ts > NEW.clock))
+     OR (NEW.h4h_status <> 'HPending' AND (NEW.h4h_ts IS NULL OR NEW.h4h_ts < OLD.t0_recorded_at + 14400 OR NEW.h4h_ts > NEW.clock))
+     OR (NEW.h24h_status <> 'HPending' AND (NEW.h24h_ts IS NULL OR NEW.h24h_ts < OLD.t0_recorded_at + 86400 OR NEW.h24h_ts > NEW.clock)) THEN
+    RAISE EXCEPTION 'pit_crucible_observations horizon timestamps cannot be backdated or exceed clock';
+  END IF;
+
+  IF (NEW.h15m_ts IS NOT NULL AND NEW.h4h_ts IS NOT NULL AND NEW.h4h_ts < NEW.h15m_ts)
+     OR (NEW.h4h_ts IS NOT NULL AND NEW.h24h_ts IS NOT NULL AND NEW.h24h_ts < NEW.h4h_ts)
+     OR (NEW.h15m_ts IS NOT NULL AND NEW.h24h_ts IS NOT NULL AND NEW.h24h_ts < NEW.h15m_ts) THEN
+    RAISE EXCEPTION 'pit_crucible_observations horizon timestamps must be non-decreasing';
+  END IF;
+
+  IF (NEW.phase = 'Complete' AND NEW.h24h_status = 'HPending')
+     OR (NEW.phase = 'Open' AND NEW.h24h_status <> 'HPending') THEN
+    RAISE EXCEPTION 'pit_crucible_observations phase must match h24h_status completion';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS pit_crucible_write_once ON pit_crucible_observations;
+CREATE TRIGGER pit_crucible_write_once
+BEFORE UPDATE ON pit_crucible_observations
+FOR EACH ROW
+EXECUTE FUNCTION solaswarm_pit_crucible_write_once();
 
 CREATE TABLE IF NOT EXISTS coordinator_meta (
   meta_key TEXT PRIMARY KEY,
@@ -215,7 +375,12 @@ SELECT
   (payload_json->>'tradesPerDay')::INTEGER AS trades_per_day,
   (payload_json->>'leakArchetype') AS leak_archetype,
   discovered_at,
-  updated_at
+  updated_at,
+  epistemic_verdict,
+  ledger_coverage_bps,
+  top1_concentration_bps,
+  recent_closed_lots_14d,
+  held_bag_drawdown_bps
 FROM wallets
 WHERE proven = TRUE
 ORDER BY skill_score DESC, realized_pnl_usd DESC;

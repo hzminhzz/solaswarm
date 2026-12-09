@@ -3,7 +3,7 @@
 export type * from "./index.ts";
 import * as M from "./index.ts";
 import type * as T from "./index.ts";
-import type { SwarmPhase, SwarmDirection, SmartWallet, LiquidityGate, SwarmFormation, ValidSmartWallet, ValidLiquidityGate, Event } from "./index.ts";
+import type { SwarmPhase, SwarmDirection, EpistemicVerdict, SmartWallet, LiquidityGate, SwarmFormation, ValidSmartWallet, ValidLiquidityGate, Event } from "./index.ts";
 import * as adapter_runtime from "./_machine.ts";
 
 /** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
@@ -20,6 +20,14 @@ export const minAvgHoldSec: number = M.minAvgHoldSec;
 export const minTradesPerDay: number = M.minTradesPerDay;
 /** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
 export const maxTradesPerDay: number = M.maxTradesPerDay;
+/** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
+export const minLedgerCoverageBps: number = M.minLedgerCoverageBps;
+/** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
+export const maxTop1ConcentrationBps: number = M.maxTop1ConcentrationBps;
+/** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
+export const minRecentClosedLots14d: number = M.minRecentClosedLots14d;
+/** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
+export const maxHeldBagDrawdownBps: number = M.maxHeldBagDrawdownBps;
 /** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
 export const minClusters: number = M.minClusters;
 /** Domain / Policy thresholds and bounds (spec/index.md) @throws {never} */
@@ -54,6 +62,10 @@ export const duplicateWalletA: SmartWallet = M.duplicateWalletA;
 export const negativePnlWallet: SmartWallet = M.negativePnlWallet;
 /** Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses (spec/index.md) @throws {never} */
 export const arbBotWallet: SmartWallet = M.arbBotWallet;
+/** Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses (spec/index.md) @throws {never} */
+export const partialOffDexWallet: SmartWallet = M.partialOffDexWallet;
+/** Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses (spec/index.md) @throws {never} */
+export const unmeasuredWallet: SmartWallet = M.unmeasuredWallet;
 /** Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses (spec/index.md) @throws {never} */
 export const safeLiquidityGate: LiquidityGate = M.safeLiquidityGate;
 /** Domain: Simulation Bounds and Witnesses / Simulator parameter domains and deterministic reachability witnesses (spec/index.md) @throws {never} */
@@ -213,7 +225,8 @@ import * as adapter_codec from "effect/Schema";
 const adapter_int = adapter_codec.Int.check(adapter_codec.isBetween({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }));
 const adapter_schema_SwarmPhase: adapter_codec.Codec<T.SwarmPhase> = adapter_codec.Literals(["Quiet","Watching","Confirmed","Exhausted","Invalidated"]);
 const adapter_schema_SwarmDirection: adapter_codec.Codec<T.SwarmDirection> = adapter_codec.Literals(["Accumulation","Distribution"]);
-const adapter_schema_SmartWallet: adapter_codec.Codec<T.SmartWallet> = adapter_codec.Struct({ decidedTokens: adapter_int, realizedPnlCents: adapter_int, profitFactorBps: adapter_int, anomalousBps: adapter_int, isMarketMakerOrArb: adapter_codec.Boolean, avgHoldSec: adapter_int, tradesPerDay: adapter_int, walletHash: adapter_int, funderClusterHash: adapter_int });
+const adapter_schema_EpistemicVerdict: adapter_codec.Codec<T.EpistemicVerdict> = adapter_codec.Literals(["ActiveVerified","PartialOffDex","Unmeasured","BotOrArb","Fail"]);
+const adapter_schema_SmartWallet: adapter_codec.Codec<T.SmartWallet> = adapter_codec.Struct({ decidedTokens: adapter_int, realizedPnlCents: adapter_int, profitFactorBps: adapter_int, anomalousBps: adapter_int, isMarketMakerOrArb: adapter_codec.Boolean, avgHoldSec: adapter_int, tradesPerDay: adapter_int, walletHash: adapter_int, funderClusterHash: adapter_int, epistemicVerdict: adapter_schema_EpistemicVerdict, ledgerCoverageBps: adapter_int, top1ConcentrationBps: adapter_int, recentClosedLots14d: adapter_int, g2CurrencyPass: adapter_codec.Boolean, heldBagDrawdownBps: adapter_int });
 const adapter_schema_LiquidityGate: adapter_codec.Codec<T.LiquidityGate> = adapter_codec.Struct({ poolReserveCents: adapter_int, roundTripImpactBps: adapter_int, blockingToken2022Flags: adapter_int, entryPriceMicroUsd: adapter_int, signalHash: adapter_int });
 const adapter_schema_SwarmFormation: adapter_codec.Codec<T.SwarmFormation> = adapter_codec.Struct({ phase: adapter_schema_SwarmPhase, direction: adapter_schema_SwarmDirection, observedArrivals: adapter_int, independentClusters: adapter_int, sybilFlags: adapter_int, wallet1Hash: adapter_int, wallet2Hash: adapter_int, cluster1Hash: adapter_int, cluster2Hash: adapter_int, lastWalletHash: adapter_int, lastClusterHash: adapter_int, minDecidedTokensSeen: adapter_int, minRealizedPnlCentsSeen: adapter_int, minProfitFactorBpsSeen: adapter_int, maxAnomalousBpsSeen: adapter_int, firstEntryAt: adapter_int, windowSec: adapter_int, poolReserveCents: adapter_int, roundTripImpactBps: adapter_int, blockingToken2022Flags: adapter_int, entryPriceMicroUsd: adapter_int, confirmedAt: adapter_int, signalHash: adapter_int, proofWallIndex: adapter_int, proofWallCount: adapter_int, outcomeReturnBps: adapter_int, outcomeRecorded: adapter_codec.Boolean, clock: adapter_int });
 const adapter_schema_ValidSmartWallet: adapter_codec.Codec<T.ValidSmartWallet> = (adapter_schema_SmartWallet.check(adapter_codec.makeFilter((held) => validSmartWallet(held))) as unknown as adapter_codec.Codec<T.ValidSmartWallet>);
@@ -224,9 +237,9 @@ const adapter_schema_Event: adapter_codec.Codec<T.Event> = adapter_codec.Union([
  * take one (whole numbers held exactly, sets that hold nothing twice), to decode, encode or generate. A state also
  * satisfies every `always` rule, which only `decodeState` checks.
  */
-export const Schemas = { SwarmPhase: adapter_schema_SwarmPhase, SwarmDirection: adapter_schema_SwarmDirection, SmartWallet: adapter_schema_SmartWallet, LiquidityGate: adapter_schema_LiquidityGate, SwarmFormation: adapter_schema_SwarmFormation, ValidSmartWallet: adapter_schema_ValidSmartWallet, ValidLiquidityGate: adapter_schema_ValidLiquidityGate, Event: adapter_schema_Event };
-export const StandardSchemas = { SwarmPhase: adapter_codec.toStandardSchemaV1(adapter_schema_SwarmPhase), SwarmDirection: adapter_codec.toStandardSchemaV1(adapter_schema_SwarmDirection), SmartWallet: adapter_codec.toStandardSchemaV1(adapter_schema_SmartWallet), LiquidityGate: adapter_codec.toStandardSchemaV1(adapter_schema_LiquidityGate), SwarmFormation: adapter_codec.toStandardSchemaV1(adapter_schema_SwarmFormation), ValidSmartWallet: adapter_codec.toStandardSchemaV1(adapter_schema_ValidSmartWallet), ValidLiquidityGate: adapter_codec.toStandardSchemaV1(adapter_schema_ValidLiquidityGate), Event: adapter_codec.toStandardSchemaV1(adapter_schema_Event) } as const;
-export const StandardJsonSchemas = { SwarmPhase: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SwarmPhase), SwarmDirection: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SwarmDirection), SmartWallet: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SmartWallet), LiquidityGate: adapter_codec.toStandardJSONSchemaV1(adapter_schema_LiquidityGate), SwarmFormation: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SwarmFormation), ValidSmartWallet: adapter_codec.toStandardJSONSchemaV1(adapter_schema_ValidSmartWallet), ValidLiquidityGate: adapter_codec.toStandardJSONSchemaV1(adapter_schema_ValidLiquidityGate), Event: adapter_codec.toStandardJSONSchemaV1(adapter_schema_Event) } as const;
+export const Schemas = { SwarmPhase: adapter_schema_SwarmPhase, SwarmDirection: adapter_schema_SwarmDirection, EpistemicVerdict: adapter_schema_EpistemicVerdict, SmartWallet: adapter_schema_SmartWallet, LiquidityGate: adapter_schema_LiquidityGate, SwarmFormation: adapter_schema_SwarmFormation, ValidSmartWallet: adapter_schema_ValidSmartWallet, ValidLiquidityGate: adapter_schema_ValidLiquidityGate, Event: adapter_schema_Event };
+export const StandardSchemas = { SwarmPhase: adapter_codec.toStandardSchemaV1(adapter_schema_SwarmPhase), SwarmDirection: adapter_codec.toStandardSchemaV1(adapter_schema_SwarmDirection), EpistemicVerdict: adapter_codec.toStandardSchemaV1(adapter_schema_EpistemicVerdict), SmartWallet: adapter_codec.toStandardSchemaV1(adapter_schema_SmartWallet), LiquidityGate: adapter_codec.toStandardSchemaV1(adapter_schema_LiquidityGate), SwarmFormation: adapter_codec.toStandardSchemaV1(adapter_schema_SwarmFormation), ValidSmartWallet: adapter_codec.toStandardSchemaV1(adapter_schema_ValidSmartWallet), ValidLiquidityGate: adapter_codec.toStandardSchemaV1(adapter_schema_ValidLiquidityGate), Event: adapter_codec.toStandardSchemaV1(adapter_schema_Event) } as const;
+export const StandardJsonSchemas = { SwarmPhase: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SwarmPhase), SwarmDirection: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SwarmDirection), EpistemicVerdict: adapter_codec.toStandardJSONSchemaV1(adapter_schema_EpistemicVerdict), SmartWallet: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SmartWallet), LiquidityGate: adapter_codec.toStandardJSONSchemaV1(adapter_schema_LiquidityGate), SwarmFormation: adapter_codec.toStandardJSONSchemaV1(adapter_schema_SwarmFormation), ValidSmartWallet: adapter_codec.toStandardJSONSchemaV1(adapter_schema_ValidSmartWallet), ValidLiquidityGate: adapter_codec.toStandardJSONSchemaV1(adapter_schema_ValidLiquidityGate), Event: adapter_codec.toStandardJSONSchemaV1(adapter_schema_Event) } as const;
 
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";

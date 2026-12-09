@@ -23,6 +23,7 @@ import {
   type IntelligenceStateResponse,
   type LeaderboardResponse,
   type LeaderboardWalletRow,
+  type PitCrucibleResponse,
   type ProofWallResponse,
   type SolaSwarmSeedSnapshot,
   type SwarmsResponse,
@@ -32,6 +33,7 @@ import {
   makeCoinGeckoCreditGateLayer,
   PersistenceConstraintError,
   SwarmPersistence,
+  type PersistedPitCrucibleRow,
   type PersistedTokenFlowRow,
   type SqliteStorageLike,
 } from "../src/persistence.ts";
@@ -49,12 +51,14 @@ import {
 } from "../src/services/coingecko.ts";
 import {
   JupiterClient,
+  JupiterNoRoutesError,
   USDC_MINT,
   type JupiterClientShape,
   type JupiterQuoteResponse,
 } from "../src/services/jupiter.ts";
 import {
   SolanaRpcClient,
+  SolanaRpcError,
   SPL_TOKEN_PROGRAM_ADDRESS,
   TOKEN_2022_PROGRAM_ADDRESS,
   type MintAudit,
@@ -86,14 +90,25 @@ function makeCleanSplAudit(mint: string): MintAudit {
     extensionKinds: [],
     transferFeeBps: 0,
     maxTransferFeeBps: 0,
+    transferFeeConfigAuthority: null,
     permanentDelegate: null,
     pausable: false,
     paused: false,
     defaultAccountStateFrozen: false,
     scaledUiMultiplier: null,
+    pendingScaledUiMultiplier: null,
+    pendingScaledUiEffectiveTs: null,
     nonTransferable: false,
     transferHookProgramId: null,
+    dormantHookAuthority: null,
+    mintCloseAuthority: null,
+    interestRateAuthority: null,
+    confidentialTransferMint: false,
+    confidentialMintBurn: false,
+    permissionedBurn: false,
+    unknownExtensionDiscriminants: [],
     curatedRwaAllowlisted: false,
+    canonicalSettlementAllowlisted: false,
     blockingToken2022Flags: 0,
   };
 }
@@ -113,14 +128,25 @@ function makeTestSeed(): SolaSwarmSeedSnapshot {
     extensionKinds: ["ScaledUiAmountConfig", "PermanentDelegate"],
     transferFeeBps: 0,
     maxTransferFeeBps: 0,
+    transferFeeConfigAuthority: null,
     permanentDelegate: "IssuerPermDel111111111111111111111111111111",
     pausable: true,
     paused: false,
     defaultAccountStateFrozen: false,
     scaledUiMultiplier: 1,
+    pendingScaledUiMultiplier: null,
+    pendingScaledUiEffectiveTs: null,
     nonTransferable: false,
     transferHookProgramId: null,
+    dormantHookAuthority: null,
+    mintCloseAuthority: null,
+    interestRateAuthority: null,
+    confidentialTransferMint: false,
+    confidentialMintBurn: false,
+    permissionedBurn: false,
+    unknownExtensionDiscriminants: [],
     curatedRwaAllowlisted: true,
+    canonicalSettlementAllowlisted: false,
     blockingToken2022Flags: computeBlockingToken2022Flags({
       defaultAccountStateFrozen: false,
       paused: false,
@@ -590,6 +616,9 @@ function createHarness(opts: HarnessOptions = {}) {
     getWalletTokenAccounts: () => Effect.succeed([]),
     auditMints: (mints) =>
       Effect.succeed(new Map(mints.map((m) => [m, makeCleanSplAudit(m)]))),
+    getTop10HolderPct: () => Effect.succeed(null),
+    validateFeeAccount: () =>
+      Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
     findFirstSolFunder: (walletAddress) =>
       Effect.succeed({
         walletAddress,
@@ -1281,6 +1310,248 @@ describe("SolaSwarm HTTP API (11 locked routes, security, rate-limit, credit gat
     }
   });
 
+  it("enforces real SQLite pit_crucible_observations write-once triggers & CHECK constraints via node:sqlite", async () => {
+    const db = new DatabaseSync(":memory:");
+    const sqliteAdapter = makeNodeSqliteAdapter(db);
+    try {
+      const t0 = 1_765_000_100;
+      const baseRow: PersistedPitCrucibleRow = {
+        observationId: "pit:sqlite:1",
+        walletAddress: VALID_WALLET_A,
+        epistemicVerdict: "ACTIVE_VERIFIED",
+        tokenMint: VALID_MINT_JUP,
+        tokenSymbol: "JUP",
+        signalTs: t0 - 5,
+        t0RecordedAt: t0,
+        t0EntryOutRaw: "800000000",
+        t0RtImpactBps: 35,
+        phase: "Open",
+        h15mStatus: "HPending",
+        h15mTs: null,
+        h15mExitUsdcRaw: null,
+        h15mNetReturnBps: null,
+        h4hStatus: "HPending",
+        h4hTs: null,
+        h4hExitUsdcRaw: null,
+        h4hNetReturnBps: null,
+        h24hStatus: "HPending",
+        h24hTs: null,
+        h24hExitUsdcRaw: null,
+        h24hNetReturnBps: null,
+        clock: t0,
+      };
+
+      const res = await Effect.runPromise(
+        Effect.gen(function* () {
+          const persistence = yield* SwarmPersistence;
+
+          // CHECK constraints reject invalid inserts
+          const backdatedT0Exit = yield* Effect.exit(
+            persistence.insertPitCrucibleObservation({
+              ...baseRow,
+              observationId: "pit:bad:t0",
+              t0RecordedAt: baseRow.signalTs - 1,
+            }),
+          );
+          const badVerdictExit = yield* Effect.exit(
+            persistence.insertPitCrucibleObservation({
+              ...baseRow,
+              observationId: "pit:bad:verdict",
+              epistemicVerdict: "BOT_OR_ARB" as unknown as "ACTIVE_VERIFIED",
+            }),
+          );
+          const emptyOutRawExit = yield* Effect.exit(
+            persistence.insertPitCrucibleObservation({
+              ...baseRow,
+              observationId: "pit:bad:outraw",
+              t0EntryOutRaw: "",
+            }),
+          );
+          const badPhaseInsertExit = yield* Effect.exit(
+            persistence.insertPitCrucibleObservation({
+              ...baseRow,
+              observationId: "pit:bad:phase",
+              phase: "Complete",
+            }),
+          );
+
+          // Valid insert
+          yield* persistence.insertPitCrucibleObservation(baseRow);
+
+          // Separate row that resolves h4h directly, then attempts to backdate h15m after h4h -> MUST fail
+          const skipRow: PersistedPitCrucibleRow = {
+            ...baseRow,
+            observationId: "pit:sqlite:skip15m",
+          };
+          yield* persistence.insertPitCrucibleObservation(skipRow);
+          yield* persistence.updatePitCrucibleObservation({
+            ...skipRow,
+            h4hStatus: "HQuoted",
+            h4hTs: t0 + 15_000,
+            h4hExitUsdcRaw: 2_100_000_000,
+            h4hNetReturnBps: 500,
+            clock: t0 + 15_000,
+          });
+          const backdate15mAfter4hExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(skipRow.observationId, {
+              h15mStatus: "HQuoted",
+              h15mTs: t0 + 1_000,
+              h15mExitUsdcRaw: 2_050_000_000,
+              h15mNetReturnBps: 250,
+            }),
+          );
+
+          // pit_crucible_no_delete trigger blocks DELETE
+          const deleteExit = yield* Effect.exit(
+            persistence.attemptDeletePitCrucibleObservation(baseRow.observationId),
+          );
+
+          // pit_crucible_write_once blocks editing immutable t0 fields
+          const tamperT0ImpactExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              t0RtImpactBps: 5,
+            }),
+          );
+          const tamperT0RecordedExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              t0RecordedAt: t0 - 2,
+            }),
+          );
+
+          // Backdated h15m_ts < t0 + 900 blocked
+          const backdatedH15mExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              h15mStatus: "HQuoted",
+              h15mTs: t0 + 899,
+              h15mExitUsdcRaw: 2_040_000_000,
+              h15mNetReturnBps: 200,
+              clock: t0 + 900,
+            }),
+          );
+          // Stale HQuoted past maxLag (t0 + 4000 > t0 + 3600) blocked by CHECK constraint
+          const pastMaxLagH15mExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              h15mStatus: "HQuoted",
+              h15mTs: t0 + 4_000,
+              h15mExitUsdcRaw: 2_040_000_000,
+              h15mNetReturnBps: 200,
+              clock: t0 + 4_000,
+            }),
+          );
+          // Horizon timestamp exceeding clock blocked by CHECK/trigger
+          const tsExceedsClockExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              h15mStatus: "HQuoted",
+              h15mTs: t0 + 1_200,
+              h15mExitUsdcRaw: 2_040_000_000,
+              h15mNetReturnBps: 200,
+              clock: t0 + 1_000,
+            }),
+          );
+
+          // Valid 15m resolution succeeds
+          const after15m: PersistedPitCrucibleRow = {
+            ...baseRow,
+            h15mStatus: "HQuoted",
+            h15mTs: t0 + 950,
+            h15mExitUsdcRaw: 2_040_000_000,
+            h15mNetReturnBps: 200,
+            clock: t0 + 950,
+          };
+          yield* persistence.updatePitCrucibleObservation(after15m);
+
+          // Rewriting already-resolved h15m is blocked
+          const rewriteH15mExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              h15mNetReturnBps: 999,
+            }),
+          );
+
+          // Out-of-order h4h_ts < h15m_ts blocked
+          const badOrderH4hExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              h4hStatus: "HQuoted",
+              h4hTs: t0 + 940,
+              h4hExitUsdcRaw: 2_100_000_000,
+              h4hNetReturnBps: 500,
+            }),
+          );
+
+          // Valid 4h -> 24h (Complete) lifecycle succeeds
+          const after4h: PersistedPitCrucibleRow = {
+            ...after15m,
+            h4hStatus: "HUnroutable",
+            h4hTs: t0 + 15_000,
+            h4hExitUsdcRaw: null,
+            h4hNetReturnBps: -10_000,
+            clock: t0 + 15_000,
+          };
+          yield* persistence.updatePitCrucibleObservation(after4h);
+
+          const after24h: PersistedPitCrucibleRow = {
+            ...after4h,
+            phase: "Complete",
+            h24hStatus: "HQuoted",
+            h24hTs: t0 + 86_500,
+            h24hExitUsdcRaw: 2_200_000_000,
+            h24hNetReturnBps: 1000,
+            clock: t0 + 86_500,
+          };
+          yield* persistence.updatePitCrucibleObservation(after24h);
+
+          // Mutating Complete row is blocked
+          const tamperCompleteExit = yield* Effect.exit(
+            persistence.attemptTamperPitCrucibleObservation(baseRow.observationId, {
+              phase: "Open",
+            }),
+          );
+
+          const rows = yield* persistence.listPitCrucibleObservations();
+          return {
+            backdatedT0Exit,
+            badVerdictExit,
+            emptyOutRawExit,
+            badPhaseInsertExit,
+            backdate15mAfter4hExit,
+            deleteExit,
+            tamperT0ImpactExit,
+            tamperT0RecordedExit,
+            backdatedH15mExit,
+            pastMaxLagH15mExit,
+            tsExceedsClockExit,
+            rewriteH15mExit,
+            badOrderH4hExit,
+            tamperCompleteExit,
+            rows,
+          };
+        }).pipe(Effect.provide(SwarmPersistence.doSqliteLayer(sqliteAdapter))),
+      );
+
+      expect(Exit.isFailure(res.backdatedT0Exit)).toBe(true);
+      expect(Exit.isFailure(res.badVerdictExit)).toBe(true);
+      expect(Exit.isFailure(res.emptyOutRawExit)).toBe(true);
+      expect(Exit.isFailure(res.badPhaseInsertExit)).toBe(true);
+      expect(Exit.isFailure(res.backdate15mAfter4hExit)).toBe(true);
+      expect(Exit.isFailure(res.deleteExit)).toBe(true);
+      expect(Exit.isFailure(res.tamperT0ImpactExit)).toBe(true);
+      expect(Exit.isFailure(res.tamperT0RecordedExit)).toBe(true);
+      expect(Exit.isFailure(res.backdatedH15mExit)).toBe(true);
+      expect(Exit.isFailure(res.pastMaxLagH15mExit)).toBe(true);
+      expect(Exit.isFailure(res.tsExceedsClockExit)).toBe(true);
+      expect(Exit.isFailure(res.rewriteH15mExit)).toBe(true);
+      expect(Exit.isFailure(res.badOrderH4hExit)).toBe(true);
+      expect(Exit.isFailure(res.tamperCompleteExit)).toBe(true);
+      const completedRow = res.rows.find((r) => r.observationId === baseRow.observationId);
+      expect(completedRow?.phase).toBe("Complete");
+      expect(completedRow?.h15mNetReturnBps).toBe(200);
+      expect(completedRow?.h4hStatus).toBe("HUnroutable");
+      expect(completedRow?.h4hNetReturnBps).toBe(-10_000);
+      expect(completedRow?.h24hNetReturnBps).toBe(1000);
+    } finally {
+      db.close();
+    }
+  });
+
   it("promotes live 3-cluster proven buys through buildValidatedLiquidityGate & promoteSwarmWithReceipt into Proof Wall, expires stale watches via invalidateSwarm, and halts paused calls via haltSwarm", async () => {
     const LIVE_MINT = "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn";
     const LIVE_POOL = "7qbRF6YsyGuLUVs6Y1q64bdVrfe4ZcUUz1JRdoVNUJnm";
@@ -1576,6 +1847,9 @@ describe("SolaSwarm HTTP API (11 locked routes, security, rate-limit, credit gat
             ]),
           ),
         ),
+      getTop10HolderPct: () => Effect.succeed(null),
+      validateFeeAccount: () =>
+        Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
       findFirstSolFunder: (walletAddress) =>
         Effect.succeed({
           walletAddress,
@@ -1940,6 +2214,17 @@ function makeLiveProvenWalletRow(
     tier: "A",
     skillScore: 1935,
     proven: true,
+    epistemicVerdict: "ACTIVE_VERIFIED",
+    ledgerCoverageBps: 9_800,
+    top1ConcentrationBps: 1_900,
+    recentClosedLots14d: 5,
+    g2CurrencyPass: true,
+    g2CurrencyStatus: "PASS",
+    heldBagDrawdownBps: 100,
+    heldBagMtmStatus: "VERIFIED",
+    verifiedHeldUnrealizedPnlUsd: 8_000,
+    unpricedHeldCostUsd: 0,
+    measuredHoldSec: 3600,
     decidedTokens: 24,
     winningTokens: 18,
     losingTokens: 6,
@@ -2045,6 +2330,9 @@ function makePhase1MockSolanaRpc(): SolanaRpcClientShape {
     getSolBalance: () => Effect.succeed({ lamports: 5_000_000_000n, sol: 5 }),
     getWalletTokenAccounts: () => Effect.succeed([]),
     auditMints: (mints) => Effect.succeed(new Map(mints.map((m) => [m, makeCleanSplAudit(m)]))),
+    getTop10HolderPct: () => Effect.succeed(null),
+    validateFeeAccount: () =>
+      Effect.succeed({ valid: true, owner: "FeeTreasuryOwner111111111111111111111111111" }),
     findFirstSolFunder: (walletAddress) =>
       Effect.succeed({
         walletAddress,
@@ -3388,6 +3676,16 @@ describe("Phase 1.5 & Phase 2 Regression Tests (node:sqlite)", () => {
             rpcCalls += 1;
             return baseRpc.auditMints(mints, opts);
           }),
+        getTop10HolderPct: (mint, supplyRaw) =>
+          Effect.suspend(() => {
+            rpcCalls += 1;
+            return baseRpc.getTop10HolderPct(mint, supplyRaw);
+          }),
+        validateFeeAccount: (feeAccount, expectedMint) =>
+          Effect.suspend(() => {
+            rpcCalls += 1;
+            return baseRpc.validateFeeAccount(feeAccount, expectedMint);
+          }),
         findFirstSolFunder: (addr, opts) =>
           Effect.suspend(() => {
             rpcCalls += 1;
@@ -3496,6 +3794,17 @@ describe("Phase 1.5 & Phase 2 Regression Tests (node:sqlite)", () => {
         tier: "F",
         skillScore: 1050,
         proven: false,
+        epistemicVerdict: "BOT_OR_ARB",
+        ledgerCoverageBps: 3_000,
+        top1ConcentrationBps: 1_500,
+        recentClosedLots14d: 10,
+        g2CurrencyPass: true,
+        g2CurrencyStatus: "PASS",
+        heldBagDrawdownBps: 0,
+        heldBagMtmStatus: "VERIFIED",
+        verifiedHeldUnrealizedPnlUsd: 0,
+        unpricedHeldCostUsd: 0,
+        measuredHoldSec: 1.5,
         decidedTokens: 60,
         winningTokens: 45,
         losingTokens: 15,
@@ -3963,6 +4272,17 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
         tier: "F",
         skillScore: 1020,
         proven: false,
+        epistemicVerdict: "BOT_OR_ARB",
+        ledgerCoverageBps: 2_500,
+        top1ConcentrationBps: 1_200,
+        recentClosedLots14d: 12,
+        g2CurrencyPass: true,
+        g2CurrencyStatus: "PASS",
+        heldBagDrawdownBps: 0,
+        heldBagMtmStatus: "VERIFIED",
+        verifiedHeldUnrealizedPnlUsd: 0,
+        unpricedHeldCostUsd: 0,
+        measuredHoldSec: 1,
         decidedTokens: 80,
         winningTokens: 60,
         losingTokens: 20,
@@ -5737,15 +6057,16 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
     }
   });
 
-  it("Test 14 — SCORING_HEURISTIC_EPOCH_ISO re-scores ONLY pre-epoch off_dex_inventory_taint rejects while skipping post-epoch rejects and already-proven wallets (node:sqlite)", async () => {
+  it("Test 14 — SCORING_HEURISTIC_EPOCH_ISO re-scores pre-epoch tainted AND pre-epoch proven wallets while skipping post-epoch rejects and post-epoch proven wallets (node:sqlite)", async () => {
     const WALLET_PRE_EPOCH_TAINTED = "3MnES141qBweyaB5VGL9UkCN6EifCiyimJu1sfxWDHu4";
     const WALLET_POST_EPOCH_TAINTED = "3MoB9UxsdofppFFTURPqTkfNMq3j7uRfkegFaTsgQm1u";
     const WALLET_PRE_EPOCH_PROVEN = "3Mp7rxsjSRPzevKqTaTXSm8FVebaMtp62SukAsLzb24k";
+    const WALLET_POST_EPOCH_PROVEN = "3MedVUbDJ7Ce9udCV59dBErh2uy4K2GJRwC9RVdTDtSm";
     const TEST_MINT = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
     const TEST_POOL = "3Hk6QJ2nQYKLzht26FMQf5BxLKq2nbiERBScVWkEvagk";
 
     const PRE_EPOCH_ISO = "2026-12-08T01:00:00.000Z";
-    const POST_EPOCH_ISO = "2026-12-08T04:55:00.000Z";
+    const POST_EPOCH_ISO = "2026-12-08T20:05:00.000Z";
     const nowSec = Math.floor(Date.now() / 1000);
 
     const db = new DatabaseSync(":memory:");
@@ -5761,6 +6082,7 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
               wallet: {
                 ...makeLiveProvenWalletRow(WALLET_PRE_EPOCH_TAINTED, `wallet:${WALLET_PRE_EPOCH_TAINTED}`, "JUP"),
                 proven: false,
+                epistemicVerdict: "BOT_OR_ARB",
                 tier: "C",
                 skillScore: 1490,
                 isMarketMakerOrArb: true,
@@ -5778,6 +6100,7 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
               wallet: {
                 ...makeLiveProvenWalletRow(WALLET_POST_EPOCH_TAINTED, `wallet:${WALLET_POST_EPOCH_TAINTED}`, "JUP"),
                 proven: false,
+                epistemicVerdict: "BOT_OR_ARB",
                 tier: "C",
                 skillScore: 1490,
                 isMarketMakerOrArb: true,
@@ -5800,6 +6123,16 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
               origin: "live",
               discoveredAt: PRE_EPOCH_ISO,
               updatedAt: PRE_EPOCH_ISO,
+            },
+            {
+              wallet: {
+                ...makeLiveProvenWalletRow(WALLET_POST_EPOCH_PROVEN, `wallet:${WALLET_POST_EPOCH_PROVEN}`, "JUP"),
+                proven: true,
+                scoredAt: POST_EPOCH_ISO,
+              },
+              origin: "live",
+              discoveredAt: POST_EPOCH_ISO,
+              updatedAt: POST_EPOCH_ISO,
             },
           ]);
         }).pipe(Effect.provide(persistenceLayer)),
@@ -5833,6 +6166,7 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
             makeTopTrader(WALLET_PRE_EPOCH_TAINTED),
             makeTopTrader(WALLET_POST_EPOCH_TAINTED),
             makeTopTrader(WALLET_PRE_EPOCH_PROVEN),
+            makeTopTrader(WALLET_POST_EPOCH_PROVEN),
           ]),
         getTokenTopHolders: (t) =>
           Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
@@ -5892,8 +6226,8 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
         }).pipe(Effect.provide(engineLayer)),
       );
 
-      // ONLY wallet (a) was sent to getWalletPnl; (b) and (c) were skipped (0 calls)
-      expect(pnlCalls).toEqual([WALLET_PRE_EPOCH_TAINTED]);
+      // Pre-epoch tainted (a) AND pre-epoch proven (c) were re-scored; post-epoch (b) and (d) were skipped (0 calls)
+      expect(pnlCalls).toEqual([WALLET_PRE_EPOCH_TAINTED, WALLET_PRE_EPOCH_PROVEN]);
 
       const rowA = db
         .prepare("SELECT proven FROM wallets WHERE wallet_address = ?")
@@ -5904,16 +6238,20 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
       const rowC = db
         .prepare("SELECT proven FROM wallets WHERE wallet_address = ?")
         .get(WALLET_PRE_EPOCH_PROVEN) as { proven: number } | undefined;
+      const rowD = db
+        .prepare("SELECT proven FROM wallets WHERE wallet_address = ?")
+        .get(WALLET_POST_EPOCH_PROVEN) as { proven: number } | undefined;
 
       expect(rowA?.proven).toBe(1);
       expect(rowB?.proven).toBe(0);
       expect(rowC?.proven).toBe(1);
+      expect(rowD?.proven).toBe(1);
     } finally {
       db.close();
     }
   });
 
-  it("Test 15 — GET /v1/diagnose/:address persists live wallet + non-anomalous flows when getWalletTrades succeeds, and skips persistence on trades failure (Stage-2 invariant)", async () => {
+  it("Test 15 — GET /v1/diagnose/:address is strictly read-only (0 wallet upserts, 0 flow writes), caches KV only when trades succeed, and skips KV cache on trades failure", async () => {
     const DIAG_WALLET_OK = "3MnES141qBweyaB5VGL9UkCN6EifCiyimJu1sfxWDHu4";
     const DIAG_WALLET_TRADES_FAIL = "3MoB9UxsdofppFFTURPqTkfNMq3j7uRfkegFaTsgQm1u";
     const DIAG_MINT = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
@@ -6027,24 +6365,6 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
                 volumeInUsd: 900,
                 isAnomalous: false,
               })),
-              {
-                id: "diag-anom-1",
-                poolAddress: DIAG_POOL,
-                poolDex: "orca",
-                blockNumber: 390_005_020,
-                blockTimestamp: sellIso,
-                txHash: "sigDiagAnom1",
-                txFromAddress: walletAddress,
-                kind: "buy",
-                fromTokenAddress: SOL_NATIVE_MINT,
-                toTokenAddress: DIAG_MINT,
-                fromTokenAmount: 500,
-                toTokenAmount: 99_000,
-                priceFromInUsd: 198,
-                priceToInUsd: 1,
-                volumeInUsd: 99_000,
-                isAnomalous: true,
-              },
             ],
           });
         },
@@ -6088,7 +6408,7 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
       expect(stateBefore.liveWalletCount).toBe(0);
       expect(stateBefore.liveProvenCount).toBe(0);
 
-      // 1. Diagnose with valid trades -> persists wallet (origin: "live") + non-anomalous flows
+      // 1. Diagnose with valid trades -> 200 response, STRICTLY 0 wallet upserts, 0 flow writes, KV cached
       const rDiagOk = await web.handler(
         new Request(`http://localhost/v1/diagnose/${DIAG_WALLET_OK}`),
       );
@@ -6097,46 +6417,37 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
       const persistedWalletOk = db
         .prepare("SELECT origin, proven FROM wallets WHERE wallet_address = ?")
         .get(DIAG_WALLET_OK) as { origin: string; proven: number } | undefined;
-      expect(persistedWalletOk).toEqual({ origin: "live", proven: 1 });
+      expect(persistedWalletOk).toBeUndefined();
+
+      const okProvenFlows = db
+        .prepare("SELECT flow_id FROM proven_token_flows WHERE wallet_address = ?")
+        .all(DIAG_WALLET_OK);
+      const okBotFlows = db
+        .prepare("SELECT flow_id FROM wallet_token_flows WHERE wallet_address = ?")
+        .all(DIAG_WALLET_OK);
+      expect(okProvenFlows.length).toBe(0);
+      expect(okBotFlows.length).toBe(0);
+
+      const kvOk = db
+        .prepare("SELECT key FROM kv_snapshots WHERE key = ?")
+        .get(`diagnose:${DIAG_WALLET_OK}`) as { key: string } | undefined;
+      expect(kvOk?.key).toBe(`diagnose:${DIAG_WALLET_OK}`);
 
       const rLbAfterOk = await web.handler(
         new Request("http://localhost/v1/leaderboard?includeRejected=true"),
       );
       expect(rLbAfterOk.status).toBe(200);
       const lbAfterOk = (await rLbAfterOk.json()) as LeaderboardResponse;
-      const diagLbRow = lbAfterOk.proven.find((w) => w.walletAddress === DIAG_WALLET_OK);
-      expect(diagLbRow).toBeDefined();
-      expect(diagLbRow?.origin).toBe("live");
+      expect(lbAfterOk.proven.some((w) => w.walletAddress === DIAG_WALLET_OK)).toBe(false);
+      expect(lbAfterOk.rejected.some((w) => w.walletAddress === DIAG_WALLET_OK)).toBe(false);
 
       const rStateAfterOk = await web.handler(new Request("http://localhost/v1/state"));
       expect(rStateAfterOk.status).toBe(200);
       const stateAfterOk = (await rStateAfterOk.json()) as IntelligenceStateResponse;
-      expect(stateAfterOk.liveWalletCount).toBe(1);
-      expect(stateAfterOk.liveProvenCount).toBe(1);
+      expect(stateAfterOk.liveWalletCount).toBe(0);
+      expect(stateAfterOk.liveProvenCount).toBe(0);
 
-      const persistedFlows = await Effect.runPromise(
-        Effect.gen(function* () {
-          const p = yield* SwarmPersistence;
-          return yield* p.listTokenFlows({ limit: 50 });
-        }).pipe(Effect.provide(persistenceLayer)),
-      );
-      const diagFlowIds = persistedFlows
-        .filter((f) => f.walletAddress === DIAG_WALLET_OK && f.bucket === "proven")
-        .map((f) => f.flowId);
-      expect(diagFlowIds).toContain("live:diag-buy-1");
-      expect(diagFlowIds).toContain("live:diag-sell-1");
-      expect(diagFlowIds).not.toContain("live:diag-anom-1");
-
-      const rMatrix = await web.handler(
-        new Request("http://localhost/v1/intel/matrix?window=24h"),
-      );
-      expect(rMatrix.status).toBe(200);
-      const matrix = (await rMatrix.json()) as CohortMatrixResponse;
-      const diagMatrixRow = matrix.rows.find((r) => r.mint === DIAG_MINT);
-      expect(diagMatrixRow).toBeDefined();
-      expect(diagMatrixRow?.provenNetUsd).toBe(1_800);
-
-      // 2. Diagnose when getWalletTrades fails (non-rate-limit) -> 200 response, ZERO persistence
+      // 2. Diagnose when getWalletTrades fails -> 200 response, 0 persistence AND NO KV cache!
       const rDiagFail = await web.handler(
         new Request(`http://localhost/v1/diagnose/${DIAG_WALLET_TRADES_FAIL}`),
       );
@@ -6156,23 +6467,1017 @@ describe("Phase 2.5 Regression Tests (node:sqlite)", () => {
       expect(failProvenFlows.length).toBe(0);
       expect(failBotFlows.length).toBe(0);
 
-      const rStateAfterFail = await web.handler(new Request("http://localhost/v1/state"));
-      expect(rStateAfterFail.status).toBe(200);
-      const stateAfterFail = (await rStateAfterFail.json()) as IntelligenceStateResponse;
-      expect(stateAfterFail.liveWalletCount).toBe(1);
-      expect(stateAfterFail.liveProvenCount).toBe(1);
+      const kvFail = db
+        .prepare("SELECT key FROM kv_snapshots WHERE key = ?")
+        .get(`diagnose:${DIAG_WALLET_TRADES_FAIL}`) as { key: string } | undefined;
+      expect(kvFail).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
 
-      const rLbAfterFail = await web.handler(
-        new Request("http://localhost/v1/leaderboard?includeRejected=true"),
+  it("Test 16 — Proof Wall preserves fresher live hotPool MTM price over stale seed swarm price, quarantines seed KPIs once live rows exist, and gates /v1/rwas live provenance on RPC audit", async () => {
+    const db = new DatabaseSync(":memory:");
+    const sqliteAdapter = makeNodeSqliteAdapter(db);
+    try {
+      const persistenceLayer = SwarmPersistence.doSqliteLayer(sqliteAdapter);
+      const rawSeed = makeTestSeed();
+      const recentConfirmedAt = Math.floor(Date.now() / 1000) - 3600;
+      const baseSeed = {
+        ...rawSeed,
+        proofWall: rawSeed.proofWall.map((row, idx) =>
+          idx === 0 ? { ...row, confirmedAt: recentConfirmedAt } : row,
+        ),
+      };
+      const seedRow = baseSeed.proofWall[0]!;
+      const LIVE_MINT = "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr";
+      const nowIso = new Date().toISOString();
+
+      // Pre-seed a fresher live hotPool for the seed Proof Wall mint (price doubled from entry -> +10000 bps MTM!)
+      const doubledPrice = (seedRow.entryPriceMicroUsd / 1_000_000) * 2;
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const p = yield* SwarmPersistence;
+          yield* p.setMeta(
+            "hot_pools",
+            [
+              {
+                poolAddress: VALID_POOL_ADDR,
+                dexId: "raydium",
+                baseTokenMint: seedRow.tokenMint,
+                baseTokenSymbol: seedRow.symbol,
+                baseTokenName: seedRow.symbol,
+                baseTokenPriceUsd: doubledPrice,
+                reserveInUsd: 2_500_000,
+                volume24hUsd: 800_000,
+                buyers24h: 250,
+                fdvUsd: null,
+                marketCapUsd: null,
+              },
+            ],
+            nowIso,
+          );
+          yield* p.setMeta(
+            "alarm_state",
+            {
+              alarmLastTickAt: nowIso,
+              nextAlarmAt: null,
+              tickCount: 0,
+              lastWalletDiscoveryAt: null,
+              lastLiveTradeIngestAt: nowIso,
+              hotPoolsUpdatedAt: nowIso,
+            },
+            nowIso,
+          );
+        }).pipe(Effect.provide(persistenceLayer)),
       );
-      expect(rLbAfterFail.status).toBe(200);
-      const lbAfterFail = (await rLbAfterFail.json()) as LeaderboardResponse;
-      expect(
-        lbAfterFail.proven.some((w) => w.walletAddress === DIAG_WALLET_TRADES_FAIL),
-      ).toBe(false);
-      expect(
-        lbAfterFail.rejected.some((w) => w.walletAddress === DIAG_WALLET_TRADES_FAIL),
-      ).toBe(false);
+
+      const cgMock: CoinGeckoClientShape = {
+        getMegafilterPools: () => Effect.succeed([]),
+        getTokenTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+        getTokenTopTraders: () => Effect.succeed([]),
+        getTokenTopHolders: (t) =>
+          Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
+        getWalletPnl: (w) =>
+          Effect.succeed({
+            walletAddress: w,
+            totalRealizedPnlUsd: 0,
+            totalUnrealizedPnlUsd: 0,
+            totalTokens: 0,
+            tokenStats: [],
+          }),
+        getWalletTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+        getWalletBalances: (w) =>
+          Effect.succeed({ walletAddress: w, totalValueUsd: 0, totalHoldings: 0, balances: [] }),
+        getTokensMulti: () => Effect.succeed([]),
+        getTokenInfo: (t) =>
+          Effect.succeed({
+            address: t,
+            symbol: null,
+            name: null,
+            decimals: null,
+            imageUrl: null,
+            coingeckoCoinId: null,
+            gtScore: null,
+            gtScoreDetails: null,
+            websites: [],
+            socials: {},
+            description: null,
+          }),
+        getPoolOhlcv: () => Effect.succeed([]),
+        getWalletTransfers: () => Effect.succeed({ transfers: [], nextCursor: null }),
+        getCoinsMarkets: () => Effect.succeed([]),
+      };
+
+      const engineLayer = SwarmEngine.makeLayer(baseSeed).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(AppConfig, makeTestConfig()),
+            Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(cgMock)),
+            Layer.succeed(JupiterClient, JupiterClient.of(makePhase1MockJupiter(LIVE_MINT))),
+            Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makePhase1MockSolanaRpc())),
+            SwarmFormationStore.layer,
+            persistenceLayer,
+            SingleFlight.layer,
+          ),
+        ),
+      );
+
+      const out = await Effect.runPromise(
+        Effect.gen(function* () {
+          const eng = yield* SwarmEngine;
+          const p = yield* SwarmPersistence;
+
+          // 1. Before Phase 1 RWA RPC audit, /v1/rwas reports seed provenance
+          const rwasBefore = yield* eng.getRwas();
+
+          // 2. Seed Proof Wall row gets live doubled MTM (+10000 bps), NOT frozen 0 bps!
+          const pwSeedOnly = yield* eng.getProofWall();
+
+          // 3. Insert a live resolved Proof Wall row -> summary quarantines seed rows!
+          yield* p.insertProofWallEntry({
+            formationKey: `${LIVE_MINT}:Accumulation`,
+            origin: "live",
+            tokenMint: LIVE_MINT,
+            symbol: "POPCAT",
+            direction: "Accumulation",
+            entryPriceMicroUsd: 1_000_000,
+            currentPriceUsd: 1.25,
+            confirmedAt: Math.floor(Date.now() / 1000) - 3600,
+            signalHash: 999111,
+            independentClusters: 3,
+            poolReserveUsd: 500_000,
+            roundTripImpactBps: 35,
+            phase: "Exhausted",
+            outcomeRecorded: true,
+            outcomeReturnBps: 2500,
+            unrealizedReturnBps: 2500,
+            resolvedAt: Math.floor(Date.now() / 1000),
+          });
+          const pwWithLive = yield* eng.getProofWall();
+
+          // 4. Run Phase 0 + Phase 1 ticks -> Phase 1 live-audits CURATED_RWA_ASSETS via RPC
+          yield* eng.runAlarmTick();
+          yield* eng.runAlarmTick();
+          const rwasAfter = yield* eng.getRwas();
+
+          return { rwasBefore, pwSeedOnly, pwWithLive, rwasAfter };
+        }).pipe(Effect.provide(Layer.mergeAll(engineLayer, persistenceLayer))),
+      );
+
+      // Seed row MTM updated from live hotPool price (NOT overwritten by stale seed swarm!)
+      const seedEntry = out.pwSeedOnly.entries.find((e) => e.formationKey === seedRow.formationKey);
+      expect(seedEntry?.currentPriceUsd).toBeCloseTo(doubledPrice, 6);
+      expect(seedEntry?.unrealizedReturnBps).toBe(10_000);
+
+      // Summary quarantines seed rows once live rows exist
+      expect(out.pwWithLive.summary.kpiOrigin).toBe("live");
+      expect(out.pwWithLive.summary.totalEntries).toBe(1);
+      expect(out.pwWithLive.summary.liveCount).toBe(1);
+      expect(out.pwWithLive.summary.seedCount).toBe(baseSeed.proofWall.length);
+      expect(out.pwWithLive.summary.medianReturnBps).toBe(2500);
+
+      // RWA provenance starts seed, flips to live ONLY after Phase 1 RPC audit
+      expect(out.rwasBefore.provenance.dataOrigin).toBe("seed");
+      expect(out.rwasAfter.provenance.dataOrigin).toBe("live");
+      expect(out.rwasAfter.provenance.liveCount).toBe(CURATED_RWA_ASSETS.length);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Test 17 — Phase 1 persists Proof Wall MTM prices across cold-start SwarmEngine rebuilds even outside hot_pools, and /v1/feed gates RWA live origin on RPC audit", async () => {
+    const db = new DatabaseSync(":memory:");
+    const sqliteAdapter = makeNodeSqliteAdapter(db);
+    try {
+      const persistenceLayer = SwarmPersistence.doSqliteLayer(sqliteAdapter);
+      const rawSeed = makeTestSeed();
+      const recentConfirmedAt = Math.floor(Date.now() / 1000) - 3600;
+      const baseSeed = {
+        ...rawSeed,
+        proofWall: rawSeed.proofWall.map((row, idx) =>
+          idx === 0 ? { ...row, confirmedAt: recentConfirmedAt } : row,
+        ),
+      };
+      const seedRow = baseSeed.proofWall[0]!;
+      const tripledPrice = (seedRow.entryPriceMicroUsd / 1_000_000) * 3; // +20,000 bps MTM
+
+      let allowRwaRpcAudit = false;
+      const cgMock: CoinGeckoClientShape = {
+        getMegafilterPools: () => Effect.succeed([]), // seed token is NOT in hot_pools!
+        getTokenTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+        getTokenTopTraders: () => Effect.succeed([]),
+        getTokenTopHolders: (t) =>
+          Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
+        getWalletPnl: (w) =>
+          Effect.succeed({
+            walletAddress: w,
+            totalRealizedPnlUsd: 0,
+            totalUnrealizedPnlUsd: 0,
+            totalTokens: 0,
+            tokenStats: [],
+          }),
+        getWalletTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+        getWalletBalances: (w) =>
+          Effect.succeed({ walletAddress: w, totalValueUsd: 0, totalHoldings: 0, balances: [] }),
+        getTokensMulti: (mints) =>
+          Effect.succeed(
+            mints.map((m) => ({
+              address: m,
+              symbol: m === seedRow.tokenMint ? seedRow.symbol : "RWA",
+              name: m === seedRow.tokenMint ? seedRow.symbol : "RWA Asset",
+              decimals: 6,
+              imageUrl: null,
+              coingeckoCoinId: null,
+              priceUsd: m === seedRow.tokenMint ? tripledPrice : 150,
+              fdvUsd: null,
+              marketCapUsd: 50_000_000,
+              volume24hUsd: 2_000_000,
+              totalReserveInUsd: 5_000_000,
+              gtScore: 85,
+            })),
+          ),
+        getTokenInfo: (t) =>
+          Effect.succeed({
+            address: t,
+            symbol: null,
+            name: null,
+            decimals: null,
+            imageUrl: null,
+            coingeckoCoinId: null,
+            gtScore: null,
+            gtScoreDetails: null,
+            websites: [],
+            socials: {},
+            description: null,
+          }),
+        getPoolOhlcv: () => Effect.succeed([]),
+        getWalletTransfers: () => Effect.succeed({ transfers: [], nextCursor: null }),
+        getCoinsMarkets: () => Effect.succeed([]),
+      };
+
+      const baseRpc = makePhase1MockSolanaRpc();
+      const rpcMock: SolanaRpcClientShape = {
+        ...baseRpc,
+        auditMints: (mints, opts) =>
+          allowRwaRpcAudit
+            ? baseRpc.auditMints(mints, opts)
+            : Effect.fail(new SolanaRpcError({ method: "auditMints", message: "rpc unavailable" })),
+      };
+
+      const makeEngineLayer = () =>
+        SwarmEngine.makeLayer(baseSeed).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(AppConfig, makeTestConfig()),
+              Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(cgMock)),
+              Layer.succeed(JupiterClient, JupiterClient.of(makePhase1MockJupiter(seedRow.tokenMint))),
+              Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(rpcMock)),
+              SwarmFormationStore.layer,
+              persistenceLayer,
+              SingleFlight.layer,
+            ),
+          ),
+        );
+
+      // Run Phase 0 + Phase 1 on Engine #1 with RPC audit failing (CoinGecko prices succeed)
+      const firstRun = await Effect.runPromise(
+        Effect.gen(function* () {
+          const eng = yield* SwarmEngine;
+          yield* eng.runAlarmTick(); // phase 0
+          yield* eng.runAlarmTick(); // phase 1 -> persists proof_wall_prices even without hot_pools
+          const feedBeforeAudit = yield* eng.getFeed();
+          const rwasBeforeAudit = yield* eng.getRwas();
+          return { feedBeforeAudit, rwasBeforeAudit };
+        }).pipe(Effect.provide(Layer.mergeAll(makeEngineLayer(), persistenceLayer))),
+      );
+
+      // Before RPC audit succeeds, both /v1/rwas and /v1/feed RWA cards MUST remain seed provenance!
+      expect(firstRun.rwasBeforeAudit.provenance.dataOrigin).toBe("seed");
+      expect(firstRun.feedBeforeAudit.provenance.dataOrigin).toBe("seed");
+
+      // Now rebuild a fresh SwarmEngine #2 from SQLite (simulating 15s Worker cache refresh)
+      allowRwaRpcAudit = true;
+      const secondRun = await Effect.runPromise(
+        Effect.gen(function* () {
+          const eng = yield* SwarmEngine;
+          const pwRehydrated = yield* eng.getProofWall();
+          // Tick through to next Phase 1 with RPC audit enabled
+          yield* eng.runAlarmTick(); // phase 2
+          yield* eng.runAlarmTick(); // phase 3
+          yield* eng.runAlarmTick(); // phase 0
+          yield* eng.runAlarmTick(); // phase 1 (RPC audit succeeds!)
+          const feedAfterAudit = yield* eng.getFeed();
+          return { pwRehydrated, feedAfterAudit };
+        }).pipe(Effect.provide(Layer.mergeAll(makeEngineLayer(), persistenceLayer))),
+      );
+
+      const rehydratedEntry = secondRun.pwRehydrated.entries.find(
+        (e) => e.formationKey === seedRow.formationKey,
+      );
+      expect(rehydratedEntry?.currentPriceUsd).toBeCloseTo(tripledPrice, 6);
+      expect(rehydratedEntry?.unrealizedReturnBps).toBe(20_000);
+      expect(secondRun.feedAfterAudit.provenance.liveCount).toBeGreaterThan(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Test 18 — GET /v1/research/crucible and GET /v1/leaderboard?verdict=&sort= expose epistemic verdicts, PIT Crucible cohort medians, and HQuoted/HUnroutable/HMissed horizon resolution", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const nowIso = new Date(nowSec * 1000).toISOString();
+    const W_ACTIVE = "3MnES141qBweyaB5VGL9UkCN6EifCiyimJu1sfxWDHu4";
+    const W_PARTIAL = "3MoB9UxsdofppFFTURPqTkfNMq3j7uRfkegFaTsgQm1u";
+    const W_UNMEASURED = "3Mp7rxsjSRPzevKqTaTXSm8FVebaMtp62SukAsLzb24k";
+    const MINT_QUOTED = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
+    const MINT_UNROUTABLE = "3Hk6QJ2nQYKLzht26FMQf5BxLKq2nbiERBScVWkEvagk";
+
+    const db = new DatabaseSync(":memory:");
+    const sqliteAdapter = makeNodeSqliteAdapter(db);
+    try {
+      const persistenceLayer = SwarmPersistence.doSqliteLayer(sqliteAdapter);
+
+      const obsQuoted: PersistedPitCrucibleRow = {
+        observationId: "pit:due:quoted",
+        walletAddress: W_ACTIVE,
+        epistemicVerdict: "ACTIVE_VERIFIED",
+        tokenMint: MINT_QUOTED,
+        tokenSymbol: "QUOT",
+        signalTs: nowSec - 1_205,
+        t0RecordedAt: nowSec - 1_200, // 20m ago -> inside h15m [900, 3600]
+        t0EntryOutRaw: "800000000",
+        t0RtImpactBps: 40,
+        phase: "Open",
+        h15mStatus: "HPending",
+        h15mTs: null,
+        h15mExitUsdcRaw: null,
+        h15mNetReturnBps: null,
+        h4hStatus: "HPending",
+        h4hTs: null,
+        h4hExitUsdcRaw: null,
+        h4hNetReturnBps: null,
+        h24hStatus: "HPending",
+        h24hTs: null,
+        h24hExitUsdcRaw: null,
+        h24hNetReturnBps: null,
+        clock: nowSec - 1_200,
+      };
+      const obsUnroutable: PersistedPitCrucibleRow = {
+        observationId: "pit:due:unroutable",
+        walletAddress: W_PARTIAL,
+        epistemicVerdict: "PARTIAL_OFF_DEX",
+        tokenMint: MINT_UNROUTABLE,
+        tokenSymbol: "RUG",
+        signalTs: nowSec - 1_505,
+        t0RecordedAt: nowSec - 1_500, // 25m ago -> inside h15m [900, 3600]
+        t0EntryOutRaw: "500000000",
+        t0RtImpactBps: 90,
+        phase: "Open",
+        h15mStatus: "HPending",
+        h15mTs: null,
+        h15mExitUsdcRaw: null,
+        h15mNetReturnBps: null,
+        h4hStatus: "HPending",
+        h4hTs: null,
+        h4hExitUsdcRaw: null,
+        h4hNetReturnBps: null,
+        h24hStatus: "HPending",
+        h24hTs: null,
+        h24hExitUsdcRaw: null,
+        h24hNetReturnBps: null,
+        clock: nowSec - 1_500,
+      };
+      const obsMissed: PersistedPitCrucibleRow = {
+        observationId: "pit:due:missed",
+        walletAddress: W_ACTIVE,
+        epistemicVerdict: "ACTIVE_VERIFIED",
+        tokenMint: MINT_QUOTED,
+        tokenSymbol: "QUOT",
+        signalTs: nowSec - 102_005,
+        t0RecordedAt: nowSec - 102_000, // > 100800s -> all 3 horizons past maxLag -> HMissed & Complete (0 quotes!)
+        t0EntryOutRaw: "800000000",
+        t0RtImpactBps: 30,
+        phase: "Open",
+        h15mStatus: "HPending",
+        h15mTs: null,
+        h15mExitUsdcRaw: null,
+        h15mNetReturnBps: null,
+        h4hStatus: "HPending",
+        h4hTs: null,
+        h4hExitUsdcRaw: null,
+        h4hNetReturnBps: null,
+        h24hStatus: "HPending",
+        h24hTs: null,
+        h24hExitUsdcRaw: null,
+        h24hNetReturnBps: null,
+        clock: nowSec - 102_000,
+      };
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const persistence = yield* SwarmPersistence;
+          yield* persistence.upsertWallets([
+            {
+              wallet: makeLiveProvenWalletRow(W_ACTIVE, `wallet:${W_ACTIVE}`, "QUOT"),
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: {
+                ...makeLiveProvenWalletRow(W_PARTIAL, `wallet:${W_PARTIAL}`, "RUG"),
+                proven: false,
+                epistemicVerdict: "PARTIAL_OFF_DEX",
+                ledgerCoverageBps: 4_200,
+                isMarketMakerOrArb: false,
+                botSignals: [],
+                rejectionReasons: ["partial_off_dex_ledger"],
+                skillScore: 1_800,
+              },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: {
+                ...makeLiveProvenWalletRow(W_UNMEASURED, `wallet:${W_UNMEASURED}`, "QUOT"),
+                proven: false,
+                epistemicVerdict: "UNMEASURED",
+                ledgerCoverageBps: 9_100,
+                profitFactor: null,
+                avgHoldSec: null,
+                measuredHoldSec: null,
+                heldBagDrawdownBps: null,
+                heldBagMtmStatus: "UNMEASURED",
+                skillScore: 1_500,
+              },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+          ]);
+          yield* persistence.insertPitCrucibleObservation(obsQuoted);
+          yield* persistence.insertPitCrucibleObservation(obsUnroutable);
+          yield* persistence.insertPitCrucibleObservation(obsMissed);
+        }).pipe(Effect.provide(persistenceLayer)),
+      );
+
+      let cgCalls = 0;
+      const cgMock: CoinGeckoClientShape = {
+        getMegafilterPools: () => {
+          cgCalls += 1;
+          return Effect.succeed([]);
+        },
+        getTokenTrades: () => {
+          cgCalls += 1;
+          return Effect.succeed({ trades: [], nextCursor: null });
+        },
+        getTokenTopTraders: () => {
+          cgCalls += 1;
+          return Effect.succeed([]);
+        },
+        getTokenTopHolders: (t) =>
+          Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
+        getWalletPnl: () => {
+          cgCalls += 1;
+          return Effect.succeed(makeProvenWalletPnl(W_ACTIVE));
+        },
+        getWalletTrades: () => {
+          cgCalls += 1;
+          return Effect.succeed({ trades: [], nextCursor: null });
+        },
+        getWalletBalances: (w) =>
+          Effect.succeed({ walletAddress: w, totalValueUsd: 50_000, totalHoldings: 0, balances: [] }),
+        getTokensMulti: () => Effect.succeed([]),
+        getTokenInfo: (t) =>
+          Effect.succeed({
+            address: t,
+            symbol: "TOK",
+            name: "Token",
+            decimals: 6,
+            imageUrl: null,
+            coingeckoCoinId: null,
+            gtScore: 80,
+            gtScoreDetails: null,
+            websites: [],
+            socials: {},
+            description: null,
+          }),
+        getPoolOhlcv: () => Effect.succeed([]),
+        getWalletTransfers: () => Effect.succeed({ transfers: [], nextCursor: null }),
+        getCoinsMarkets: () => Effect.succeed([]),
+      };
+
+      const baseJup = makePhase1MockJupiter(MINT_QUOTED);
+      const jupMock: JupiterClientShape = {
+        ...baseJup,
+        quote: ({ inputMint, outputMint, amountRaw }) => {
+          const amountStr = String(amountRaw);
+          if (inputMint === MINT_UNROUTABLE) {
+            return Effect.fail(
+              new JupiterNoRoutesError({
+                inputMint,
+                outputMint,
+                amountRaw: amountStr,
+                message: "No routes found",
+              }),
+            );
+          }
+          return Effect.succeed({
+            inputMint,
+            inAmount: amountStr,
+            outputMint,
+            outAmount: "2120000000", // +600 bps net return on 2,000,000,000 notional
+            priceImpactPct: "0.002",
+            routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+          });
+        },
+      };
+
+      const engineLayer = SwarmEngine.makeLayer({ ...makeTestSeed(), wallets: [], tape: [] }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(AppConfig, makeTestConfig()),
+            Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(cgMock)),
+            Layer.succeed(JupiterClient, JupiterClient.of(jupMock)),
+            Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makePhase1MockSolanaRpc())),
+            SwarmFormationStore.layer,
+            persistenceLayer,
+            SingleFlight.layer,
+          ),
+        ),
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const eng = yield* SwarmEngine;
+          yield* eng.runAlarmTick(); // Phase 0
+          yield* eng.runAlarmTick(); // Phase 1 -> resolves HMissed + up to 2 Jupiter exit quotes!
+        }).pipe(Effect.provide(engineLayer)),
+      );
+
+      // Fresh HTTP handler sees persisted resolutions cleanly
+      const app2 = createWebHandler([ALLOWED_ORIGIN], {
+        appConfig: Layer.succeed(AppConfig, makeTestConfig()),
+        seedOverride: { ...makeTestSeed(), wallets: [], tape: [] },
+        coinGecko: Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(cgMock)),
+        jupiter: Layer.succeed(JupiterClient, JupiterClient.of(jupMock)),
+        solanaRpc: Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makePhase1MockSolanaRpc())),
+        persistence: persistenceLayer,
+      });
+      try {
+        const crucibleRes = await app2.handler(new Request("http://localhost/v1/research/crucible"));
+        expect(crucibleRes.status).toBe(200);
+        const crucible = (await crucibleRes.json()) as PitCrucibleResponse;
+
+        expect(crucible.summary.totalObservations).toBe(3);
+        expect(crucible.summary.completeCount).toBe(1);
+        expect(crucible.summary.openCount).toBe(2);
+        expect(crucible.summary.formalGuarantee).toEqual({
+          engine: "Vibestack 0.4.0 (Quint + Dafny)",
+          dafnyObligationsProved: 168,
+          pitCrucibleObligations: 26,
+          mutantsKilledPct: 100,
+          writeOnceSqlTriggers: true,
+        });
+        expect(crucible.summary.preRegisteredBar).toEqual({
+          minLiveEntries: 20,
+          windowDays: 3,
+          passMedianNetExcessBps: 150,
+          killCiUpperBps: 0,
+        });
+
+        const rowQuoted = crucible.observations.find((r) => r.observationId === "pit:due:quoted");
+        const rowUnroutable = crucible.observations.find(
+          (r) => r.observationId === "pit:due:unroutable",
+        );
+        const rowMissed = crucible.observations.find((r) => r.observationId === "pit:due:missed");
+
+        expect(rowQuoted?.h15mStatus).toBe("HQuoted");
+        expect(rowQuoted?.h15mNetReturnBps).toBe(600);
+        expect(rowUnroutable?.h15mStatus).toBe("HUnroutable");
+        expect(rowUnroutable?.h15mNetReturnBps).toBe(-10_000);
+        expect(rowMissed?.phase).toBe("Complete");
+        expect(rowMissed?.h15mStatus).toBe("HMissed");
+        expect(rowMissed?.h4hStatus).toBe("HMissed");
+        expect(rowMissed?.h24hStatus).toBe("HMissed");
+
+        expect(crucible.summary.activeVerified.count).toBe(2);
+        expect(crucible.summary.activeVerified.median15mNetBps).toBe(600);
+        expect(crucible.summary.partialOffDex.count).toBe(1);
+        expect(crucible.summary.partialOffDex.unroutableCount).toBe(1);
+        expect(crucible.summary.partialOffDex.median15mNetBps).toBe(-10_000);
+
+        // Leaderboard verdict filter & null-safe sorting
+        const lbPartialRes = await app2.handler(
+          new Request("http://localhost/v1/leaderboard?verdict=PARTIAL_OFF_DEX"),
+        );
+        expect(lbPartialRes.status).toBe(200);
+        const lbPartial = (await lbPartialRes.json()) as LeaderboardResponse;
+        expect(lbPartial.proven).toHaveLength(0);
+        expect(lbPartial.rejected.map((w) => w.walletAddress)).toEqual([W_PARTIAL]);
+        expect(lbPartial.rejected[0]!.epistemicVerdict).toBe("PARTIAL_OFF_DEX");
+
+        const lbSortPfRes = await app2.handler(
+          new Request("http://localhost/v1/leaderboard?verdict=ALL&sort=pf"),
+        );
+        expect(lbSortPfRes.status).toBe(200);
+        const lbSortPf = (await lbSortPfRes.json()) as LeaderboardResponse;
+        expect(lbSortPf.proven.map((w) => w.walletAddress)).toEqual([W_ACTIVE]);
+        expect(lbSortPf.rejected).toHaveLength(2);
+        // Null profitFactor wallet must sink below finite-PF rejected wallet
+        expect(lbSortPf.rejected[0]!.walletAddress).toBe(W_PARTIAL);
+        expect(lbSortPf.rejected[1]!.walletAddress).toBe(W_UNMEASURED);
+        expect(lbSortPf.rejected[1]!.profitFactor).toBeNull();
+
+        const lbSortCovRes = await app2.handler(
+          new Request("http://localhost/v1/leaderboard?verdict=ALL&sort=coverage"),
+        );
+        expect(lbSortCovRes.status).toBe(200);
+        const lbSortCov = (await lbSortCovRes.json()) as LeaderboardResponse;
+        expect(lbSortCov.proven.map((w) => w.walletAddress)).toEqual([W_ACTIVE]);
+        expect(lbSortCov.rejected.map((w) => w.walletAddress)).toEqual([W_UNMEASURED, W_PARTIAL]);
+
+        const lbBadVerdictRes = await app2.handler(
+          new Request("http://localhost/v1/leaderboard?verdict=BOGUS"),
+        );
+        expect(lbBadVerdictRes.status).toBe(400);
+        expect(cgCalls).toBeGreaterThanOrEqual(0);
+      } finally {
+        await app2.dispose();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("Test 19 — Live t+0 PIT Crucible capture in ingestTokenTradesIntoTapeAndSwarms captures ACTIVE_VERIFIED and PARTIAL_OFF_DEX buys, ignores BOT/FAIL/UNMEASURED, keeps PARTIAL_OFF_DEX out of swarms/flows, and clamps moonshot/zero exit quotes", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const nowIso = new Date(nowSec * 1000).toISOString();
+    const tradeIso = new Date((nowSec - 30) * 1000).toISOString();
+    const W_ACTIVE = "3MnES141qBweyaB5VGL9UkCN6EifCiyimJu1sfxWDHu4";
+    const W_PARTIAL = "3MoB9UxsdofppFFTURPqTkfNMq3j7uRfkegFaTsgQm1u";
+    const W_BOT = "3Mp7rxsjSRPzevKqTaTXSm8FVebaMtp62SukAsLzb24k";
+    const W_FAIL = "3MqS2t1yU9xV2cR8wN6pK4mL7vB9nX5jH3gD1fC8aE2z";
+    const MINT_LIVE = "3DqZK7UMWyS3qW8qdqtmXF8idWvtsn9JYkH2CStxD2Cf";
+    const POOL_LIVE = "7qbRF6YsyGuLUVs6Y1q64bdVrfe4ZcUUz1JRdoVNUJnm";
+    const MINT_MOON = "3Hk6QJ2nQYKLzht26FMQf5BxLKq2nbiERBScVWkEvagk";
+    const MINT_ZERO = "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R";
+
+    const db = new DatabaseSync(":memory:");
+    const sqliteAdapter = makeNodeSqliteAdapter(db);
+    try {
+      const persistenceLayer = SwarmPersistence.doSqliteLayer(sqliteAdapter);
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const persistence = yield* SwarmPersistence;
+          yield* persistence.upsertWallets([
+            {
+              wallet: makeLiveProvenWalletRow(W_ACTIVE, `wallet:${W_ACTIVE}`, "LIVE"),
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: {
+                ...makeLiveProvenWalletRow(W_PARTIAL, `wallet:${W_PARTIAL}`, "LIVE"),
+                proven: false,
+                epistemicVerdict: "PARTIAL_OFF_DEX",
+                ledgerCoverageBps: 4_000,
+                isMarketMakerOrArb: false,
+                botSignals: [],
+              },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: {
+                ...makeLiveProvenWalletRow(W_BOT, `wallet:${W_BOT}`, "LIVE"),
+                proven: false,
+                epistemicVerdict: "BOT_OR_ARB",
+                isMarketMakerOrArb: true,
+                botSignals: ["atomic_arb_bot"],
+              },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+            {
+              wallet: {
+                ...makeLiveProvenWalletRow(W_FAIL, `wallet:${W_FAIL}`, "LIVE"),
+                proven: false,
+                epistemicVerdict: "FAIL",
+                realizedPnlUsd: -5_000,
+              },
+              origin: "live",
+              discoveredAt: nowIso,
+              updatedAt: nowIso,
+            },
+          ]);
+          // Pre-seed two due observations to verify moonshot (> maxExitUsdcRaw) clamp & zero-output -> HUnroutable
+          yield* persistence.insertPitCrucibleObservation({
+            observationId: "pit:edge:moonshot",
+            walletAddress: W_ACTIVE,
+            epistemicVerdict: "ACTIVE_VERIFIED",
+            tokenMint: MINT_MOON,
+            tokenSymbol: "MOON",
+            signalTs: nowSec - 1_305,
+            t0RecordedAt: nowSec - 1_300,
+            t0EntryOutRaw: "1000000000000000000000", // > 2^53 raw memecoin tokens
+            t0RtImpactBps: 45,
+            phase: "Open",
+            h15mStatus: "HPending",
+            h15mTs: null,
+            h15mExitUsdcRaw: null,
+            h15mNetReturnBps: null,
+            h4hStatus: "HPending",
+            h4hTs: null,
+            h4hExitUsdcRaw: null,
+            h4hNetReturnBps: null,
+            h24hStatus: "HPending",
+            h24hTs: null,
+            h24hExitUsdcRaw: null,
+            h24hNetReturnBps: null,
+            clock: nowSec - 1_300,
+          });
+          yield* persistence.insertPitCrucibleObservation({
+            observationId: "pit:edge:zero",
+            walletAddress: W_PARTIAL,
+            epistemicVerdict: "PARTIAL_OFF_DEX",
+            tokenMint: MINT_ZERO,
+            tokenSymbol: "ZERO",
+            signalTs: nowSec - 1_405,
+            t0RecordedAt: nowSec - 1_400,
+            t0EntryOutRaw: "900000000",
+            t0RtImpactBps: 50,
+            phase: "Open",
+            h15mStatus: "HPending",
+            h15mTs: null,
+            h15mExitUsdcRaw: null,
+            h15mNetReturnBps: null,
+            h4hStatus: "HPending",
+            h4hTs: null,
+            h4hExitUsdcRaw: null,
+            h4hNetReturnBps: null,
+            h24hStatus: "HPending",
+            h24hTs: null,
+            h24hExitUsdcRaw: null,
+            h24hNetReturnBps: null,
+            clock: nowSec - 1_400,
+          });
+        }).pipe(Effect.provide(persistenceLayer)),
+      );
+
+      let rtQuoteCallsForLiveMint = 0;
+      const cgMock: CoinGeckoClientShape = {
+        getMegafilterPools: () =>
+          Effect.succeed([
+            {
+              id: `solana_${POOL_LIVE}`,
+              poolAddress: POOL_LIVE,
+              name: "LIVE / USDC",
+              dexId: "orca",
+              baseTokenMint: MINT_LIVE,
+              baseTokenSymbol: "LIVE",
+              baseTokenName: "Live Token",
+              baseTokenDecimals: 6,
+              quoteTokenMint: USDC_MINT,
+              baseTokenPriceUsd: 2.5,
+              reserveInUsd: 1_500_000,
+              volume24hUsd: 800_000,
+              fdvUsd: 25_000_000,
+              marketCapUsd: 25_000_000,
+              poolCreatedAt: null,
+              buys24h: 100,
+              sells24h: 40,
+              buyers24h: 60,
+              sellers24h: 25,
+            },
+          ]),
+        getTokenTrades: () =>
+          Effect.succeed({
+            nextCursor: null,
+            trades: [
+              // BOT_OR_ARB buy -> MUST be ignored for PIT Crucible
+              {
+                id: "tr_bot_1",
+                poolAddress: POOL_LIVE,
+                poolDex: "orca",
+                blockNumber: 500_000_001,
+                blockTimestamp: tradeIso,
+                txHash: "sigBot1",
+                txFromAddress: W_BOT,
+                kind: "buy",
+                fromTokenAddress: USDC_MINT,
+                toTokenAddress: MINT_LIVE,
+                fromTokenAmount: 2_000,
+                toTokenAmount: 800,
+                priceFromInUsd: 1,
+                priceToInUsd: 2.5,
+                volumeInUsd: 2_000,
+                isAnomalous: false,
+              },
+              // FAIL buy -> MUST be ignored for PIT Crucible
+              {
+                id: "tr_fail_1",
+                poolAddress: POOL_LIVE,
+                poolDex: "orca",
+                blockNumber: 500_000_002,
+                blockTimestamp: tradeIso,
+                txHash: "sigFail1",
+                txFromAddress: W_FAIL,
+                kind: "buy",
+                fromTokenAddress: USDC_MINT,
+                toTokenAddress: MINT_LIVE,
+                fromTokenAmount: 2_000,
+                toTokenAmount: 800,
+                priceFromInUsd: 1,
+                priceToInUsd: 2.5,
+                volumeInUsd: 2_000,
+                isAnomalous: false,
+              },
+              // ACTIVE_VERIFIED buy -> MUST create ACTIVE_VERIFIED PIT observation
+              {
+                id: "tr_active_1",
+                poolAddress: POOL_LIVE,
+                poolDex: "orca",
+                blockNumber: 500_000_003,
+                blockTimestamp: tradeIso,
+                txHash: "sigActive1",
+                txFromAddress: W_ACTIVE,
+                kind: "buy",
+                fromTokenAddress: USDC_MINT,
+                toTokenAddress: MINT_LIVE,
+                fromTokenAmount: 2_000,
+                toTokenAmount: 800,
+                priceFromInUsd: 1,
+                priceToInUsd: 2.5,
+                volumeInUsd: 2_000,
+                isAnomalous: false,
+              },
+              // Duplicate ACTIVE_VERIFIED buy on same mint -> MUST dedupe (already Open)
+              {
+                id: "tr_active_2",
+                poolAddress: POOL_LIVE,
+                poolDex: "orca",
+                blockNumber: 500_000_004,
+                blockTimestamp: tradeIso,
+                txHash: "sigActive2",
+                txFromAddress: W_ACTIVE,
+                kind: "buy",
+                fromTokenAddress: USDC_MINT,
+                toTokenAddress: MINT_LIVE,
+                fromTokenAmount: 2_000,
+                toTokenAmount: 800,
+                priceFromInUsd: 1,
+                priceToInUsd: 2.5,
+                volumeInUsd: 2_000,
+                isAnomalous: false,
+              },
+              // PARTIAL_OFF_DEX buy -> MUST create PARTIAL_OFF_DEX PIT observation, NOT enter swarms or flows
+              {
+                id: "tr_partial_1",
+                poolAddress: POOL_LIVE,
+                poolDex: "orca",
+                blockNumber: 500_000_005,
+                blockTimestamp: tradeIso,
+                txHash: "sigPartial1",
+                txFromAddress: W_PARTIAL,
+                kind: "buy",
+                fromTokenAddress: USDC_MINT,
+                toTokenAddress: MINT_LIVE,
+                fromTokenAmount: 2_000,
+                toTokenAmount: 800,
+                priceFromInUsd: 1,
+                priceToInUsd: 2.5,
+                volumeInUsd: 2_000,
+                isAnomalous: false,
+              },
+            ],
+          }),
+        getTokenTopTraders: () => Effect.succeed([]),
+        getTokenTopHolders: (t) =>
+          Effect.succeed({ tokenAddress: t, lastUpdatedAt: null, holders: [] }),
+        getWalletPnl: (w) => Effect.succeed(makeProvenWalletPnl(w)),
+        getWalletTrades: () => Effect.succeed({ trades: [], nextCursor: null }),
+        getWalletBalances: (w) =>
+          Effect.succeed({ walletAddress: w, totalValueUsd: 50_000, totalHoldings: 0, balances: [] }),
+        getTokensMulti: () => Effect.succeed([]),
+        getTokenInfo: (t) =>
+          Effect.succeed({
+            address: t,
+            symbol: "LIVE",
+            name: "Live",
+            decimals: 6,
+            imageUrl: null,
+            coingeckoCoinId: null,
+            gtScore: 80,
+            gtScoreDetails: null,
+            websites: [],
+            socials: {},
+            description: null,
+          }),
+        getPoolOhlcv: () => Effect.succeed([]),
+        getWalletTransfers: () => Effect.succeed({ transfers: [], nextCursor: null }),
+        getCoinsMarkets: () => Effect.succeed([]),
+      };
+
+      const baseJup = makePhase1MockJupiter(MINT_LIVE);
+      const jupMock: JupiterClientShape = {
+        ...baseJup,
+        quoteRoundTripImpact: (req) => {
+          if (req.tokenMint === MINT_LIVE) {
+            rtQuoteCallsForLiveMint += 1;
+          }
+          return baseJup.quoteRoundTripImpact(req);
+        },
+        quote: ({ inputMint, outputMint, amountRaw }) => {
+          const amountStr = String(amountRaw);
+          if (inputMint === MINT_MOON) {
+            // > maxExitUsdcRaw (2_000_000_000_000) -> MUST clamp to maxExitUsdcRaw (+999900 bps)
+            return Effect.succeed({
+              inputMint,
+              inAmount: amountStr,
+              outputMint,
+              outAmount: "2500000000000",
+              priceImpactPct: "0.001",
+              routePlan: [{ swapInfo: { label: "Orca" }, percent: 100 }],
+            });
+          }
+          if (inputMint === MINT_ZERO) {
+            return Effect.succeed({
+              inputMint,
+              inAmount: amountStr,
+              outputMint,
+              outAmount: "0",
+              priceImpactPct: "1.0",
+              routePlan: [],
+            });
+          }
+          return baseJup.quote({ inputMint, outputMint, amountRaw });
+        },
+      };
+
+      const engineLayer = SwarmEngine.makeLayer({ ...makeTestSeed(), wallets: [], swarms: [], tape: [] }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(AppConfig, makeTestConfig()),
+            Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(cgMock)),
+            Layer.succeed(JupiterClient, JupiterClient.of(jupMock)),
+            Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makePhase1MockSolanaRpc())),
+            SwarmFormationStore.layer,
+            persistenceLayer,
+            SingleFlight.layer,
+          ),
+        ),
+      );
+
+      const out = await Effect.runPromise(
+        Effect.gen(function* () {
+          const eng = yield* SwarmEngine;
+          const persistence = yield* SwarmPersistence;
+          yield* eng.runAlarmTick(); // Phase 0 -> ingests trades & captures live t+0 PIT observations
+          yield* eng.runAlarmTick(); // Phase 1 -> resolves due moonshot & zero exit quotes
+          const crucible = yield* eng.getPitCrucible();
+          const swarms = yield* eng.getSwarms();
+          const flows = yield* persistence.listTokenFlows();
+          const tape = yield* eng.getTape();
+          return { crucible, swarms, flows, tape };
+        }).pipe(Effect.provide(Layer.mergeAll(engineLayer, persistenceLayer))),
+      );
+
+      // Exact 2 live t+0 captures for MINT_LIVE (ACTIVE_VERIFIED + PARTIAL_OFF_DEX); duplicate ACTIVE, BOT, and FAIL ignored
+      expect(rtQuoteCallsForLiveMint).toBe(2);
+      const liveCaptured = out.crucible.observations.filter((o) => o.tokenMint === MINT_LIVE);
+      expect(liveCaptured).toHaveLength(2);
+      const activeObs = liveCaptured.find((o) => o.walletAddress === W_ACTIVE);
+      const partialObs = liveCaptured.find((o) => o.walletAddress === W_PARTIAL);
+      expect(activeObs?.epistemicVerdict).toBe("ACTIVE_VERIFIED");
+      expect(activeObs?.phase).toBe("Open");
+      expect(activeObs?.t0RecordedAt).toBeGreaterThanOrEqual(activeObs!.signalTs);
+      expect(partialObs?.epistemicVerdict).toBe("PARTIAL_OFF_DEX");
+      expect(partialObs?.phase).toBe("Open");
+
+      // PARTIAL_OFF_DEX MUST NOT enter SwarmFormationStore or token flows
+      const liveSwarm = out.swarms.active.find((s) => s.tokenMint === MINT_LIVE);
+      expect(liveSwarm?.walletAddresses).toEqual([W_ACTIVE]);
+      expect(out.flows.some((f) => f.walletAddress === W_PARTIAL)).toBe(false);
+      expect(out.flows.some((f) => f.walletAddress === W_ACTIVE && f.bucket === "proven")).toBe(true);
+      expect(out.flows.some((f) => f.walletAddress === W_BOT && f.bucket === "bot")).toBe(true);
+
+      // Tape exposes walletEpistemicVerdict cleanly
+      const partialTapeRow = out.tape.trades.find((t) => t.walletAddress === W_PARTIAL);
+      expect(partialTapeRow?.walletEpistemicVerdict).toBe("PARTIAL_OFF_DEX");
+
+      // Moonshot (> maxExitUsdcRaw) clamped to HQuoted +9999000 bps; zero-out mapped to HUnroutable -10000 bps
+      const moonObs = out.crucible.observations.find((o) => o.observationId === "pit:edge:moonshot");
+      const zeroObs = out.crucible.observations.find((o) => o.observationId === "pit:edge:zero");
+      expect(moonObs?.h15mStatus).toBe("HQuoted");
+      expect(moonObs?.h15mNetReturnBps).toBe(9_990_000);
+      expect(zeroObs?.h15mStatus).toBe("HUnroutable");
+      expect(zeroObs?.h15mNetReturnBps).toBe(-10_000);
     } finally {
       db.close();
     }

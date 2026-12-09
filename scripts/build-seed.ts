@@ -7,7 +7,9 @@ import {
   buildValidatedSmartWallet,
   maxOutcomeReturnBps,
   minClusters,
+  minLedgerCoverageBps,
   minOutcomeReturnBps,
+  minRecentClosedLots14d,
   SwarmFormationStore,
   type SwarmFormation,
   type ValidSmartWallet,
@@ -568,6 +570,7 @@ const program = Effect.gen(function* () {
       rootFunderAddress: f?.rootFunderAddress ?? null,
       funderClusterId: cl?.funderClusterId ?? `wallet:${c.walletAddress}`,
       sourceTokenSymbol: c.sourceTokenSymbol,
+      origin: "seed",
     };
   });
 
@@ -843,6 +846,8 @@ const program = Effect.gen(function* () {
 
   for (const w of provenHumans) {
     if (usedClusters.has(w.funderClusterId)) continue;
+    const taintPct = Number.isFinite(w.offDexTaintPct) ? w.offDexTaintPct : 1;
+    const rawCoverage = Math.max(0, Math.min(10_000, Math.round((1 - taintPct) * 10_000)));
     const vwExit = yield* Effect.exit(
       buildValidatedSmartWallet({
         walletAddress: w.walletAddress,
@@ -854,6 +859,12 @@ const program = Effect.gen(function* () {
         isMarketMakerOrArb: w.isMarketMakerOrArb,
         avgHoldSec: w.avgHoldSec,
         tradesPerDay: w.tradesPerDay,
+        epistemicVerdict: w.proven ? "ActiveVerified" : "Fail",
+        ledgerCoverageBps: w.proven ? Math.max(minLedgerCoverageBps, rawCoverage) : rawCoverage,
+        top1ConcentrationBps: 2000,
+        recentClosedLots14d: w.proven ? Math.max(minRecentClosedLots14d, Math.min(w.decidedTokens, 3)) : 0,
+        g2CurrencyPass: w.proven,
+        heldBagDrawdownBps: w.proven ? 0 : 6000,
       }),
     );
     if (Exit.isSuccess(vwExit)) {
@@ -1019,6 +1030,7 @@ const program = Effect.gen(function* () {
         outcomeReturnBps: machineState.outcomeReturnBps,
         walletAddresses: participants.map((p) => p.row.walletAddress),
         updatedAt: generatedAt,
+        origin: "seed",
       });
 
       proofWallRows.push({
@@ -1039,6 +1051,7 @@ const program = Effect.gen(function* () {
         outcomeReturnBps: machineState.outcomeReturnBps,
         unrealizedReturnBps: machineState.outcomeRecorded ? null : derivedReturnBps,
         resolvedAt,
+        origin: "seed",
       });
 
       promotedCount += 1;

@@ -11,6 +11,7 @@ import {
 import { AppConfig } from "./config.ts";
 import {
   SOLASWARM_DISCLAIMER,
+  type ApiEpistemicVerdict,
   type CohortWindowKey,
   type CopyGuardAuditRequest,
   type CopyGuardSimulateRequest,
@@ -167,7 +168,7 @@ function errorToResponse(err: RouteHandledError): HttpServerResponse.HttpServerR
           message: "Upstream market data provider temporarily unavailable.",
         },
         {
-          status: 502,
+          status: err.status === 503 ? 503 : 502,
           headers: { "Cache-Control": "no-store" },
         },
       );
@@ -335,17 +336,38 @@ function validateAddressParam(
   return Effect.succeed(trimmed);
 }
 
+type LeaderboardSortKey = "skill" | "pnl" | "coverage" | "pf" | "wr";
+type LeaderboardVerdictFilter = "ALL" | ApiEpistemicVerdict;
+
+const VALID_VERDICT_FILTERS: ReadonlySet<string> = new Set<LeaderboardVerdictFilter>([
+  "ALL",
+  "ACTIVE_VERIFIED",
+  "PARTIAL_OFF_DEX",
+  "UNMEASURED",
+  "BOT_OR_ARB",
+  "FAIL",
+]);
+
 function sortLeaderboardRows(
   rows: ReadonlyArray<LeaderboardWalletRow>,
-  sort: "skill" | "pnl" | "pf" | "wr",
+  sort: LeaderboardSortKey,
 ): ReadonlyArray<LeaderboardWalletRow> {
   const copy = [...rows];
   copy.sort((a, b) => {
     switch (sort) {
       case "pnl":
         return b.realizedPnlUsd - a.realizedPnlUsd;
-      case "pf":
-        return b.profitFactor - a.profitFactor;
+      case "coverage":
+        if (b.ledgerCoverageBps !== a.ledgerCoverageBps) {
+          return b.ledgerCoverageBps - a.ledgerCoverageBps;
+        }
+        return b.realizedPnlUsd - a.realizedPnlUsd;
+      case "pf": {
+        const pfA = a.profitFactor ?? Number.NEGATIVE_INFINITY;
+        const pfB = b.profitFactor ?? Number.NEGATIVE_INFINITY;
+        if (pfB !== pfA) return pfB - pfA;
+        return b.realizedPnlUsd - a.realizedPnlUsd;
+      }
       case "wr":
         return b.winRate - a.winRate;
       case "skill":
@@ -360,13 +382,20 @@ function sortLeaderboardRows(
 function filterLeaderboardResponse(
   base: LeaderboardResponse,
   tier: "A" | "B" | "ALL",
-  sort: "skill" | "pnl" | "pf" | "wr",
+  sort: LeaderboardSortKey,
   includeRejected: boolean,
+  verdict: LeaderboardVerdictFilter = "ALL",
 ): LeaderboardResponse {
-  const filteredProven =
-    tier === "ALL" ? base.proven : base.proven.filter((row) => row.tier === tier);
+  const filteredProven = base.proven.filter((row) => {
+    if (tier !== "ALL" && row.tier !== tier) return false;
+    if (verdict !== "ALL" && row.epistemicVerdict !== verdict) return false;
+    return true;
+  });
+  const filteredRejected = includeRejected
+    ? base.rejected.filter((row) => verdict === "ALL" || row.epistemicVerdict === verdict)
+    : [];
   const sortedProven = sortLeaderboardRows(filteredProven, sort);
-  const sortedRejected = includeRejected ? sortLeaderboardRows(base.rejected, sort) : [];
+  const sortedRejected = sortLeaderboardRows(filteredRejected, sort);
 
   return {
     proven: sortedProven,
@@ -452,6 +481,15 @@ function parseCopyGuardSimulateBody(
       );
     }
     inputMint = trimmedInputMint;
+  }
+
+  const effectiveInputMint = inputMint ?? USDC_MINT;
+  if (tokenMint === effectiveInputMint) {
+    return Effect.fail(
+      new HttpBadRequestError({
+        message: "tokenMint and inputMint must be different mints.",
+      }),
+    );
   }
 
   let side: CopyGuardTradeSide | undefined;
@@ -599,6 +637,15 @@ function parseCopyGuardAuditBody(
     inputMint = trimmedInputMint;
   }
 
+  const effectiveInputMint = inputMint ?? USDC_MINT;
+  if (tokenMint === effectiveInputMint) {
+    return Effect.fail(
+      new HttpBadRequestError({
+        message: "tokenMint and inputMint must be different mints.",
+      }),
+    );
+  }
+
   let slippageBps: number | undefined;
   if (obj.slippageBps !== undefined && obj.slippageBps !== null) {
     if (
@@ -631,15 +678,18 @@ const COPYGUARD_SCHEMA_DOCUMENT = {
     "Pre-trade Solana SPL / Token-2022 risk auditing and gated Jupiter v1 swap simulation for AI trading agents, wallets, and B2B execution routers.",
   formalGuarantees: {
     engine: "Vibestack 0.4.0 (Quint + Dafny)",
-    dafnyObligationsProved: 130,
+    dafnyObligationsProved: 168,
     breakdown: {
       swarmMachine: 86,
       cohortIntel: 22,
-      copyGuardExec: 22,
+      copyGuardExec: 34,
+      pitCrucible: 26,
     },
     invariants: [
       "alwaysFeeBoundedAndAccounted: 0 <= platformFeeBps <= 100 and platformFeeBps > 0 requires a settlement-matched fee ATA",
-      "alwaysBlockedNeverExecutes: BLOCKED verdict always enforces canExecute=false and never builds a swap transaction",
+      "alwaysBuyBlockedNeverExecutes: BuyGuard BLOCKED verdict always enforces canExecute=false and never builds a buy swap transaction",
+      "alwaysHardSellBlockedNeverExecutes: ExitGuard sellBlocked=true (Frozen/Paused/NonTransferable/NoRoute/SimRevert) enforces canExecute=false on sells while permitting salvage sells on high-impact or buy-blocked holdings",
+      "stepRefusalOnlyWhenBlocked: blockedRefusalCount increments only on Blocked audits, BuyGuard-refused buys, or ExitGuard-refused hard-blocked sells",
       "alwaysB2bAuditZeroCoinGecko: POST /v1/copyguard/audit consumes strictly 0 CoinGecko credits",
       "stepMonotonicAuditAndExecCounters: audit, refusal, and execution counters are strictly monotonic",
     ],
@@ -688,16 +738,21 @@ const COPYGUARD_SCHEMA_DOCUMENT = {
         },
       },
       responseFields: {
-        verdict: ["SAFE", "CAUTION", "BLOCKED"],
+        verdict: ["SAFE", "CAUTION", "UNMEASURED", "BLOCKED"],
         canExecute: "boolean (strictly false when verdict === BLOCKED)",
         machineCode: [
           "PASS_SAFE",
           "PASS_CAUTION_ALLOWLISTED_RWA",
           "PASS_CAUTION_WARN",
+          "CAUTION_DORMANT_HOOK",
+          "PASS_UNMEASURED_DEPTH",
           "BLOCK_FROZEN_DEFAULT",
           "BLOCK_PAUSED_OR_NON_TRANSFERABLE",
           "BLOCK_TRANSFER_FEE_EXCEEDED",
+          "BLOCK_MUTABLE_FEE_AUTHORITY",
+          "BLOCK_UNKNOWN_EXTENSION",
           "BLOCK_UNALLOWLISTED_AUTHORITY",
+          "BLOCK_THIN_DEPTH_CLIFF",
           "BLOCK_LIQUIDITY_OR_SLIPPAGE",
           "BLOCK_NO_ROUTE",
         ],
@@ -843,12 +898,23 @@ const SolaSwarmRoutes = HttpRouter.addAll([
         if (
           rawSort !== "skill" &&
           rawSort !== "pnl" &&
+          rawSort !== "coverage" &&
           rawSort !== "pf" &&
           rawSort !== "wr"
         ) {
           return yield* Effect.fail(
             new HttpBadRequestError({
-              message: "sort query parameter must be one of skill, pnl, pf, or wr.",
+              message: "sort query parameter must be one of skill, pnl, coverage, pf, or wr.",
+            }),
+          );
+        }
+
+        const rawVerdict = (params.get("verdict") ?? "ALL").trim().toUpperCase();
+        if (!VALID_VERDICT_FILTERS.has(rawVerdict)) {
+          return yield* Effect.fail(
+            new HttpBadRequestError({
+              message:
+                "verdict query parameter must be one of ALL, ACTIVE_VERIFIED, PARTIAL_OFF_DEX, UNMEASURED, BOT_OR_ARB, or FAIL.",
             }),
           );
         }
@@ -869,6 +935,7 @@ const SolaSwarmRoutes = HttpRouter.addAll([
           rawTier,
           rawSort,
           rawIncludeRejected === "true",
+          rawVerdict as LeaderboardVerdictFilter,
         );
         return HttpServerResponse.jsonUnsafe(filtered, {
           status: 200,
@@ -1172,6 +1239,21 @@ const SolaSwarmRoutes = HttpRouter.addAll([
       }),
     ),
   ),
+
+  // 19. GET /v1/research/crucible
+  HttpRouter.route("GET", "/v1/research/crucible", (request) =>
+    handleRoute(
+      Effect.gen(function* () {
+        yield* enforceRateLimit(request, "general");
+        const engine = yield* SwarmEngine;
+        const body = yield* engine.getPitCrucible();
+        return HttpServerResponse.jsonUnsafe(body, {
+          status: 200,
+          headers: { "Cache-Control": "public, max-age=15" },
+        });
+      }),
+    ),
+  ),
 ]);
 
 // ---------------------------------------------------------------------------
@@ -1183,6 +1265,7 @@ export interface AppLayerOverrides {
   readonly persistence?: Layer.Layer<SwarmPersistence>;
   readonly swarmEngine?: Layer.Layer<SwarmEngine>;
   readonly rateLimiter?: Layer.Layer<RateLimiter>;
+  readonly singleFlight?: Layer.Layer<SingleFlight>;
   readonly coinGecko?: Layer.Layer<CoinGeckoClient>;
   readonly jupiter?: Layer.Layer<JupiterClient>;
   readonly solanaRpc?: Layer.Layer<SolanaRpcClient>;
@@ -1210,7 +1293,7 @@ export function makeAppLayer(
     overrides?.solanaRpc ?? SolanaRpcClient.layer.pipe(Layer.provide(configLayer));
 
   const swarmStoreLayer = SwarmFormationStore.layer;
-  const singleFlightLayer = SingleFlight.layer;
+  const singleFlightLayer = overrides?.singleFlight ?? SingleFlight.layer;
 
   const swarmEngineLayer =
     overrides?.swarmEngine ??

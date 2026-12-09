@@ -586,7 +586,12 @@ export default function HeatmapPage() {
                     tokenMint={token.mint}
                     symbol={token.symbol}
                     priceUsd={token.priceUsd}
-                    label={token.copyGuardVerdict === "BLOCKED" ? "Inspect" : "Buy"}
+                    label={
+                      token.copyGuardVerdict === "BLOCKED" ||
+                      token.copyGuardVerdict === "UNMEASURED"
+                        ? "Inspect"
+                        : "Buy"
+                    }
                     variant="inline"
                   />
                 </div>

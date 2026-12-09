@@ -2,31 +2,61 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { OriginBadge, Pill, TierBadge, type PillTone } from "@/components/Badges";
+import {
+  EpistemicVerdictBadge,
+  OriginBadge,
+  Pill,
+  TierBadge,
+  type PillTone,
+} from "@/components/Badges";
 import { ProvenanceFooter } from "@/components/ProvenanceFooter";
 import { WalletTrigger } from "@/components/WalletTrigger";
 import {
   fetchLeaderboard,
-  formatBps,
+  formatBpsAsPct,
   formatCompactUsd,
   formatDurationSec,
   formatPct,
+  formatProfitFactor,
   formatSignedUsd,
   shortAddress,
 } from "@/lib/api";
-import type { LeaderboardResponse, LeaderboardWalletRow } from "@/lib/types";
+import type {
+  ApiEpistemicVerdict,
+  LeaderboardResponse,
+  LeaderboardWalletRow,
+} from "@/lib/types";
 import { useFreshness } from "@/lib/use-freshness";
 
+type VerdictFilter = "ALL" | ApiEpistemicVerdict;
 type TierFilter = "ALL" | "A" | "B";
 type OriginFilter = "all" | "live";
-type SortKey = "skill" | "pnl" | "pf" | "wr";
+type SortKey = "pnl" | "pf" | "wr" | "skill";
+
+const VERDICT_TABS: ReadonlyArray<{ readonly id: VerdictFilter; readonly label: string }> = [
+  { id: "ALL", label: "All" },
+  { id: "ACTIVE_VERIFIED", label: "Active Verified" },
+  { id: "PARTIAL_OFF_DEX", label: "Partial Off-DEX" },
+  { id: "UNMEASURED", label: "Unmeasured" },
+  { id: "BOT_OR_ARB", label: "Bot / Arb" },
+  { id: "FAIL", label: "Fail" },
+];
 
 const SORT_OPTIONS: ReadonlyArray<{ readonly id: SortKey; readonly label: string }> = [
-  { id: "skill", label: "Skill score" },
   { id: "pnl", label: "Realized PnL" },
   { id: "pf", label: "Profit factor" },
   { id: "wr", label: "Win rate" },
+  { id: "skill", label: "Legacy score" },
 ];
+
+function inferEpistemicVerdict(row: LeaderboardWalletRow): ApiEpistemicVerdict {
+  if (row.epistemicVerdict) return row.epistemicVerdict;
+  if (row.isMarketMakerOrArb || row.botSignals.length > 0) return "BOT_OR_ARB";
+  if (row.proven) return "ACTIVE_VERIFIED";
+  if (row.leakArchetype === "off_dex_inventory_taint") return "PARTIAL_OFF_DEX";
+  if (row.leakArchetype === "insufficient_sample") return "UNMEASURED";
+  return "FAIL";
+}
 
 function archetypeTone(archetype: LeaderboardWalletRow["leakArchetype"]): PillTone {
   switch (archetype) {
@@ -39,6 +69,7 @@ function archetypeTone(archetype: LeaderboardWalletRow["leakArchetype"]): PillTo
     case "negative_skew_high_wr":
     case "off_dex_inventory_taint":
     case "bagholding_drag":
+    case "below_pnl_floor":
     case "weak_profit_factor":
       return "warn";
     default:
@@ -47,6 +78,9 @@ function archetypeTone(archetype: LeaderboardWalletRow["leakArchetype"]): PillTo
 }
 
 function formatArchetype(archetype: LeaderboardWalletRow["leakArchetype"]): string {
+  if (archetype === "below_pnl_floor") {
+    return "Below $5K Floor";
+  }
   return sentenceCaseSnake(archetype);
 }
 
@@ -88,6 +122,7 @@ const BOT_SIGNAL_LABELS: Readonly<Record<string, string>> = {
   atomic_arb_bot: "Atomic arb",
   same_block_flipper: "Same-block flipper",
   hyper_frequency_bot: "Hyper-freq bot",
+  hft_velocity: "HFT velocity",
   anomalous_flow_spike: "Anomalous flow",
   market_maker_or_arb: "MM / arb bot",
   market_maker_or_arb_bot: "MM / arb bot",
@@ -144,6 +179,41 @@ function formatRejectionReason(reason: string, renderedSignals: ReadonlySet<stri
   if (renderedSignals.has(trimmed)) return null;
   if (hasBotSignalLabel(trimmed)) return [formatBotSignal(trimmed)];
 
+  if (trimmed === "profit_factor(unmeasured_truncated)") return ["PF unmeasured"];
+  if (trimmed === "avg_hold_sec(unmeasured)") return ["Hold unmeasured"];
+  if (trimmed === "trades_per_day(unmeasured)") return ["Cadence unmeasured"];
+  if (trimmed === "g2_currency(unmeasured)") return ["G2 unmeasured"];
+  if (trimmed === "g2_currency(failed)") return ["G2 currency failed"];
+  if (trimmed === "held_bag_mtm(unmeasured)") return ["Held-bag MTM unmeasured"];
+
+  const coverage = parseThreshold(trimmed, "ledger_coverage_bps");
+  if (coverage) {
+    return [
+      coverage.threshold !== null
+        ? `Coverage ${formatBpsAsPct(coverage.value)} (<${formatBpsAsPct(coverage.threshold)})`
+        : `Low coverage (${formatBpsAsPct(coverage.value)})`,
+    ];
+  }
+
+  const top1 = parseThreshold(trimmed, "top1_concentration_bps");
+  if (top1) {
+    return [`Top-1 conc. ${formatBpsAsPct(top1.value)}`];
+  }
+
+  const recentLots = parseThreshold(trimmed, "recent_closed_lots_14d");
+  if (recentLots) {
+    return [
+      recentLots.threshold !== null
+        ? `<${recentLots.threshold} lots/14d (${recentLots.value})`
+        : `Low 14d lots (${recentLots.value})`,
+    ];
+  }
+
+  const heldDd = parseThreshold(trimmed, "held_bag_drawdown_bps");
+  if (heldDd) {
+    return [`Held DD ${formatBpsAsPct(heldDd.value)}`];
+  }
+
   const decided = parseThreshold(trimmed, "decided_tokens");
   if (decided) {
     return [
@@ -162,6 +232,11 @@ function formatRejectionReason(reason: string, renderedSignals: ReadonlySet<stri
     ];
   }
 
+  if (trimmed.startsWith("trades_per_day(")) {
+    const tpd = parseThreshold(trimmed, "trades_per_day");
+    return [tpd ? `Cadence ${tpd.value.toFixed(1)}/d` : "Cadence out of band"];
+  }
+
   if (trimmed.startsWith("realized_pnl")) {
     const pnl = parseThreshold(trimmed, "realized_pnl(?:_usd)?");
     if (pnl && pnl.value >= 0 && pnl.threshold !== null) {
@@ -171,6 +246,7 @@ function formatRejectionReason(reason: string, renderedSignals: ReadonlySet<stri
   }
 
   if (trimmed.startsWith("profit_factor")) {
+    if (trimmed.includes("unmeasured")) return ["PF unmeasured"];
     const pf = parseThreshold(trimmed, "profit_factor");
     return [pf ? `Low PF (${pf.value.toFixed(2)}x)` : "Low PF"];
   }
@@ -207,11 +283,39 @@ function buildReasonTags(row: LeaderboardWalletRow): ReasonTag[] {
   return tags;
 }
 
+function sortRowsNullSafe(
+  rows: ReadonlyArray<LeaderboardWalletRow>,
+  sort: SortKey,
+): LeaderboardWalletRow[] {
+  const copy = [...rows];
+  copy.sort((a, b) => {
+    switch (sort) {
+      case "pf": {
+        const pfA = a.profitFactor !== null && Number.isFinite(a.profitFactor) ? a.profitFactor : -Infinity;
+        const pfB = b.profitFactor !== null && Number.isFinite(b.profitFactor) ? b.profitFactor : -Infinity;
+        if (pfB !== pfA) return pfB - pfA;
+        return b.realizedPnlUsd - a.realizedPnlUsd;
+      }
+      case "wr":
+        if (b.winRate !== a.winRate) return b.winRate - a.winRate;
+        return b.realizedPnlUsd - a.realizedPnlUsd;
+      case "skill":
+        if (b.skillScore !== a.skillScore) return b.skillScore - a.skillScore;
+        return b.realizedPnlUsd - a.realizedPnlUsd;
+      case "pnl":
+      default:
+        return b.realizedPnlUsd - a.realizedPnlUsd;
+    }
+  });
+  return copy;
+}
+
 export default function LeaderboardPage() {
   const { snapshotSeq } = useFreshness();
+  const [verdictFilter, setVerdictFilter] = useState<VerdictFilter>("ALL");
   const [tier, setTier] = useState<TierFilter>("ALL");
   const [originFilter, setOriginFilter] = useState<OriginFilter>("all");
-  const [sort, setSort] = useState<SortKey>("skill");
+  const [sort, setSort] = useState<SortKey>("pnl");
   const [search, setSearch] = useState("");
   const [showRejected, setShowRejected] = useState(true);
   const [reloadSeq, setReloadSeq] = useState(0);
@@ -219,11 +323,19 @@ export default function LeaderboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const tierApplies = verdictFilter === "ALL" || verdictFilter === "ACTIVE_VERIFIED";
+  const effectiveTier: TierFilter = tierApplies ? tier : "ALL";
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    void fetchLeaderboard({ tier, sort, includeRejected: true })
+    void fetchLeaderboard({
+      tier: effectiveTier,
+      verdict: verdictFilter,
+      sort,
+      includeRejected: true,
+    })
       .then((res) => {
         if (!cancelled) {
           setData(res);
@@ -242,13 +354,16 @@ export default function LeaderboardPage() {
     return () => {
       cancelled = true;
     };
-  }, [tier, sort, reloadSeq, snapshotSeq]);
+  }, [effectiveTier, verdictFilter, sort, reloadSeq, snapshotSeq]);
 
   const query = search.trim().toLowerCase();
 
   const matchesFilters = useCallback(
     (row: LeaderboardWalletRow): boolean => {
       if (originFilter === "live" && row.origin !== "live") return false;
+      if (verdictFilter !== "ALL" && inferEpistemicVerdict(row) !== verdictFilter) {
+        return false;
+      }
       if (!query) return true;
       return (
         row.walletAddress.toLowerCase().includes(query) ||
@@ -257,17 +372,34 @@ export default function LeaderboardPage() {
         (row.sourceTokenSymbol?.toLowerCase().includes(query) ?? false)
       );
     },
-    [query, originFilter],
+    [query, originFilter, verdictFilter],
   );
 
-  const provenFiltered = useMemo(
-    () => (data ? data.proven.filter(matchesFilters) : []),
-    [data, matchesFilters],
-  );
+  const allDeduplicated = useMemo(() => {
+    if (!data) return [];
+    const seen = new Set<string>();
+    const combined: LeaderboardWalletRow[] = [];
+    for (const row of [...data.proven, ...data.rejected]) {
+      if (!seen.has(row.walletAddress)) {
+        seen.add(row.walletAddress);
+        combined.push(row);
+      }
+    }
+    return combined;
+  }, [data]);
+
+  const primaryFiltered = useMemo(() => {
+    if (!data) return [];
+    const base =
+      verdictFilter === "ALL"
+        ? data.proven.filter(matchesFilters)
+        : allDeduplicated.filter(matchesFilters);
+    return sortRowsNullSafe(base, sort);
+  }, [data, verdictFilter, allDeduplicated, matchesFilters, sort]);
 
   const rejectedFiltered = useMemo(
-    () => (data ? data.rejected.filter(matchesFilters) : []),
-    [data, matchesFilters],
+    () => (data ? sortRowsNullSafe(data.rejected.filter(matchesFilters), sort) : []),
+    [data, matchesFilters, sort],
   );
 
   if (loading && !data) {
@@ -307,16 +439,17 @@ export default function LeaderboardPage() {
       <section className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="card-header" style={{ marginBottom: 0 }}>
           <div style={{ minWidth: 0 }}>
-            <h1 className="hero-title">Proven Solana smart-money leaderboard</h1>
+            <h1 className="hero-title">Epistemic Solana smart-money leaderboard</h1>
             <p className="hero-sub" style={{ marginTop: 4 }}>
-              Human wallets that earned it: ≥15 decided tokens, realized PnL ≥ $5k, profit factor
-              ≥ 1.25x, hold ≥ 5m, ≤10% anomalous flow, zero market-maker or arb signals.
+              Wallets audited against 5 epistemic verdict states: 14d currency (closed lots), ≥65%
+              DEX ledger coverage, top-1 concentration caps, RPC-verified held-bag mark-to-market
+              drawdown, and zero market-maker or arb signals.
             </p>
           </div>
           <div className="meta-strip mono">
             <span>
               <span className="text-long" style={{ fontWeight: 600 }}>{data.funnel.provenTotal}</span>
-              proven
+              active verified
             </span>
             <span>
               <span className="text-short" style={{ fontWeight: 600 }}>{data.funnel.botsRejected}</span>
@@ -337,6 +470,24 @@ export default function LeaderboardPage() {
           </div>
         </div>
 
+        {/* Epistemic Verdict Filter Tabs */}
+        <div className="control-group">
+          <span className="control-label">Verdict</span>
+          <div className="tab-strip" role="group" aria-label="Epistemic verdict filter">
+            {VERDICT_TABS.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className={`tab-btn ${verdictFilter === tab.id ? "tab-btn-active" : ""}`}
+                aria-pressed={verdictFilter === tab.id}
+                onClick={() => setVerdictFilter(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div
           style={{
             display: "flex",
@@ -346,23 +497,25 @@ export default function LeaderboardPage() {
             justifyContent: "space-between",
           }}
         >
-          {/* Tier Filter */}
-          <div className="control-group">
-            <span className="control-label">Tier</span>
-            <div className="tab-strip" role="group" aria-label="Tier filter">
-              {(["ALL", "A", "B"] as const).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  className={`tab-btn ${tier === t ? "tab-btn-active" : ""}`}
-                  aria-pressed={tier === t}
-                  onClick={() => setTier(t)}
-                >
-                  {t === "ALL" ? "All proven" : `Tier ${t}`}
-                </button>
-              ))}
+          {/* Tier Filter (applies to ACTIVE_VERIFIED / ALL proven table) */}
+          {tierApplies ? (
+            <div className="control-group">
+              <span className="control-label">Tier</span>
+              <div className="tab-strip" role="group" aria-label="Tier filter">
+                {(["ALL", "A", "B"] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`tab-btn ${tier === t ? "tab-btn-active" : ""}`}
+                    aria-pressed={tier === t}
+                    onClick={() => setTier(t)}
+                  >
+                    {t === "ALL" ? "All proven" : `Tier ${t}`}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {/* Origin Filter */}
           <div className="control-group">
@@ -420,20 +573,54 @@ export default function LeaderboardPage() {
         </div>
       </section>
 
-      {/* Main Proven Cohort Table */}
+      {/* Main Epistemic Cohort Table */}
       <section className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title">Proven human cohort ({provenFiltered.length})</h2>
+            <h2 className="card-title">
+              {verdictFilter === "ALL"
+                ? `Active verified cohort (${primaryFiltered.length})`
+                : `${VERDICT_TABS.find((t) => t.id === verdictFilter)?.label ?? verdictFilter} wallets (${primaryFiltered.length})`}
+            </h2>
             <p className="card-subtitle">
-              Eligible to open and confirm formal Swarm formations
+              {verdictFilter === "ALL" || verdictFilter === "ACTIVE_VERIFIED"
+                ? "Eligible to open and confirm formal Swarm formations — ranked transparently by ledger receipts (legacy skill score demoted to tooltip)"
+                : "Filtered across all scanned wallets by epistemic verdict state"}
             </p>
           </div>
           {loading ? <span className="mono caption">Refreshing…</span> : null}
         </div>
 
-        {provenFiltered.length === 0 ? (
-          <div className="empty-state">No proven wallets match the current filter.</div>
+        {primaryFiltered.length === 0 ? (
+          <div className="empty-state" style={{ gap: 10 }}>
+            {verdictFilter === "ACTIVE_VERIFIED" || verdictFilter === "ALL" ? (
+              <>
+                <div style={{ fontWeight: 600, color: "var(--ink)" }}>
+                  0 wallets currently satisfy every ACTIVE_VERIFIED gate
+                </div>
+                <p className="text-muted" style={{ margin: 0, maxWidth: 620 }}>
+                  Strict cold-start honesty: SolaSwarm refuses to promote transfer-blind or stale
+                  wallets into ACTIVE_VERIFIED until they clear 14-day closed-lot currency, ≥65%
+                  DEX ledger coverage, concentration caps, and RPC-verified held-bag mark-to-market
+                  checks.
+                </p>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => setVerdictFilter("PARTIAL_OFF_DEX")}
+                  >
+                    Inspect PARTIAL_OFF_DEX cohort
+                  </button>
+                  <Link href="/research" className="btn">
+                    View 3d Crucible →
+                  </Link>
+                </div>
+              </>
+            ) : (
+              <div>No wallets match the current verdict and search filter.</div>
+            )}
+          </div>
         ) : (
           <div className="data-table-wrap">
             <table className="data-table">
@@ -441,88 +628,168 @@ export default function LeaderboardPage() {
                 <tr>
                   <th className="num">#</th>
                   <th>Wallet</th>
-                  <th>Tier</th>
-                  <th className="num">Skill</th>
+                  <th>Epistemic verdict</th>
                   <th className="num">Realized PnL</th>
-                  <th className="num">Profit factor</th>
-                  <th className="num">Win rate (Wilson LB)</th>
-                  <th className="num">Decided</th>
-                  <th className="num">Avg hold</th>
-                  <th className="num">Anomalous</th>
+                  <th className="num">PF / WR</th>
+                  <th className="num">Ledger cov.</th>
+                  <th className="num">Top-1 conc.</th>
+                  <th className="num">14d lots</th>
+                  <th className="num">RPC held DD</th>
+                  <th className="num">Hold</th>
                   <th>Funder cluster</th>
                 </tr>
               </thead>
               <tbody>
-                {provenFiltered.map((w, idx) => (
-                  <tr key={w.walletAddress}>
-                    <td className="mono num text-muted">{idx + 1}</td>
-                    <td>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <WalletTrigger address={w.walletAddress} />
-                        <Link
-                          href={`/diagnose?address=${encodeURIComponent(w.walletAddress)}`}
-                          className="text-link"
-                        >
-                          Diagnose
-                        </Link>
-                      </div>
-                      {w.label || w.sourceTokenSymbol ? (
-                        <div className="caption" style={{ marginTop: 2 }}>
-                          {[w.label, w.sourceTokenSymbol ? `via ${w.sourceTokenSymbol}` : null]
-                            .filter(Boolean)
-                            .join(" · ")}
+                {primaryFiltered.map((w, idx) => {
+                  const verdict = inferEpistemicVerdict(w);
+                  const legacyTooltip = `Legacy skill score: ${
+                    Number.isFinite(w.skillScore) ? w.skillScore.toFixed(1) : "—"
+                  }`;
+                  const reasonTags = verdict !== "ACTIVE_VERIFIED" ? buildReasonTags(w) : [];
+                  const hasCoverage =
+                    w.ledgerCoverageBps != null && Number.isFinite(w.ledgerCoverageBps);
+                  const hasTop1 =
+                    w.top1ConcentrationBps != null && Number.isFinite(w.top1ConcentrationBps);
+                  const hasRecentLots =
+                    w.recentClosedLots14d != null && Number.isFinite(w.recentClosedLots14d);
+                  const heldDdLabel =
+                    w.heldBagMtmStatus === "UNMEASURED"
+                      ? "Unmeasured"
+                      : w.heldBagDrawdownBps != null && Number.isFinite(w.heldBagDrawdownBps)
+                        ? formatBpsAsPct(w.heldBagDrawdownBps)
+                        : "—";
+                  const heldDdTone =
+                    w.heldBagMtmStatus === "UNMEASURED" ||
+                    w.heldBagDrawdownBps == null ||
+                    !Number.isFinite(w.heldBagDrawdownBps)
+                      ? "text-muted"
+                      : w.heldBagDrawdownBps >= 2500
+                        ? "text-short"
+                        : w.heldBagDrawdownBps >= 1000
+                          ? "text-amber"
+                          : "text-long";
+                  return (
+                    <tr key={w.walletAddress}>
+                      <td className="mono num text-muted">{idx + 1}</td>
+                      <td>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <WalletTrigger address={w.walletAddress} />
+                          <Link
+                            href={`/diagnose?address=${encodeURIComponent(w.walletAddress)}`}
+                            className="text-link"
+                          >
+                            Diagnose
+                          </Link>
                         </div>
-                      ) : null}
-                    </td>
-                    <td>
-                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                        <TierBadge tier={w.tier} />
-                        <OriginBadge origin={w.origin} />
-                      </div>
-                    </td>
-                    <td className="mono num text-cyan" style={{ fontWeight: 700 }}>
-                      {w.skillScore.toFixed(1)}
-                    </td>
-                    <td
-                      className={`mono num ${w.realizedPnlUsd >= 0 ? "text-long" : "text-short"}`}
-                    >
-                      {formatSignedUsd(w.realizedPnlUsd)}
-                    </td>
-                    <td className="mono num">{w.profitFactor.toFixed(2)}x</td>
-                    <td className="mono num">
-                      <div>{formatPct(w.winRate * 100)}</div>
-                      <div className="caption">
-                        LB {formatPct(w.wilsonLowerBound * 100)}
-                      </div>
-                    </td>
-                    <td className="mono num">
-                      {w.decidedTokens}
-                      <div className="caption">
-                        {w.winningTokens}W/{w.losingTokens}L
-                      </div>
-                    </td>
-                    <td className="mono num">{formatDurationSec(w.avgHoldSec)}</td>
-                    <td
-                      className={`mono num ${
-                        w.anomalousBps > 500 ? "text-amber" : "text-muted"
-                      }`}
-                    >
-                      {formatBps(w.anomalousBps)}
-                    </td>
-                    <td className="mono text-muted">
-                      {w.funderClusterId.length > 14
-                        ? shortAddress(w.funderClusterId)
-                        : w.funderClusterId}
-                    </td>
-                  </tr>
-                ))}
+                        {w.label || w.sourceTokenSymbol ? (
+                          <div className="caption" style={{ marginTop: 2 }}>
+                            {[w.label, w.sourceTokenSymbol ? `via ${w.sourceTokenSymbol}` : null]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td title={legacyTooltip}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <EpistemicVerdictBadge verdict={verdict} />
+                          <TierBadge tier={w.tier} />
+                          <OriginBadge origin={w.origin} />
+                        </div>
+                        {reasonTags.length > 0 ? (
+                          <div
+                            className="caption"
+                            style={{ marginTop: 4, display: "flex", gap: 4, flexWrap: "wrap" }}
+                            title={reasonTags.map((t) => t.raw).join("; ")}
+                          >
+                            {reasonTags.slice(0, 2).map((tag) => (
+                              <span key={`${tag.tone}-${tag.label}`} title={tag.raw}>
+                                {tag.label}
+                              </span>
+                            ))}
+                            {reasonTags.length > 2 ? (
+                              <span className="mono">+{reasonTags.length - 2}</span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td
+                        className={`mono num ${w.realizedPnlUsd >= 0 ? "text-long" : "text-short"}`}
+                      >
+                        {formatSignedUsd(w.realizedPnlUsd)}
+                      </td>
+                      <td className="mono num">
+                        <div>{formatProfitFactor(w.profitFactor)}</div>
+                        <div className="caption">
+                          WR {formatPct(w.winRate * 100)} · LB {formatPct(w.wilsonLowerBound * 100)}
+                        </div>
+                      </td>
+                      <td
+                        className={`mono num ${
+                          !hasCoverage
+                            ? "text-muted"
+                            : (w.ledgerCoverageBps ?? 0) >= 7500
+                              ? "text-long"
+                              : "text-amber"
+                        }`}
+                      >
+                        {formatBpsAsPct(w.ledgerCoverageBps)}
+                      </td>
+                      <td
+                        className={`mono num ${
+                          !hasTop1
+                            ? "text-muted"
+                            : (w.top1ConcentrationBps ?? 0) > 5000
+                              ? "text-short"
+                              : (w.top1ConcentrationBps ?? 0) > 3500
+                                ? "text-amber"
+                                : "text-muted"
+                        }`}
+                      >
+                        {formatBpsAsPct(w.top1ConcentrationBps)}
+                      </td>
+                      <td className="mono num">
+                        <div>{hasRecentLots ? w.recentClosedLots14d : "—"}</div>
+                        {w.g2CurrencyStatus ? (
+                          <div
+                            className={`caption ${
+                              w.g2CurrencyStatus === "PASS"
+                                ? "text-long"
+                                : w.g2CurrencyStatus === "FAIL"
+                                  ? "text-short"
+                                  : "text-muted"
+                            }`}
+                          >
+                            G2 {w.g2CurrencyStatus}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className={`mono num ${heldDdTone}`}>
+                        <div>{heldDdLabel}</div>
+                        {w.heldBagMtmStatus ? (
+                          <div className="caption">
+                            {w.heldBagMtmStatus === "VERIFIED" ? "RPC MTM" : "No MTM"}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="mono num">
+                        {formatDurationSec(w.measuredHoldSec ?? w.avgHoldSec)}
+                      </td>
+                      <td className="mono text-muted">
+                        {w.funderClusterId.length > 14
+                          ? shortAddress(w.funderClusterId)
+                          : w.funderClusterId}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </section>
 
-      {/* Toggleable rejected receipts */}
+      {/* Toggleable rejected receipts (shown when viewing ALL so non-verified reasons remain inspectable) */}
+      {verdictFilter === "ALL" ? (
       <section className="card">
         <div className="card-header" style={{ marginBottom: showRejected ? 12 : 0 }}>
           <div>
@@ -581,6 +848,7 @@ export default function LeaderboardPage() {
                       </td>
                       <td>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <EpistemicVerdictBadge verdict={inferEpistemicVerdict(w)} />
                           <TierBadge tier={w.tier} />
                           <OriginBadge origin={w.origin} />
                           <Pill tone={archetypeTone(w.leakArchetype)}>
@@ -596,7 +864,7 @@ export default function LeaderboardPage() {
                       <td className="mono num">
                         <div>{formatPct(w.winRate * 100)}</div>
                         <div className="caption">
-                          PF {w.profitFactor.toFixed(2)}x
+                          PF {formatProfitFactor(w.profitFactor)}
                         </div>
                       </td>
                       <td
@@ -623,6 +891,7 @@ export default function LeaderboardPage() {
           )
         ) : null}
       </section>
+      ) : null}
 
       <ProvenanceFooter provenance={data.provenance} />
     </div>

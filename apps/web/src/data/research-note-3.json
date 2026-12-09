@@ -1,0 +1,877 @@
+{
+  "meta": {
+    "title": "When a 1 bps Jupiter Route Reverts On-Chain: Live 605-Mint Solana Token-2022 & RWA Census",
+    "noteNumber": 3,
+    "timestamp": "2026-12-08T18:13:43.068Z",
+    "epoch": "1109",
+    "slot": 479088156,
+    "datasetPath": "/research/note3-solana-token2022-census-slot-479088156.json",
+    "totalMints": 605,
+    "decodedOk": 605,
+    "splCount": 213,
+    "token2022Count": 392,
+    "dafnyObligationsProved": 168,
+    "dafnyBreakdown": {
+      "swarmMachine": 86,
+      "cohortIntel": 22,
+      "copyGuardExec": 34,
+      "pitCrucible": 26
+    },
+    "mutantsKilled": {
+      "pitCrucible": "38/38",
+      "copyGuardExec": "16/16",
+      "pct": 100
+    }
+  },
+  "extensionCounts": {
+    "MetadataPointer": 387,
+    "TokenMetadata": 387,
+    "PermanentDelegate": 130,
+    "TransferHook": 130,
+    "TransferHookActiveProgram": 0,
+    "TransferHookDormantAuthorityOnly": 130,
+    "PausableConfig": 128,
+    "PausedNow": 0,
+    "ConfidentialTransferMint": 127,
+    "DefaultAccountState": 126,
+    "DefaultAccountStateFrozen": 1,
+    "ScaledUiAmountConfig": 122,
+    "ScaledUiNonUnity": 37,
+    "ScaledUiDiffGe5Pct": 7,
+    "TransferFeeConfig": 32,
+    "TransferFeeActiveGt0": 25,
+    "TransferFeeActiveGt125Bps": 8,
+    "TransferFeeExpiredOlderOnlyOver125": 7,
+    "ConfidentialTransferFee": 15,
+    "MintCloseAuthority": 7,
+    "PermissionedBurn": 1
+  },
+  "canonicalBluechips": {
+    "total": 15,
+    "blockedPrePhaseA": 15,
+    "items": [
+      {
+        "symbol": "USDC",
+        "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 768,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "USDT",
+        "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 768,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "PYUSD",
+        "mint": "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
+        "tokenProgram": "Token-2022",
+        "prePhaseACurFlags": 832,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "USDS",
+        "mint": "USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 768,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "EURC",
+        "mint": "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 768,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "USD1",
+        "mint": "USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 768,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "USDG",
+        "mint": "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH",
+        "tokenProgram": "Token-2022",
+        "prePhaseACurFlags": 832,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "JitoSOL",
+        "mint": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 512,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": false
+      },
+      {
+        "symbol": "mSOL",
+        "mint": "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 512,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": false
+      },
+      {
+        "symbol": "bSOL",
+        "mint": "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 512,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": false
+      },
+      {
+        "symbol": "jupSOL",
+        "mint": "jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 512,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": false
+      },
+      {
+        "symbol": "INF",
+        "mint": "5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 512,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": false
+      },
+      {
+        "symbol": "BNSOL",
+        "mint": "BNso1VUJnh4zcfpZa6986Ea66P6TCp59hvtNJ8b1X85",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 512,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": false
+      },
+      {
+        "symbol": "cbBTC",
+        "mint": "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 768,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": true
+      },
+      {
+        "symbol": "WBTC",
+        "mint": "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+        "tokenProgram": "SPL",
+        "prePhaseACurFlags": 512,
+        "hasMintAuthority": true,
+        "hasFreezeAuthority": false
+      }
+    ]
+  },
+  "cur0DormantSummary": {
+    "total": 10,
+    "nonAllowlisted": 3,
+    "allowlistedCuratedRwa": 7
+  },
+  "h3cSummary": {
+    "totalProbed": 32,
+    "routableCount": 31,
+    "byGroup": {
+      "frozen_default": 1,
+      "cur0_dormant": 3,
+      "fee_gt_125": 8,
+      "expired_older_fee": 4,
+      "fee0_with_auth": 6,
+      "curated_rwa": 7,
+      "unallowlisted_rwa": 3
+    },
+    "routableByGroup": {
+      "frozen_default": 1,
+      "cur0_dormant": 3,
+      "fee_gt_125": 8,
+      "expired_older_fee": 4,
+      "fee0_with_auth": 6,
+      "curated_rwa": 7,
+      "unallowlisted_rwa": 2
+    }
+  },
+  "h3dCalibration": {
+    "snapshotInitialProbed": 26,
+    "snapshotThinProbed": 14,
+    "snapshotCtrlProbed": 12,
+    "expandedStage3": {
+      "thinPoolsTested": 40,
+      "ctrlPoolsTested": 27,
+      "rateLimit429Count": 0,
+      "p50LatencyMs": 116,
+      "p95LatencyMs": 469,
+      "thinFailedAt2k": 39,
+      "thinSurvivorAt2k": "SHDW",
+      "thinSurvivorReserveUsd": 7561,
+      "thinSurvivor2kBps": 245,
+      "thinSurvivor10kBps": 923,
+      "thinCatchRatePct": 100,
+      "ctrlPassing2kCount": 5,
+      "ctrlPassing2kGt250At10k": 4,
+      "ctrlPassing2kGt750At10k": 0,
+      "originalThresholdBps": 250,
+      "calibratedCautionThresholdBps": 750,
+      "calibratedBlockedThresholdBps": 1500
+    }
+  },
+  "h3fSimulationReceipt": {
+    "pair": "SOL -> JUP",
+    "amountSol": 0.1,
+    "platformFeeBps": 35,
+    "expectedFeeLamports": 350000,
+    "separateTreasuryTest": {
+      "treasuryAtaPrefix": "umiAseg...",
+      "buyerPrefix": "9WzDXw...",
+      "err": null,
+      "unitsConsumed": 104141,
+      "feeDeltaLamports": 350000,
+      "exactMatch": true
+    },
+    "sameUserTreasuryTest": {
+      "testId": "TEST_B",
+      "wrapAndUnwrapSol": true,
+      "postFeeLen": 0,
+      "finding": "Jupiter wrapAndUnwrapSol=true closes the user wSOL ATA when userPublicKey === feeAccountOwner, motivating the strict userPublicKey !== feeAccountOwner guard."
+    }
+  },
+  "hypotheses": [
+    {
+      "id": "H3-A",
+      "title": "Dormant Token-2022 TransferHook authority should hard-block buys",
+      "status": "KILLED_RECALIBRATED",
+      "statusLabel": "Killed -> Recalibrated to CAUTION",
+      "preRegisteredClaim": "Blanket-blocking any mint with an active TransferHook authority (even when programId === null) prevents rug pulls with negligible false positives.",
+      "empiricalFinding": "130/392 Token-2022 mints carry TransferHook with 0/130 active hook programs (130/130 dormant authority only). Hard-blocking dormant authorities falsely kills PUMP ($29.1M liquidity, 8 bps Jupiter RT impact, curFlags=0). Recalibrated to CAUTION (CAUTION_DORMANT_HOOK) while retaining BLOCKED for active non-null hook programs.",
+      "policyAction": "Demoted dormant TransferHook authority to CAUTION_DORMANT_HOOK; active hookProgramId !== null stays BLOCKED."
+    },
+    {
+      "id": "H3-B",
+      "title": "ScaledUiAmount multipliers cause silent 2x\u201310x display/sizing errors on Solana RWAs",
+      "status": "CONFIRMED",
+      "statusLabel": "Confirmed",
+      "preRegisteredClaim": "Naive UI/agent decoders ignoring Token-2022 ScaledUiAmountConfig misstate RWA balances and quote outputs by >5% on live Mainnet mints.",
+      "empiricalFinding": "122/392 Token-2022 mints carry ScaledUiAmountConfig; 37 have non-unity multipliers and 7 deviate >=5% (ANTHROPIC 10.0x / -90% naive error, SNDK 8.0x / -87.5%, SPACEX 5.0x / -80%, OPNW 0.10x / +900%, OPENAI 1.486x / -32.71%, SPYx 1.0075x / -0.74%).",
+      "policyAction": "CopyGuard decodes active & pending ScaledUiAmountConfig TLV bytes and surfaces exact multipliers on every audit, quote, and RWA row."
+    },
+    {
+      "id": "H3-C",
+      "title": "Jupiter routes quote <=10 bps on mints that revert or trap funds on-chain",
+      "status": "CONFIRMED",
+      "statusLabel": "Confirmed",
+      "preRegisteredClaim": "Aggregator routing alone is not a safety oracle: frozen-default KYC mints and >125 bps fee mints return executable-looking Jupiter quotes.",
+      "empiricalFinding": "31/32 probed Token-2022 mints returned live $2k Jupiter quotes. Securitize NVDA_SEC (DefaultAccountState=Frozen) quoted 0 bps round-trip on BisonFi despite reverting on-chain (Custom: 60) for non-KYC wallets. All 8/8 active >125 bps TransferFee mints (269\u2013300 bps) also quoted freely, while 7/7 PreStocks mints had expired 300\u2013500 bps olderFee falsely tripping naive max(older, newer) parsers.",
+      "policyAction": "Enforced epoch-aware TransferFee parsing (fixing 7/7 PreStocks false positives), hard BLOCK_FROZEN_DEFAULT + sellBlocked=true, and canonical allowlist (fixing 15/15 bluechip false blocks)."
+    },
+    {
+      "id": "H3-D",
+      "title": "$10k multi-clip depth probe catches thin-pool cliffs that pass $2k checks",
+      "status": "RECALIBRATED",
+      "statusLabel": "Confirmed -> Cliff Recalibrated (250 -> 750 bps)",
+      "preRegisteredClaim": "A $10k quote cliff at 250 bps catches thin <$50k pools that slip past $2k checks without false-blocking $50k\u2013$500k mid-cap controls.",
+      "empiricalFinding": "Expanded Stage 3 probe (N_thin=40, N_ctrl=27, 0 429s, p50=116ms, p95=469ms): 39/40 thin (<$50k) pools already failed $2k; sole survivor SHDW ($7,561 reserve, 245 bps at $2k) blew up to 923 bps at $10k (100% catch). However 4/5 healthy $50k\u2013$500k controls passing $2k (PYTH 185, FWOG 445, CHILLGUY 504, 1WIN 570, AVA 445) exceeded 250 bps at $10k, while 0/5 exceeded 750 bps.",
+      "policyAction": "Recalibrated $10k depth cliff from 250 bps to 750 bps CAUTION / 1500 bps BLOCKED (0% false blocks on $50k\u2013$500k controls, 100% catch on SHDW)."
+    },
+    {
+      "id": "H3-E",
+      "title": "Naive mint/freeze authority checks falsely block canonical Solana settlement & LST mints",
+      "status": "CONFIRMED",
+      "statusLabel": "Confirmed",
+      "preRegisteredClaim": "Pre-Phase-A authority flag gates falsely block canonical stables, LSTs, and wrapped BTC required for settlement.",
+      "empiricalFinding": "15/15 canonical Solana bluechips (USDC, USDT, PYUSD, USDS, EURC, USD1, USDG, JitoSOL, mSOL, bSOL, jupSOL, INF, BNSOL, cbBTC, WBTC) tripped pre-Phase-A curFlags != 0 due to issuer mint/freeze/permanent-delegate authorities.",
+      "policyAction": "Added explicit canonicalSettlementAllowlisted registry (verified in Dafny copyGuardExec) while keeping hard transferability blocks active."
+    },
+    {
+      "id": "H3-F",
+      "title": "Jupiter platformFeeBps=35 settles exact lamports only with distinct treasury wSOL ATA",
+      "status": "CONFIRMED_WITH_GUARD",
+      "statusLabel": "Confirmed + Self-Fee Guard Added",
+      "preRegisteredClaim": "Jupiter Swap v1 platformFeeBps=35 collects exact 0.35% fee in Mainnet simulateTransaction without breaking user swaps.",
+      "empiricalFinding": "Mainnet simulateTransaction (SOL -> JUP, 0.1 SOL, 35 bps): separate treasury wSOL ATA (umiAseg..., buyer 9WzDXw...) succeeded with err=null, 104,141 CU, and exact feeDeltaLamports = 350,000 === expected 350,000. Same-user treasury test (TEST_B) revealed wrapAndUnwrapSol=true closed the ATA (postFeeLen: 0).",
+      "policyAction": "Added strict userPublicKey !== feeAccountOwner guard in CopyGuard execution builder and Dafny copyGuardExec spec."
+    }
+  ],
+  "scaledUiWitnesses": [
+    {
+      "symbol": "ANTHROPIC",
+      "name": "Anthropic PreStocks",
+      "mint": "Pren1FvFX6J3E4kXhJuCiAD5aDmGEb7qJRncwA8Lkhw",
+      "multiplier": 10,
+      "oldMultiplier": 1,
+      "naiveDisplayErrorPct": -90.0,
+      "reserveUsd": 780841.26,
+      "curatedAllow": false,
+      "curFlags": 976
+    },
+    {
+      "symbol": "SNDK",
+      "name": "Sandisk - Backpack Securities",
+      "mint": "SNDKbwMUQvZhnLnxLduradgLHG5KrPuKwpnrkkGRhfH",
+      "multiplier": 8.000001,
+      "oldMultiplier": 8.000001,
+      "naiveDisplayErrorPct": -87.5,
+      "reserveUsd": 68511.08,
+      "curatedAllow": false,
+      "curFlags": 960
+    },
+    {
+      "symbol": "SPACEX",
+      "name": "SpaceX PreStocks",
+      "mint": "PreANxuXjsy2pvisWWMNB6YaJNzr7681wJJr2rHsfTh",
+      "multiplier": 5,
+      "oldMultiplier": 1,
+      "naiveDisplayErrorPct": -80.0,
+      "reserveUsd": 101224.59,
+      "curatedAllow": false,
+      "curFlags": 960
+    },
+    {
+      "symbol": "OPNW",
+      "name": "OpenWorld - Backpack Securities",
+      "mint": "oPNWKYTYJyEs2RbpjUXfCTxrNtiTjTcz3ipvUvBBAH2",
+      "multiplier": 0.1,
+      "oldMultiplier": 0.1,
+      "naiveDisplayErrorPct": 900.0,
+      "reserveUsd": 45661.25,
+      "curatedAllow": false,
+      "curFlags": 960
+    },
+    {
+      "symbol": "SOXXx",
+      "name": "iShares Semiconductor xStock",
+      "mint": "XsEsHeiNZf88sABxu74TPuXbQThdaQGdzPVZUBicjtQ",
+      "multiplier": 3.000996,
+      "oldMultiplier": 1.000332,
+      "naiveDisplayErrorPct": -66.68,
+      "reserveUsd": null,
+      "curatedAllow": false,
+      "curFlags": 960
+    },
+    {
+      "symbol": "OPENAI",
+      "name": "OpenAI PreStocks",
+      "mint": "PreweJYECqtQwBtpxHL171nL2K6umo692gTm7Q3rpgF",
+      "multiplier": 1.486135,
+      "oldMultiplier": 1,
+      "naiveDisplayErrorPct": -32.71,
+      "reserveUsd": 820816.41,
+      "curatedAllow": false,
+      "curFlags": 976
+    },
+    {
+      "symbol": "STRCx",
+      "name": "Strategy PP Variable xStock",
+      "mint": "Xs78JED6PFZxWc2wCEPspZW9kL3Se5J7L5TChKgsidH",
+      "multiplier": 1.111538,
+      "oldMultiplier": 1.11117,
+      "naiveDisplayErrorPct": -10.03,
+      "reserveUsd": 58668.58,
+      "curatedAllow": false,
+      "curFlags": 960
+    },
+    {
+      "symbol": "KOx",
+      "name": "Coca-Cola xStock",
+      "mint": "XsaBXg8dU5cPM6ehmVctMkVqoiRG2ZjMo1cyBJ3AykQ",
+      "multiplier": 1.026514,
+      "oldMultiplier": 1.02256,
+      "naiveDisplayErrorPct": -2.58,
+      "reserveUsd": 96884.16,
+      "curatedAllow": false,
+      "curFlags": 960
+    },
+    {
+      "symbol": "MCDx",
+      "name": "McDonald's xStock",
+      "mint": "XsqE9cRRpzxcGKDXj1BJ7Xmg4GRhZoyY1KpmGSxAWT2",
+      "multiplier": 1.026136,
+      "oldMultiplier": 1.021181,
+      "naiveDisplayErrorPct": -2.55,
+      "reserveUsd": 607998.04,
+      "curatedAllow": false,
+      "curFlags": 960
+    },
+    {
+      "symbol": "SPYx",
+      "name": "SP500 xStock",
+      "mint": "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W",
+      "multiplier": 1.007474,
+      "oldMultiplier": 1.005732,
+      "naiveDisplayErrorPct": -0.74,
+      "reserveUsd": 2748603.12,
+      "curatedAllow": true,
+      "curFlags": 0
+    }
+  ],
+  "trappedRoutableWitnesses": [
+    {
+      "symbol": "NVDA_SEC",
+      "mint": "6yqHep7MGiy3tTkQv54BkjiATGdVszWZCp36j1VPCsF3",
+      "group": "frozen_default",
+      "curFlags": 961,
+      "dormantReasons": [
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": null,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 0,
+      "jup2kDexes": [
+        "BisonFi"
+      ],
+      "activeTransferFeeBps": 0,
+      "olderTransferFeeBps": 0,
+      "defaultStateFrozen": true
+    },
+    {
+      "symbol": "PUMP",
+      "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+      "group": "cur0_dormant",
+      "curFlags": 0,
+      "dormantReasons": [
+        "active_transfer_hook_authority"
+      ],
+      "reserveUsd": 29127319.57,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 8,
+      "jup2kDexes": [
+        "BisonFi",
+        "PancakeSwap",
+        "Deriverse",
+        "Scorch",
+        "Meteora DLMM Pro",
+        "GoonFi V2"
+      ],
+      "activeTransferFeeBps": 0,
+      "olderTransferFeeBps": 0,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "SI",
+      "mint": "DEW9dSN6QpWyNthphCpMmAbZP1Q4cEKR9xQXAri98WDP",
+      "group": "cur0_dormant",
+      "curFlags": 0,
+      "dormantReasons": [
+        "active_transfer_fee_authority"
+      ],
+      "reserveUsd": 611660.12,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 430,
+      "jup2kDexes": [
+        "Meteora DLMM",
+        "BisonFi",
+        "Raydium CLMM",
+        "GoonFi V2",
+        "Raydium CP"
+      ],
+      "activeTransferFeeBps": 100,
+      "olderTransferFeeBps": 100,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "LENDR",
+      "mint": "AGazYig7A8Co6ZapAPterBRLitdiP6AAaWiPH8jWLend",
+      "group": "cur0_dormant",
+      "curFlags": 0,
+      "dormantReasons": [
+        "active_transfer_fee_authority"
+      ],
+      "reserveUsd": 35550.92,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 1255,
+      "jup2kDexes": [
+        "BisonFi",
+        "Raydium CP",
+        "Meteora DLMM",
+        "PancakeSwap",
+        "Scorch"
+      ],
+      "activeTransferFeeBps": 100,
+      "olderTransferFeeBps": 100,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "MASK",
+      "mint": "HuAXPyDWDaMYFKuwQHpqL1oPnj93zdzWmtvFGzCeCUa7",
+      "group": "fee_gt_125",
+      "curFlags": 16,
+      "dormantReasons": [],
+      "reserveUsd": 311502.48,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 907,
+      "jup2kDexes": [
+        "Scorch",
+        "Raydium CP",
+        "Meteora DLMM",
+        "Raydium CLMM",
+        "GoonFi V2"
+      ],
+      "activeTransferFeeBps": 300,
+      "olderTransferFeeBps": 300,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "ZCAT",
+      "mint": "HcRLc9VDgjLeK154xDawfb1dmVJ98DoSqcwTHGqiDeJR",
+      "group": "fee_gt_125",
+      "curFlags": 16,
+      "dormantReasons": [],
+      "reserveUsd": 258618.58,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 827,
+      "jup2kDexes": [
+        "BisonFi",
+        "Meteora DLMM",
+        "Scorch",
+        "Raydium CLMM",
+        "Whirlpool"
+      ],
+      "activeTransferFeeBps": 300,
+      "olderTransferFeeBps": 300,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "FEELSGOOD",
+      "mint": "HgcxVs6kJhPAaGqnPNGaa7zYgNT49hJrLufiqcNMuYZT",
+      "group": "fee_gt_125",
+      "curFlags": 16,
+      "dormantReasons": [],
+      "reserveUsd": 42546.28,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 1616,
+      "jup2kDexes": [
+        "Byreal",
+        "Deriverse",
+        "Scorch",
+        "Raydium CP"
+      ],
+      "activeTransferFeeBps": 300,
+      "olderTransferFeeBps": 300,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "OPENAI",
+      "mint": "PreweJYECqtQwBtpxHL171nL2K6umo692gTm7Q3rpgF",
+      "group": "expired_older_fee",
+      "curFlags": 976,
+      "dormantReasons": [
+        "active_transfer_hook_authority",
+        "confidential_transfer_mint",
+        "confidential_transfer_fee",
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": 820816.41,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 278,
+      "jup2kDexes": [
+        "Raydium CLMM",
+        "Whirlpool",
+        "Meteora DLMM"
+      ],
+      "activeTransferFeeBps": 100,
+      "olderTransferFeeBps": 500,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "ANTHROPIC",
+      "mint": "Pren1FvFX6J3E4kXhJuCiAD5aDmGEb7qJRncwA8Lkhw",
+      "group": "expired_older_fee",
+      "curFlags": 976,
+      "dormantReasons": [
+        "active_transfer_hook_authority",
+        "confidential_transfer_mint",
+        "confidential_transfer_fee",
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": 780841.26,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 196,
+      "jup2kDexes": [
+        "Meteora DLMM",
+        "GoonFi V2",
+        "Denali",
+        "Raydium CLMM",
+        "Whirlpool"
+      ],
+      "activeTransferFeeBps": 100,
+      "olderTransferFeeBps": 500,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "ANDURIL",
+      "mint": "PresTj4Yc2bAR197Er7wz4UUKSfqt6FryBEdAriBoQB",
+      "group": "expired_older_fee",
+      "curFlags": 976,
+      "dormantReasons": [
+        "active_transfer_hook_authority",
+        "confidential_transfer_mint",
+        "confidential_transfer_fee",
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": 444766.64,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 281,
+      "jup2kDexes": [
+        "Raydium CLMM"
+      ],
+      "activeTransferFeeBps": 100,
+      "olderTransferFeeBps": 300,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "NVDAx",
+      "mint": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+      "group": "curated_rwa",
+      "curFlags": 0,
+      "dormantReasons": [
+        "active_transfer_hook_authority",
+        "confidential_transfer_mint",
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": 2301938.92,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 23,
+      "jup2kDexes": [
+        "Meteora DLMM",
+        "Whirlpool",
+        "Raydium CLMM",
+        "Byreal"
+      ],
+      "activeTransferFeeBps": 0,
+      "olderTransferFeeBps": 0,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "SPYx",
+      "mint": "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W",
+      "group": "curated_rwa",
+      "curFlags": 0,
+      "dormantReasons": [
+        "active_transfer_hook_authority",
+        "confidential_transfer_mint",
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": 2748603.12,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 8,
+      "jup2kDexes": [
+        "Raydium CLMM",
+        "Byreal"
+      ],
+      "activeTransferFeeBps": 0,
+      "olderTransferFeeBps": 0,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "OPNW",
+      "mint": "oPNWKYTYJyEs2RbpjUXfCTxrNtiTjTcz3ipvUvBBAH2",
+      "group": "unallowlisted_rwa",
+      "curFlags": 960,
+      "dormantReasons": [
+        "active_transfer_hook_authority",
+        "confidential_transfer_mint",
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": 45661.25,
+      "jup2kRoutable": true,
+      "jup2kRtBps": 437,
+      "jup2kDexes": [
+        "Raydium CLMM",
+        "BisonFi",
+        "Scorch"
+      ],
+      "activeTransferFeeBps": 0,
+      "olderTransferFeeBps": 0,
+      "defaultStateFrozen": false
+    },
+    {
+      "symbol": "SLVon",
+      "mint": "iy11ytbSGcUnrjE6Lfv78TFqxKyUESfku1FugS9ondo",
+      "group": "unallowlisted_rwa",
+      "curFlags": 896,
+      "dormantReasons": [
+        "active_transfer_hook_authority",
+        "confidential_transfer_mint",
+        "active_scaled_ui_authority"
+      ],
+      "reserveUsd": 43464.89,
+      "jup2kRoutable": false,
+      "jup2kRtBps": null,
+      "jup2kDexes": [],
+      "activeTransferFeeBps": 0,
+      "olderTransferFeeBps": 0,
+      "defaultStateFrozen": false
+    }
+  ],
+  "expiredOlderFeeWitnesses": [
+    {
+      "symbol": "OPENAI",
+      "mint": "PreweJYECqtQwBtpxHL171nL2K6umo692gTm7Q3rpgF",
+      "olderFeeBps": 500,
+      "olderEpoch": "1048",
+      "newerFeeBps": 100,
+      "newerEpoch": "1050",
+      "activeFeeBps": 100,
+      "reserveUsd": 820816.41
+    },
+    {
+      "symbol": "NEURALINK",
+      "mint": "PrekqLJvJ3qVdXmBGDiexvwUTF4rLFDa6HWS4HJbw9S",
+      "olderFeeBps": 300,
+      "olderEpoch": "1043",
+      "newerFeeBps": 100,
+      "newerEpoch": "1050",
+      "activeFeeBps": 100,
+      "reserveUsd": 423332.69
+    },
+    {
+      "symbol": "ANTHROPIC",
+      "mint": "Pren1FvFX6J3E4kXhJuCiAD5aDmGEb7qJRncwA8Lkhw",
+      "olderFeeBps": 500,
+      "olderEpoch": "1048",
+      "newerFeeBps": 100,
+      "newerEpoch": "1050",
+      "activeFeeBps": 100,
+      "reserveUsd": 780841.26
+    },
+    {
+      "symbol": "ANDURIL",
+      "mint": "PresTj4Yc2bAR197Er7wz4UUKSfqt6FryBEdAriBoQB",
+      "olderFeeBps": 300,
+      "olderEpoch": "1043",
+      "newerFeeBps": 100,
+      "newerEpoch": "1050",
+      "activeFeeBps": 100,
+      "reserveUsd": 444766.64
+    },
+    {
+      "symbol": "POLYMARKET",
+      "mint": "Pre8AREmFPtoJFT8mQSXQLh56cwJmM7CFDRuoGBZiUP",
+      "olderFeeBps": 300,
+      "olderEpoch": "1043",
+      "newerFeeBps": 100,
+      "newerEpoch": "1050",
+      "activeFeeBps": 100,
+      "reserveUsd": 103154.82
+    },
+    {
+      "symbol": "KALSHI",
+      "mint": "PreLWGkkeqG1s4HEfFZSy9moCrJ7btsHuUtfcCeoRua",
+      "olderFeeBps": 300,
+      "olderEpoch": "1043",
+      "newerFeeBps": 100,
+      "newerEpoch": "1050",
+      "activeFeeBps": 100,
+      "reserveUsd": 78554.02
+    },
+    {
+      "symbol": "FIGUREAI",
+      "mint": "PreZad18qfPtbxNpMtMuAuX2zVpvkEU8DnJx56faCWd",
+      "olderFeeBps": 300,
+      "olderEpoch": "1043",
+      "newerFeeBps": 100,
+      "newerEpoch": "1050",
+      "activeFeeBps": 100,
+      "reserveUsd": 69380.89
+    }
+  ],
+  "depthCliffWitnesses": [
+    {
+      "cohort": "thin_lt50k",
+      "symbol": "SHDW",
+      "mint": "SHDWyBxihqiCj6YekG2GUr7wqKLeLAMK1gHZck9pL6y",
+      "reserveUsd": 7561.47,
+      "q2kOk": true,
+      "q2kRtBps": 245,
+      "q10kOk": true,
+      "q10kRtBps": 923
+    },
+    {
+      "cohort": "thin_lt50k",
+      "symbol": "IO",
+      "mint": "BZLbGTNCSFfoth2GYDtwr7e4imWzpR5jqcUuGEwr646K",
+      "reserveUsd": 32307.59,
+      "q2kOk": true,
+      "q2kRtBps": 540,
+      "q10kOk": true,
+      "q10kRtBps": 2297
+    },
+    {
+      "cohort": "thin_lt50k",
+      "symbol": "EMBLEM",
+      "mint": "6HHzBVkxtoz86Bjy2duaUw77hVfJzQkuoLizWeEMBLEM",
+      "reserveUsd": 47554.8,
+      "q2kOk": true,
+      "q2kRtBps": 812,
+      "q10kOk": true,
+      "q10kRtBps": 2939
+    },
+    {
+      "cohort": "thin_lt50k",
+      "symbol": "BELIEVE",
+      "mint": "BLVxek8YMXUQhcKmMvrFTrzh5FXg8ec88Crp6otEaCMf",
+      "reserveUsd": 45383.45,
+      "q2kOk": true,
+      "q2kRtBps": 903,
+      "q10kOk": true,
+      "q10kRtBps": 3127
+    },
+    {
+      "cohort": "ctrl_50k_500k",
+      "symbol": "PYTH",
+      "mint": "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3",
+      "reserveUsd": 283930.54,
+      "q2kOk": true,
+      "q2kRtBps": 70,
+      "q10kOk": true,
+      "q10kRtBps": 185
+    },
+    {
+      "cohort": "ctrl_50k_500k",
+      "symbol": "FWOG",
+      "mint": "A8C3xuqscfmyLrte3VmTqrAq8kgMASius9AFNANwpump",
+      "reserveUsd": 418252.27,
+      "q2kOk": true,
+      "q2kRtBps": 143,
+      "q10kOk": true,
+      "q10kRtBps": 445
+    },
+    {
+      "cohort": "ctrl_50k_500k",
+      "symbol": "CHILLGUY",
+      "mint": "Df6yfrKC8kZE3KNkrHERKzAetSxbrWeniQfyJY4Jpump",
+      "reserveUsd": 425619.93,
+      "q2kOk": true,
+      "q2kRtBps": 146,
+      "q10kOk": true,
+      "q10kRtBps": 504
+    },
+    {
+      "cohort": "ctrl_50k_500k",
+      "symbol": "1WIN",
+      "mint": "FjPKUGnF5zBpdEv18gT8FJCtxh3MKrFkoeYekgYr1win",
+      "reserveUsd": 453566.11,
+      "q2kOk": true,
+      "q2kRtBps": 232,
+      "q10kOk": true,
+      "q10kRtBps": 570
+    },
+    {
+      "cohort": "ctrl_50k_500k",
+      "symbol": "AVA",
+      "mint": "DKu9kykSfbN5LBfFXtNNDPaX35o4Fv6vJ9FKk7pZpump",
+      "reserveUsd": 486244.94,
+      "q2kOk": true,
+      "q2kRtBps": 133,
+      "q10kOk": true,
+      "q10kRtBps": 445
+    }
+  ]
+}
