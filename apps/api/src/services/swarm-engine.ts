@@ -300,6 +300,7 @@ interface EngineState {
   readonly pulse: RegimePulse;
   readonly funnel: UniverseFunnel;
   readonly walletStats: WalletAggregateStats | null;
+  readonly persistedSeedWalletAddresses: ReadonlySet<string>;
   readonly solanaEpoch: string | null;
   readonly solanaSlot: string | null;
   readonly seededAt: string | null;
@@ -1133,11 +1134,80 @@ function computeUniverseFunnel(
   };
 }
 
+function reconcileSqlWalletStats(
+  wallets: ReadonlyArray<LeaderboardWalletRow>,
+  sqlStats: WalletAggregateStats | null,
+  persistedSeedWalletAddresses: ReadonlySet<string>,
+): WalletAggregateStats | null {
+  if (sqlStats === null || !sqlStats.hydratedCapped) {
+    return null;
+  }
+  let extraTotal = 0;
+  let extraSeedProven = 0;
+  let extraTierA = 0;
+  let extraTierB = 0;
+  let extraBotsRejected = 0;
+  let extraInsufficient = 0;
+  let extraNegativePnl = 0;
+  const byVerdict: Record<ApiEpistemicVerdict, number> = {
+    ACTIVE_VERIFIED: sqlStats.byVerdict.ACTIVE_VERIFIED,
+    PARTIAL_OFF_DEX: sqlStats.byVerdict.PARTIAL_OFF_DEX,
+    UNMEASURED: sqlStats.byVerdict.UNMEASURED,
+    BOT_OR_ARB: sqlStats.byVerdict.BOT_OR_ARB,
+    FAIL: sqlStats.byVerdict.FAIL,
+  };
+
+  for (const w of wallets) {
+    // Only add in-memory-only seed wallets not already persisted in SQL (active_rows hydrates all SQL seed rows)
+    if (w.origin !== "seed" || persistedSeedWalletAddresses.has(w.walletAddress)) {
+      continue;
+    }
+    extraTotal += 1;
+    byVerdict[w.epistemicVerdict] = (byVerdict[w.epistemicVerdict] ?? 0) + 1;
+    if (w.epistemicVerdict === "ACTIVE_VERIFIED" && w.proven) {
+      extraSeedProven += 1;
+      if (w.tier === "A") extraTierA += 1;
+      else if (w.tier === "B") extraTierB += 1;
+    } else if (isBotWallet(w)) {
+      extraBotsRejected += 1;
+    } else if (
+      w.epistemicVerdict === "PARTIAL_OFF_DEX" ||
+      w.epistemicVerdict === "UNMEASURED" ||
+      w.leakArchetype === "insufficient_sample"
+    ) {
+      extraInsufficient += 1;
+    } else {
+      extraNegativePnl += 1;
+    }
+  }
+
+  if (extraTotal === 0) {
+    return sqlStats;
+  }
+  return {
+    total: sqlStats.total + extraTotal,
+    liveTotal: sqlStats.liveTotal,
+    liveProven: sqlStats.liveProven,
+    seedTotal: sqlStats.seedTotal + extraTotal,
+    seedProven: sqlStats.seedProven + extraSeedProven,
+    provenTotal: sqlStats.provenTotal + extraSeedProven,
+    provenTierA: sqlStats.provenTierA + extraTierA,
+    provenTierB: sqlStats.provenTierB + extraTierB,
+    botsRejected: sqlStats.botsRejected + extraBotsRejected,
+    insufficientSampleRejected: sqlStats.insufficientSampleRejected + extraInsufficient,
+    negativePnlRejected: sqlStats.negativePnlRejected + extraNegativePnl,
+    byVerdict,
+    hydratedCapped: sqlStats.hydratedCapped,
+  };
+}
+
 function computeUniverseFunnelWithSqlStats(
   wallets: ReadonlyArray<LeaderboardWalletRow>,
   sqlStats: WalletAggregateStats | null,
+  persistedSeedWalletAddresses: ReadonlySet<string>,
 ): UniverseFunnel {
-  if (sqlStats === null || !sqlStats.hydratedCapped) {
+  const effective = reconcileSqlWalletStats(wallets, sqlStats, persistedSeedWalletAddresses);
+  if (effective === null) {
     return computeUniverseFunnel(wallets);
   }
   const provenClusterIds = new Set<string>();
@@ -1152,14 +1222,14 @@ function computeUniverseFunnelWithSqlStats(
     }
   }
   return {
-    scanned: sqlStats.total,
-    botsRejected: sqlStats.botsRejected,
-    negativePnlRejected: sqlStats.negativePnlRejected,
-    insufficientSampleRejected: sqlStats.insufficientSampleRejected,
+    scanned: effective.total,
+    botsRejected: effective.botsRejected,
+    negativePnlRejected: effective.negativePnlRejected,
+    insufficientSampleRejected: effective.insufficientSampleRejected,
     sybilCollapsed,
-    provenTierA: sqlStats.provenTierA,
-    provenTierB: sqlStats.provenTierB,
-    provenTotal: sqlStats.provenTotal,
+    provenTierA: effective.provenTierA,
+    provenTierB: effective.provenTierB,
+    provenTotal: effective.provenTotal,
   };
 }
 
@@ -1815,11 +1885,15 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
 
         // 4. Build initial engine state maps from seed + persisted overlays (live always wins)
         const walletsByAddress = new Map<string, LeaderboardWalletRow>();
+        const persistedSeedWalletAddresses = new Set<string>();
         for (const w of seed.wallets) {
           walletsByAddress.set(w.walletAddress, normalizeWalletRow(w, "seed"));
         }
         for (const rec of persistedWallets) {
           const normalized = normalizeWalletRow(rec.wallet, rec.origin);
+          if (rec.origin === "seed") {
+            persistedSeedWalletAddresses.add(normalized.walletAddress);
+          }
           walletsByAddress.set(normalized.walletAddress, {
             ...normalized,
             scoredAt: normalized.scoredAt ?? rec.updatedAt,
@@ -2115,6 +2189,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             ? computeUniverseFunnelWithSqlStats(
                 [...walletsByAddress.values()],
                 persistedWalletStats,
+                persistedSeedWalletAddresses,
               )
             : computeUniverseFunnel([]);
 
@@ -2130,6 +2205,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
           pulse: hydratedPulse,
           funnel: initialFunnel,
           walletStats: persistedWalletStats,
+          persistedSeedWalletAddresses,
           solanaEpoch: alarmMeta?.solanaEpoch ?? seed.solanaEpoch,
           solanaSlot: alarmMeta?.solanaSlot ?? seed.solanaSlot,
           seededAt: seed.generatedAt,
@@ -2216,14 +2292,19 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
             let liveProven = 0;
             let seedScanned = 0;
             let seedProven = 0;
-            if (state.walletStats !== null && state.walletStats.hydratedCapped) {
-              scanned = state.walletStats.total;
-              proven = state.walletStats.provenTotal;
-              rejected = Math.max(0, state.walletStats.total - state.walletStats.provenTotal);
-              liveScanned = state.walletStats.liveTotal;
-              liveProven = state.walletStats.liveProven;
-              seedScanned = state.walletStats.seedTotal;
-              seedProven = state.walletStats.seedProven;
+            const effectiveHealthStats = reconcileSqlWalletStats(
+              [...state.walletsByAddress.values()],
+              state.walletStats,
+              state.persistedSeedWalletAddresses,
+            );
+            if (effectiveHealthStats !== null) {
+              scanned = effectiveHealthStats.total;
+              proven = effectiveHealthStats.provenTotal;
+              rejected = Math.max(0, effectiveHealthStats.total - effectiveHealthStats.provenTotal);
+              liveScanned = effectiveHealthStats.liveTotal;
+              liveProven = effectiveHealthStats.liveProven;
+              seedScanned = effectiveHealthStats.seedTotal;
+              seedProven = effectiveHealthStats.seedProven;
             } else {
               for (const w of state.walletsByAddress.values()) {
                 if (w.proven) proven += 1;
@@ -2967,10 +3048,14 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
               .sort((a, b) => Math.abs(b.realizedPnlUsd) - Math.abs(a.realizedPnlUsd));
             const seededAt = state.seededAt ?? new Date().toISOString();
             const liveWallets = all.filter((w) => w.origin === "live");
-            const useSqlTotals = state.walletStats !== null && state.walletStats.hydratedCapped;
-            const liveCount = useSqlTotals ? state.walletStats!.liveTotal : liveWallets.length;
-            const seedCount = useSqlTotals ? state.walletStats!.seedTotal : all.length - liveCount;
-            const rowsAvailable = useSqlTotals ? state.walletStats!.total : all.length;
+            const effectiveStats = reconcileSqlWalletStats(
+              all,
+              state.walletStats,
+              state.persistedSeedWalletAddresses,
+            );
+            const liveCount = effectiveStats !== null ? effectiveStats.liveTotal : liveWallets.length;
+            const seedCount = effectiveStats !== null ? effectiveStats.seedTotal : all.length - liveCount;
+            const rowsAvailable = effectiveStats !== null ? effectiveStats.total : all.length;
             const liveScoredAts = liveWallets
               .map((w) => w.scoredAt)
               .filter((ts): ts is string => typeof ts === "string" && ts.length > 0);
@@ -7429,6 +7514,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                       funnel: computeUniverseFunnelWithSqlStats(
                         [...nextWallets.values()],
                         nextStats,
+                        prev.persistedSeedWalletAddresses,
                       ),
                       lastWalletDiscoveryAt: nowIso,
                     };
@@ -7940,6 +8026,7 @@ export class SwarmEngine extends Context.Service<SwarmEngine, SwarmEngineShape>(
                 funnel: computeUniverseFunnelWithSqlStats(
                   [...prev.walletsByAddress.values()],
                   prev.walletStats,
+                  prev.persistedSeedWalletAddresses,
                 ),
               }));
 

@@ -33,6 +33,8 @@ const TOKEN_2022_ACCOUNT_TYPE_MINT = 1;
 
 const LAMPORTS_PER_SOL = 1_000_000_000;
 const RPC_MAX_ATTEMPTS = 4;
+export const MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES = 1_000_000;
+const TOKEN_ACCOUNTS_RPC_TIMEOUT_MS = 8_000;
 
 export function sanitizeRpcJsonValue(value: unknown): unknown {
   if (typeof value === "bigint") {
@@ -873,6 +875,94 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
           };
         });
 
+      const fetchTokenAccountsByOwnerBounded = async (
+        walletAddr: Address,
+        programId: string,
+      ): Promise<ReadonlyArray<unknown>> => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), TOKEN_ACCOUNTS_RPC_TIMEOUT_MS);
+        try {
+          const res = await fetch(cfg.solanaRpcUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "getTokenAccountsByOwner",
+              params: [walletAddr, { programId }, { encoding: "jsonParsed" }],
+            }),
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            throw new Error(`HTTP ${res.status} ${res.statusText}`);
+          }
+          const contentLenRaw = res.headers.get("content-length");
+          if (contentLenRaw !== null) {
+            const contentLen = Number(contentLenRaw);
+            if (Number.isFinite(contentLen) && contentLen > MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES) {
+              controller.abort();
+              throw new Error(
+                `response_too_large: getTokenAccountsByOwner exceeded ${MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES}B CPU guard`,
+              );
+            }
+          }
+
+          let rawJsonText: string;
+          if (res.body && typeof res.body.getReader === "function") {
+            const reader = res.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let totalBytes = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength > 0) {
+                  totalBytes += value.byteLength;
+                  if (totalBytes > MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES) {
+                    await reader.cancel().catch(() => undefined);
+                    controller.abort();
+                    throw new Error(
+                      `response_too_large: getTokenAccountsByOwner exceeded ${MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES}B CPU guard`,
+                    );
+                  }
+                  chunks.push(value);
+                }
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            const merged = new Uint8Array(totalBytes);
+            let offset = 0;
+            for (const chunk of chunks) {
+              merged.set(chunk, offset);
+              offset += chunk.byteLength;
+            }
+            rawJsonText = new TextDecoder().decode(merged);
+          } else {
+            rawJsonText = await res.text();
+            if (rawJsonText.length > MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES) {
+              throw new Error(
+                `response_too_large: getTokenAccountsByOwner exceeded ${MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES}B CPU guard`,
+              );
+            }
+          }
+
+          const parsed = JSON.parse(rawJsonText) as {
+            readonly result?: { readonly value?: ReadonlyArray<unknown> };
+            readonly error?: { readonly message?: string; readonly code?: number };
+          };
+          if (parsed.error) {
+            throw new Error(
+              parsed.error.message ??
+                `RPC error ${String(parsed.error.code ?? "unknown")}`,
+            );
+          }
+          return Array.isArray(parsed.result?.value) ? parsed.result.value : [];
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
       const getWalletTokenAccounts: SolanaRpcClientShape["getWalletTokenAccounts"] = (
         walletAddress,
         opts,
@@ -886,22 +976,11 @@ export class SolanaRpcClient extends Context.Service<SolanaRpcClient, SolanaRpcC
           ): Effect.Effect<ReadonlyArray<WalletTokenAccountRow>, SolanaRpcError> =>
             withRpcRetry(
               "getTokenAccountsByOwner",
-              () =>
-                rpc
-                  .getTokenAccountsByOwner(
-                    walletAddr,
-                    { programId: address(programId) },
-                    { encoding: "jsonParsed" },
-                  )
-                  .send(),
+              () => fetchTokenAccountsByOwnerBounded(walletAddr, programId),
               opts?.maxAttempts,
             ).pipe(
-              Effect.map((resp) =>
-                parseTokenAccountsByOwnerEntries(
-                  Array.isArray(resp.value) ? resp.value : [],
-                  programId,
-                  label,
-                ),
+              Effect.map((entries) =>
+                parseTokenAccountsByOwnerEntries(entries, programId, label),
               ),
             );
 

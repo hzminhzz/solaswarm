@@ -34,6 +34,7 @@ import {
 } from "../src/services/coingecko.ts";
 import { JupiterClient, type JupiterClientShape } from "../src/services/jupiter.ts";
 import {
+  MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES,
   SolanaRpcClient,
   SPL_TOKEN_PROGRAM_ADDRESS,
   TOKEN_2022_PROGRAM_ADDRESS,
@@ -1199,5 +1200,234 @@ describe("Option A — Live WS Fan-Out, 3-Min Swing Discovery, Global Search, Pe
     } finally {
       db.close();
     }
+  });
+
+  it("8. SolanaRpcClient.getWalletTokenAccounts parses normal payloads and aborts oversized mega-whale JSON responses", async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      // 1) Normal bounded SPL + Token-2022 responses
+      globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { params?: unknown[] };
+        const filter = (body.params?.[1] ?? {}) as { programId?: string };
+        const isSpl = filter.programId === SPL_TOKEN_PROGRAM_ADDRESS;
+        const payload = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: {
+            value: isSpl
+              ? [
+                  {
+                    account: {
+                      data: {
+                        parsed: {
+                          info: {
+                            mint: JUP_MINT,
+                            state: "initialized",
+                            tokenAmount: {
+                              amount: "5000000",
+                              decimals: 6,
+                              uiAmount: 5,
+                              uiAmountString: "5",
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                ]
+              : [],
+          },
+        });
+        return new Response(payload, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof globalThis.fetch;
+
+      const rpcLayer = SolanaRpcClient.layer.pipe(
+        Layer.provide(Layer.succeed(AppConfig, makeTestConfig())),
+      );
+      const normalRows = await Effect.runPromise(
+        Effect.gen(function* () {
+          const rpc = yield* SolanaRpcClient;
+          return yield* rpc.getWalletTokenAccounts(WALLET_ACTIVE_1, { maxAttempts: 1 });
+        }).pipe(Effect.provide(rpcLayer)),
+      );
+      expect(normalRows).toHaveLength(1);
+      expect(normalRows[0]!.mint).toBe(JUP_MINT);
+      expect(normalRows[0]!.uiAmount).toBe(5);
+
+      // 2) Oversized streamed payload (> MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES without Content-Length) aborts cleanly
+      let chunksEmitted = 0;
+      let streamCancelled = false;
+      globalThis.fetch = (async () => {
+        const chunk = new Uint8Array(256_000).fill(0x20);
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            chunksEmitted += 1;
+            if (chunksEmitted > 40) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(chunk);
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof globalThis.fetch;
+
+      const oversizedExit = await Effect.runPromiseExit(
+        Effect.gen(function* () {
+          const rpc = yield* SolanaRpcClient;
+          return yield* rpc.getWalletTokenAccounts(WALLET_ACTIVE_1, { maxAttempts: 2 });
+        }).pipe(Effect.provide(rpcLayer)),
+      );
+      expect(Exit.isFailure(oversizedExit)).toBe(true);
+      expect(streamCancelled).toBe(true);
+      // Should abort immediately after crossing MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES (no retries, no 22MB buffering)
+      expect(chunksEmitted).toBeLessThanOrEqual(
+        Math.ceil(MAX_TOKEN_ACCOUNTS_RESPONSE_BYTES / 256_000) * 2 + 4,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("9. Neon hydratedCapped reconciles in-memory-only seed wallets across /v1/health and /v1/leaderboard without double-counting SQL seed rows", async () => {
+    const liveProven = makeWalletRow(WALLET_ACTIVE_1, { verdict: "ACTIVE_VERIFIED" });
+    const seedOnlyProven = makeWalletRow(WALLET_ACTIVE_2, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "seed",
+      label: "Seed Whale",
+    });
+    const seedInSql = makeWalletRow(WALLET_ACTIVE_3, {
+      verdict: "ACTIVE_VERIFIED",
+      origin: "seed",
+      label: "Persisted Seed Whale",
+    });
+    const seedOnlyRejected = makeWalletRow(WALLET_PARTIAL, {
+      verdict: "PARTIAL_OFF_DEX",
+      origin: "seed",
+      label: "Seed Partial",
+    });
+
+    const mockSql: NeonSqlClient = {
+      transaction: async (queries) => {
+        expect(queries).toHaveLength(9);
+        return [
+          [],
+          [],
+          [
+            // Hydrated SQL rows: 1 live proven + 1 persisted seed proven
+            {
+              wallet_address: liveProven.walletAddress,
+              origin: "live",
+              payload_json: liveProven,
+              discovered_at: "2026-12-08T00:00:00.000Z",
+              updated_at: "2026-12-09T00:00:00.000Z",
+              is_agg: 0,
+            },
+            {
+              wallet_address: seedInSql.walletAddress,
+              origin: "seed",
+              payload_json: seedInSql,
+              discovered_at: "2026-12-08T00:00:00.000Z",
+              updated_at: "2026-12-09T00:00:00.000Z",
+              is_agg: 0,
+            },
+            // SQL GROUP BY aggregates: 1,000 live (1 proven + 999 rejected) + 1 persisted seed proven = 1,001 total SQL
+            {
+              agg_origin: "live",
+              agg_verdict: "ACTIVE_VERIFIED",
+              agg_proven: true,
+              agg_tier: "A",
+              agg_is_mm: false,
+              agg_leak: "proven_edge",
+              agg_count: "1",
+              is_agg: 1,
+            },
+            {
+              agg_origin: "live",
+              agg_verdict: "UNMEASURED",
+              agg_proven: false,
+              agg_tier: "C",
+              agg_is_mm: false,
+              agg_leak: "insufficient_sample",
+              agg_count: "999",
+              is_agg: 1,
+            },
+            {
+              agg_origin: "seed",
+              agg_verdict: "ACTIVE_VERIFIED",
+              agg_proven: true,
+              agg_tier: "A",
+              agg_is_mm: false,
+              agg_leak: "proven_edge",
+              agg_count: "1",
+              is_agg: 1,
+            },
+          ],
+          [],
+          [],
+          [],
+          [],
+          [],
+          [],
+        ];
+      },
+      query: async () => [],
+    };
+
+    const neonRuntime = makeNeonPersistenceRuntime(mockSql, { flushCreditsImmediately: true });
+    const seedWithWallets: SolaSwarmSeedSnapshot = {
+      ...makeMinimalSeed(),
+      // Contains seedInSql (already in SQL!) + seedOnlyProven + seedOnlyRejected (in-memory only!)
+      wallets: [seedInSql, seedOnlyProven, seedOnlyRejected],
+    };
+
+    const engineLayer = SwarmEngine.makeLayer(seedWithWallets).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(AppConfig, makeTestConfig()),
+          Layer.succeed(CoinGeckoClient, CoinGeckoClient.of(makeBaseMockCoinGecko())),
+          Layer.succeed(JupiterClient, JupiterClient.of(makeMockJupiter())),
+          Layer.succeed(SolanaRpcClient, SolanaRpcClient.of(makeMockSolanaRpc())),
+          SwarmFormationStore.layer,
+          neonRuntime.layer,
+          SingleFlight.layer,
+        ),
+      ),
+    );
+
+    const { health, leaderboard } = await Effect.runPromise(
+      Effect.gen(function* () {
+        const engine = yield* SwarmEngine;
+        return {
+          health: yield* engine.getHealth(),
+          leaderboard: yield* engine.getLeaderboard(),
+        };
+      }).pipe(Effect.provide(engineLayer)),
+    );
+
+    // 1,001 SQL + 2 in-memory-only seed wallets (seedInSql NOT double-counted!) = 1,003 total
+    expect(leaderboard.proven).toHaveLength(3);
+    expect(leaderboard.funnel.provenTotal).toBe(3);
+    expect(leaderboard.funnel.scanned).toBe(1003);
+    expect(leaderboard.provenance.rowsAvailable).toBe(1003);
+    expect(leaderboard.provenance.liveCount).toBe(1000);
+    expect(leaderboard.provenance.seedCount).toBe(3);
+    expect(leaderboard.provenance.dataOrigin).toBe("mixed");
+
+    expect(health.cohortCounts.scanned).toBe(1003);
+    expect(health.cohortCounts.proven).toBe(3);
+    expect(health.cohortCounts.liveScanned).toBe(1000);
+    expect(health.cohortCounts.liveProven).toBe(1);
+    expect(health.cohortCounts.seedScanned).toBe(3);
+    expect(health.cohortCounts.seedProven).toBe(2);
   });
 });
