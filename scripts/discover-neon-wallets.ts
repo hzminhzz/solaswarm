@@ -26,13 +26,37 @@ import {
 } from "../apps/api/src/services/solana-rpc.ts";
 import { ensureDevCoinGeckoEnv } from "./load-dev-env.ts";
 
-const DEFAULT_POOLS = 12;
-const DEFAULT_LIMIT = 120;
+const DEFAULT_POOLS = 20;
+const DEFAULT_PAGES = 2;
+const DEFAULT_LIMIT = 200;
 const UPSERT_BATCH_SIZE = 25;
 const RPC_PACE_MS = 100;
 
+const CURATED_BLUECHIP_MINTS: ReadonlyArray<{
+  readonly mint: string;
+  readonly symbol: string;
+}> = [
+  { mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", symbol: "JUP" },
+  { mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", symbol: "BONK" },
+  { mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm", symbol: "WIF" },
+  { mint: "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R", symbol: "RAY" },
+  { mint: "2zMMhcVQEXDtdE4vsFS7S7D5oUodfJHE8vd1gnBouauv", symbol: "PENGU" },
+  { mint: "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump", symbol: "FARTCOIN" },
+  { mint: "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE", symbol: "ORCA" },
+  { mint: "DriFtupJYLTosbwoN8koMbEYSx54aFAVLddWsbksjwg7", symbol: "DRIFT" },
+  { mint: "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3", symbol: "PYTH" },
+  { mint: "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL", symbol: "JTO" },
+  { mint: "KMNo3nJsBXfcpJTVhZcXLW7RmTwTt4GVFE7suUBo9sS", symbol: "KMNO" },
+  { mint: "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", symbol: "POPCAT" },
+  { mint: "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", symbol: "PUMP" },
+  { mint: "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5", symbol: "MEW" },
+  { mint: "ukHH6c7mMyiWCf1b9pnWe25TSpkDDt3H5pQZgZ74J82", symbol: "BOME" },
+  { mint: "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN", symbol: "TRUMP" },
+];
+
 interface CliOptions {
   readonly pools: number;
+  readonly pages: number;
   readonly limit: number;
   readonly dryRun: boolean;
   readonly help: boolean;
@@ -51,6 +75,7 @@ interface HarvestedCandidate {
 
 function parseCliArgs(argv: ReadonlyArray<string>): CliOptions {
   let pools = DEFAULT_POOLS;
+  let pages = DEFAULT_PAGES;
   let limit = DEFAULT_LIMIT;
   let dryRun = false;
   let help = false;
@@ -64,27 +89,37 @@ function parseCliArgs(argv: ReadonlyArray<string>): CliOptions {
     } else if (arg === "--pools" && i + 1 < argv.length) {
       const parsed = Number.parseInt(argv[++i]!, 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        pools = Math.min(25, Math.max(1, Math.trunc(parsed)));
+        pools = Math.min(40, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg.startsWith("--pools=")) {
       const parsed = Number.parseInt(arg.slice("--pools=".length), 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        pools = Math.min(25, Math.max(1, Math.trunc(parsed)));
+        pools = Math.min(40, Math.max(1, Math.trunc(parsed)));
+      }
+    } else if (arg === "--pages" && i + 1 < argv.length) {
+      const parsed = Number.parseInt(argv[++i]!, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        pages = Math.min(5, Math.max(1, Math.trunc(parsed)));
+      }
+    } else if (arg.startsWith("--pages=")) {
+      const parsed = Number.parseInt(arg.slice("--pages=".length), 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        pages = Math.min(5, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg === "--limit" && i + 1 < argv.length) {
       const parsed = Number.parseInt(argv[++i]!, 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        limit = Math.min(300, Math.max(1, Math.trunc(parsed)));
+        limit = Math.min(500, Math.max(1, Math.trunc(parsed)));
       }
     } else if (arg.startsWith("--limit=")) {
       const parsed = Number.parseInt(arg.slice("--limit=".length), 10);
       if (Number.isFinite(parsed) && parsed > 0) {
-        limit = Math.min(300, Math.max(1, Math.trunc(parsed)));
+        limit = Math.min(500, Math.max(1, Math.trunc(parsed)));
       }
     }
   }
 
-  return { pools, limit, dryRun, help };
+  return { pools, pages, limit, dryRun, help };
 }
 
 function printUsage(): void {
@@ -97,8 +132,9 @@ function printUsage(): void {
       "and persists ALL audited verdicts into Neon wallets (zero survivorship bias).",
       "",
       "Options:",
-      `  --pools <N>   Active non-base Solana pools to harvest (default: ${DEFAULT_POOLS}, max: 25)`,
-      `  --limit <N>   Max unseen candidates to score & persist (default: ${DEFAULT_LIMIT}, max: 300)`,
+      `  --pools <N>   Active non-base Solana pools to harvest (default: ${DEFAULT_POOLS}, max: 40)`,
+      `  --pages <N>   Megafilter pages per sort (default: ${DEFAULT_PAGES}, max: 5)`,
+      `  --limit <N>   Max unseen candidates to score & persist (default: ${DEFAULT_LIMIT}, max: 500)`,
       "  --dry-run     Harvest & rank candidates without scoring or writing to Neon",
       "  --help, -h    Show this help text",
     ].join("\n"),
@@ -348,7 +384,7 @@ async function main(): Promise<void> {
   if (neonUrl.length === 0) {
     if (opts.dryRun) {
       console.log(
-        `[discover-neon-wallets] dry-run offline mode: NEON_DATABASE_URL not set (pools=${opts.pools}, limit=${opts.limit}). 0 pools queried, 0 writes.`,
+        `[discover-neon-wallets] dry-run offline mode: NEON_DATABASE_URL not set (pools=${opts.pools}, pages=${opts.pages}, limit=${opts.limit}). 0 pools queried, 0 writes.`,
       );
       return;
     }
@@ -359,7 +395,7 @@ async function main(): Promise<void> {
   if (cgKey.length === 0) {
     if (opts.dryRun) {
       console.log(
-        `[discover-neon-wallets] dry-run offline mode: COINGECKO_API_KEY not set (pools=${opts.pools}, limit=${opts.limit}).`,
+        `[discover-neon-wallets] dry-run offline mode: COINGECKO_API_KEY not set (pools=${opts.pools}, pages=${opts.pages}, limit=${opts.limit}).`,
       );
       return;
     }
@@ -375,28 +411,56 @@ async function main(): Promise<void> {
     SolanaRpcClient.layer.pipe(Layer.provide(AppConfig.layer)),
   );
 
-  // Phase 1: Harvest active non-base pools and rank unseen candidate wallets
+  // Phase 1: Harvest active non-base pools from multi-page volume + tx-count + curated bluechips
   const harvestResult = await Effect.runPromise(
     Effect.gen(function* () {
       const cg = yield* CoinGeckoClient;
 
-      const megaExit = yield* Effect.exit(
-        cg.getMegafilterPools({
-          checks: "good_gt_score",
-          reserveInUsdMin: 100_000,
-          h24VolumeUsdMin: 250_000,
-          sort: "h24_volume_usd_desc",
-          page: 1,
-          maxRetries: 1,
-        }),
-      );
-      const livePools: ReadonlyArray<MegafilterPool> = Exit.isSuccess(megaExit)
-        ? megaExit.value
-        : [];
+      const livePools: MegafilterPool[] = [];
+      for (const sort of ["h24_tx_count_desc", "h24_volume_usd_desc"] as const) {
+        for (let page = 1; page <= opts.pages; page++) {
+          const megaExit = yield* Effect.exit(
+            cg.getMegafilterPools({
+              checks: "good_gt_score",
+              reserveInUsdMin: 100_000,
+              h24VolumeUsdMin: 200_000,
+              sort,
+              page,
+              maxRetries: 1,
+            }),
+          );
+          if (Exit.isSuccess(megaExit) && megaExit.value.length > 0) {
+            livePools.push(...megaExit.value);
+          }
+        }
+      }
 
+      const curatedPoolStubs: MegafilterPool[] = CURATED_BLUECHIP_MINTS.map((b) => ({
+        id: `curated:${b.mint}`,
+        poolAddress: b.mint,
+        name: b.symbol,
+        dexId: null,
+        baseTokenMint: b.mint,
+        baseTokenSymbol: b.symbol,
+        baseTokenName: b.symbol,
+        baseTokenDecimals: null,
+        quoteTokenMint: null,
+        baseTokenPriceUsd: basePrices.get(b.mint) ?? null,
+        reserveInUsd: 0,
+        volume24hUsd: 0,
+        fdvUsd: null,
+        marketCapUsd: null,
+        poolCreatedAt: null,
+        buys24h: null,
+        sells24h: null,
+        buyers24h: null,
+        sellers24h: null,
+      }));
+
+      // Prioritize curated active bluechips + fresh megafilter pools + Neon hot pools
       const mergedPools: MegafilterPool[] = [];
       const seenMints = new Set<string>();
-      for (const pool of [...livePools, ...neonHotPools]) {
+      for (const pool of [...curatedPoolStubs, ...livePools, ...neonHotPools]) {
         const mint = pool.baseTokenMint;
         if (!mint || !isAddress(mint) || seenMints.has(mint)) continue;
         if (isBaseOrRoutingAsset(mint, pool.baseTokenSymbol)) continue;
@@ -480,41 +544,56 @@ async function main(): Promise<void> {
           }
         }
 
-        // 1b. Token top traders (profitable human traders on active pools)
-        const topExit = yield* Effect.exit(
-          cg.getTokenTopTraders(mint, {
-            sort: "realized_pnl_usd_desc",
-            traders: 25,
-            includeAddressLabel: true,
-            maxRetries: 1,
-          }),
-        );
-        if (Exit.isSuccess(topExit)) {
-          for (const tr of topExit.value) {
-            const addr = tr.address;
-            if (!addr || !isAddress(addr)) continue;
-            if (existingAddrs.has(addr) || KNOWN_SOLANA_CEX_ADDRESSES.has(addr)) continue;
-            const lbl = tr.label ?? tr.name;
-            if (
-              isKnownCexLabel(lbl) ||
-              isDenylistedEntityLabel(lbl) ||
-              isKnownCexLabel(tr.name) ||
-              isDenylistedEntityLabel(tr.name)
-            ) {
-              continue;
-            }
-            const totalSwaps = tr.totalBuyCount + tr.totalSellCount;
-            if (tr.totalBuyCount < 2 || totalSwaps > 1_500) continue;
-            if (tr.totalBuyTokenAmount <= 0) continue;
-            if (tr.totalSellTokenAmount > 1.25 * tr.totalBuyTokenAmount) continue;
-            if (!Number.isFinite(tr.realizedPnlUsd) || tr.realizedPnlUsd < 5_000) continue;
+        // 1b. Token top traders (both realized PnL leaders AND heavy recent buyers)
+        for (const topSort of ["realized_pnl_usd_desc", "total_buy_usd_desc"] as const) {
+          const topExit = yield* Effect.exit(
+            cg.getTokenTopTraders(mint, {
+              sort: topSort,
+              traders: 25,
+              includeAddressLabel: true,
+              maxRetries: 1,
+            }),
+          );
+          if (Exit.isSuccess(topExit)) {
+            for (const tr of topExit.value) {
+              const addr = tr.address;
+              if (!addr || !isAddress(addr)) continue;
+              if (existingAddrs.has(addr) || KNOWN_SOLANA_CEX_ADDRESSES.has(addr)) continue;
+              const lbl = tr.label ?? tr.name;
+              if (
+                isKnownCexLabel(lbl) ||
+                isDenylistedEntityLabel(lbl) ||
+                isKnownCexLabel(tr.name) ||
+                isDenylistedEntityLabel(tr.name)
+              ) {
+                continue;
+              }
+              const totalSwaps = tr.totalBuyCount + tr.totalSellCount;
+              if (tr.totalBuyCount < 2 || totalSwaps > 1_500) continue;
+              if (tr.totalBuyTokenAmount <= 0) continue;
+              if (tr.totalSellTokenAmount > 1.25 * tr.totalBuyTokenAmount) continue;
+              if (topSort === "realized_pnl_usd_desc") {
+                if (!Number.isFinite(tr.realizedPnlUsd) || tr.realizedPnlUsd < 5_000) continue;
+              } else {
+                if (
+                  !Number.isFinite(tr.totalBuyUsd) ||
+                  tr.totalBuyUsd < 10_000 ||
+                  tr.realizedPnlUsd + tr.unrealizedPnlUsd < 0
+                ) {
+                  continue;
+                }
+              }
 
-            const entry = getOrCreateCandidate(addr, symbol);
-            entry.poolsSeen.add(mint);
-            entry.fromTopTraders = true;
-            if (!entry.label && lbl) entry.label = lbl;
-            if (tr.realizedPnlUsd > entry.reportedRealizedPnlUsd) {
-              entry.reportedRealizedPnlUsd = tr.realizedPnlUsd;
+              const entry = getOrCreateCandidate(addr, symbol);
+              entry.poolsSeen.add(mint);
+              entry.fromTopTraders = true;
+              if (!entry.label && lbl) entry.label = lbl;
+              if (tr.realizedPnlUsd > entry.reportedRealizedPnlUsd) {
+                entry.reportedRealizedPnlUsd = tr.realizedPnlUsd;
+              }
+              if (tr.totalBuyUsd > entry.maxLiveBuyUsd && !entry.fromLive24hTape) {
+                entry.maxLiveBuyUsd = tr.totalBuyUsd;
+              }
             }
           }
         }
