@@ -1089,10 +1089,10 @@ function PortfolioClient() {
               </div>
             ) : null}
           </section>
-
-          <ProvenanceFooter provenance={data.provenance} />
         </>
       ) : null}
+
+      <ProvenanceFooter provenance={data?.provenance} />
     </div>
   );
 }

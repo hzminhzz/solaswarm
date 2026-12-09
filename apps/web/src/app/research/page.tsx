@@ -1000,11 +1000,11 @@ export default function ResearchPage() {
                 </table>
               </div>
             )}
-
-            <ProvenanceFooter provenance={crucible.provenance} />
           </>
         ) : null}
       </section>
+
+      <ProvenanceFooter provenance={crucible?.provenance} />
     </div>
   );
 }

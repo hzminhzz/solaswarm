@@ -4,9 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --watch src/server.ts",
+    "dev": "node --env-file-if-exists=../../.env --env-file-if-exists=.env --watch src/server.ts",
     "dev:cf": "wrangler dev",
-    "start": "node src/server.ts",
+    "start": "node --env-file-if-exists=../../.env --env-file-if-exists=.env src/server.ts",
     "typecheck": "tsc --noEmit",
     "typecheck:worker": "tsc --noEmit -p tsconfig.worker.json",
     "deploy:dry-run": "wrangler deploy --dry-run",

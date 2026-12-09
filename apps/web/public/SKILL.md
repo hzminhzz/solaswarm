@@ -234,4 +234,28 @@ curl -sS https://solaswarm-api.minhvh-coding.workers.dev/v1/research/crucible
 
 ---
 
+### 11. `GET /v1/search?q=<query>`
+
+Local-first Neon/in-memory search across tracked Solana wallets, liquid pools, tokens, and curated RWAs, falling back to CoinGecko Onchain search when no exact local match exists. Returns `usedCoinGeckoFallback` (`boolean`) and separates `poolAddress` from `mint` (`poolAddress !== mint`).
+
+```bash
+curl -sS "https://solaswarm-api.minhvh-coding.workers.dev/v1/search?q=JUP"
+```
+
+---
+
+### 12. `GET /v1/stream/trades` (WebSocket) & `GET /v1/stream/status`
+
+On-demand Cloudflare Durable Object (`SolaSwarmCoordinatorDO`) WebSocket fan-out over CoinGecko `G2 OnchainTrade` and `G1 OnchainSimpleTokenPrice` streams for the top tracked Solana pools and live `ACTIVE_VERIFIED` wallet watchlist. Upstream CoinGecko sockets open lazily on the first connected client and auto-close `60s` after the last client disconnects (`idleCloseScheduled`) to eliminate idle credit burn.
+
+```bash
+# Inspect live upstream WebSocket state, tracked pool count, and watched live wallet count:
+curl -sS https://solaswarm-api.minhvh-coding.workers.dev/v1/stream/status
+
+# Connect via WebSocket client (e.g. websocat or browser WebSocket):
+# wss://solaswarm-api.minhvh-coding.workers.dev/v1/stream/trades
+```
+
+---
+
 *Powered by CoinGecko API · Formally verified by Vibestack 0.4.0 (Quint + Dafny, 168/168 obligations proved). Analytics & simulation only — not financial advice.*
